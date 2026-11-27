@@ -76,6 +76,36 @@ def test_git_errors_raise_instead_of_answering(tmp_path: Path) -> None:
         gitutil.show(repo, "no-such-ref", "a.txt")
 
 
+def test_commit_exists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    sha = h.commit(repo, {"a.txt": "1"}, "base")
+    blob = h.git_run(repo, "rev-parse", "HEAD:a.txt").strip()
+
+    assert gitutil.commit_exists(repo, sha)
+    assert not gitutil.commit_exists(repo, "f" * 40)
+    assert not gitutil.commit_exists(repo, blob)
+    assert not gitutil.commit_exists(repo, "-x")
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(gitutil.subprocess, "run", boom)
+    with pytest.raises(RuntimeError):
+        gitutil.commit_exists(repo, sha)
+
+
+def test_only_blobs_count_as_existing_paths(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    sha = h.commit(repo, {"a.txt": "1", "d/x.txt": "2"}, "base")
+
+    assert gitutil.exists_at(repo, sha, "d/x.txt")
+    assert gitutil.show(repo, sha, "d/x.txt") == "2"
+    assert not gitutil.exists_at(repo, sha, "d")
+    assert gitutil.show(repo, sha, "d") is None
+    assert not gitutil.exists_at(repo, sha, "a.txt/")
+    assert gitutil.show(repo, sha, "a.txt/") is None
+
+
 def test_refs_starting_with_dash_are_rejected(tmp_path: Path) -> None:
     repo = h.init_repo(tmp_path / "repo")
     h.commit(repo, {"a.txt": "1"}, "base")

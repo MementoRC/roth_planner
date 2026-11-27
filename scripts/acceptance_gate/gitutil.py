@@ -92,13 +92,24 @@ def commit_message(repo: Path, sha: str) -> str:
 
 def exists_at(repo: Path, ref: str, path: str) -> bool:
     rev_parse(repo, ref)
-    return bool(git(repo, "ls-tree", "-z", _ref(ref), "--", path))
+    for entry in _nul(git(repo, "ls-tree", "-z", _ref(ref), "--", path)):
+        meta = entry.split("\t", 1)[0].split()
+        if len(meta) >= 2 and meta[1] == "blob":
+            return True
+    return False
+
+
+def commit_exists(repo: Path, sha: str) -> bool:
+    """True when *sha* names a commit present in the clone; False otherwise."""
+    if sha.startswith("-"):
+        return False
+    return _run(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
 def show(repo: Path, ref: str, path: str) -> str | None:
     if not exists_at(repo, ref, path):
         return None
-    return git(repo, "show", f"{ref}:{path}")
+    return git(repo, "show", f"{_ref(ref)}:{path}")
 
 
 def is_ancestor(repo: Path, ancestor: str, ref: str) -> bool:
