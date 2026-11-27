@@ -207,6 +207,8 @@ def parse(data: object) -> Config:
 class _UniqueKeyLoader(yaml.SafeLoader):
     """A SafeLoader that rejects duplicate mapping keys instead of keeping the last."""
 
+    label = CONFIG_NAME
+
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
         seen: set[Any] = set()
         for key_node, _ in node.value:
@@ -214,18 +216,26 @@ class _UniqueKeyLoader(yaml.SafeLoader):
             try:
                 is_duplicate = key in seen
             except TypeError as exc:
-                raise ConfigError(f"{CONFIG_NAME}: unhashable mapping key {key!r}") from exc
+                raise ConfigError(f"{self.label}: unhashable mapping key {key!r}") from exc
             if is_duplicate:
-                raise ConfigError(f"{CONFIG_NAME}: duplicate key {key!r}")
+                raise ConfigError(f"{self.label}: duplicate key {key!r}")
             seen.add(key)
         return super().construct_mapping(node, deep=deep)
 
 
-def parse_text(text: str) -> Config:
+def load_unique_yaml(text: str, label: str) -> object:
+    """Safely parse YAML, rejecting duplicate keys; every failure is a ConfigError(label: ...)."""
+    loader = type("_Loader", (_UniqueKeyLoader,), {"label": label})
     try:
-        return parse(yaml.load(text, Loader=_UniqueKeyLoader))  # noqa: S506 - SafeLoader subclass
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"{CONFIG_NAME}: invalid YAML: {exc}") from exc
+        return yaml.load(text, Loader=loader)  # noqa: S506 - SafeLoader subclass
+    except ConfigError:
+        raise
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        raise ConfigError(f"{label}: invalid YAML: {exc}") from exc
+
+
+def parse_text(text: str) -> Config:
+    return parse(load_unique_yaml(text, CONFIG_NAME))
 
 
 _REGULAR_MODES = frozenset({"100644", "100755"})

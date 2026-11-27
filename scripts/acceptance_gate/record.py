@@ -9,8 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml  # type: ignore[import-untyped]
-
 from scripts.acceptance_gate import config, literals
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -41,6 +39,9 @@ _ROW_KEYS = {
 _SOURCE_KEYS = {"locator", "quote", "retrieved"}
 _CODEX_KEYS = {"quotes", "expected", "quote_agree", "value_agree"}
 _DISPUTE_KEYS = {"status", "ruling", "ruled_by", "issue_comment_url"}
+_RULING_KEYS = ("ruling", "ruled_by", "issue_comment_url")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+MAX_BYTES = 256 * 1024
 
 
 class RecordError(ValueError):
@@ -125,8 +126,9 @@ def _gates(value: object) -> list[str]:
     errors = _unknown(value, _GATES_KEYS, "gates")
     if value.get("framing_lint") not in FRAMING:
         errors.append("gates.framing_lint must be pass or fail")
-    if not isinstance(value.get("findings"), list):
-        errors.append("gates.findings must be a list")
+    findings = value.get("findings")
+    if not (isinstance(findings, list) and all(isinstance(f, dict) and f for f in findings)):
+        errors.append("gates.findings must be a list of non-empty mappings")
     if value.get("intent_check") not in INTENT:
         errors.append("gates.intent_check must be ok, unattainable or ill_posed")
     if not isinstance(value.get("note"), str):
@@ -151,7 +153,11 @@ def _literal_list(value: object, name: str, *, required: bool) -> list[str]:
     if value is None and not required:
         return []
     items = as_list(value)
-    if items is None or (required and not items) or not all(literals.is_literal(v) for v in items):
+    if (
+        items is None
+        or (required and not items)
+        or not all(literals.is_literal(v) and v == v.strip() for v in items)
+    ):
         return [f"{name} must be a money or percent literal, or a non-empty list of them"]
     return []
 
@@ -166,6 +172,8 @@ def _is_date(value: object) -> bool:
     if isinstance(value, dt.date):
         return True
     if not isinstance(value, str):
+        return False
+    if not _DATE_RE.fullmatch(value):
         return False
     try:
         dt.date.fromisoformat(value)
@@ -192,8 +200,9 @@ def _codex(value: object, expected: object) -> list[str]:
     if not isinstance(value, dict):
         return ["codex must be a mapping"]
     errors = _unknown(value, _CODEX_KEYS, "codex")
-    if not isinstance(value.get("quotes"), list):
-        errors.append("codex.quotes must be a list")
+    quotes = value.get("quotes")
+    if not (isinstance(quotes, list) and all(_text(q) for q in quotes)):
+        errors.append("codex.quotes must be a list of non-empty strings")
     errors += _literal_list(value.get("expected"), "codex.expected", required=True)
     flags = (value.get("quote_agree"), value.get("value_agree"))
     if not all(isinstance(flag, bool) for flag in flags):
@@ -225,6 +234,8 @@ def _dispute(value: object, codex: object) -> list[str]:
     errors = _unknown(value, _DISPUTE_KEYS, "dispute")
     if value["status"] == "ruled":
         return errors + _ruling(value)
+    if any(value.get(k) not in (None, "") for k in _RULING_KEYS):
+        errors.append("dispute.ruling, ruled_by and issue_comment_url must be empty unless ruled")
     agree = (
         isinstance(codex, dict)
         and codex.get("quote_agree") is True
@@ -242,8 +253,9 @@ def _row_fields(row: dict[str, Any], row_id_re: re.Pattern[str]) -> list[str]:
     for key in ("behaviour_ref", "arithmetic"):
         if not _text(row.get(key)):
             errors.append(f"{key} must be a non-empty string")
-    if not isinstance(row.get("inputs"), dict) or not row["inputs"]:
-        errors.append("inputs must be a non-empty mapping")
+    inputs = row.get("inputs")
+    if not (isinstance(inputs, dict) and inputs and all(_text(k) for k in inputs)):
+        errors.append("inputs must be a non-empty mapping with non-empty string keys")
     assumptions = row.get("assumptions")
     if not (isinstance(assumptions, list) and all(isinstance(a, str) for a in assumptions)):
         errors.append("assumptions must be a list of strings")
@@ -291,14 +303,13 @@ def validate(data: object, row_id_pattern: str) -> list[str]:
 def _parse_yaml(path: Path) -> object:
     """Parse with the config's duplicate-key-rejecting safe loader; errors become RecordError."""
     try:
-        return yaml.load(  # noqa: S506 - SafeLoader subclass
-            path.read_text(encoding="utf-8"),
-            Loader=config._UniqueKeyLoader,  # noqa: SLF001
-        )
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            raise RecordError(f"{path}: record is too large (over {MAX_BYTES} bytes)")
+        return config.load_unique_yaml(raw.decode("utf-8"), str(path))
     except config.ConfigError as exc:
-        raise RecordError(f"{path}: {exc}") from exc
-    except yaml.YAMLError as exc:
-        raise RecordError(f"{path}: invalid YAML: {exc}") from exc
+        raise RecordError(str(exc)) from exc
     except (OSError, UnicodeDecodeError) as exc:
         raise RecordError(f"{path}: unreadable: {exc}") from exc
 
@@ -306,6 +317,8 @@ def _parse_yaml(path: Path) -> object:
 def load_record(path: Path, row_id_pattern: str) -> Record:
     if path.is_symlink():
         raise RecordError(f"{path}: record is a symlink")
+    if not path.is_file():
+        raise RecordError(f"{path}: record is not a regular file")
     data = _parse_yaml(path)
     errors = validate(data, row_id_pattern)
     if errors:
