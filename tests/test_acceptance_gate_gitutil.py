@@ -104,6 +104,17 @@ def test_only_blobs_count_as_existing_paths(tmp_path: Path) -> None:
     assert gitutil.show(repo, sha, "d") is None
     assert not gitutil.exists_at(repo, sha, "a.txt/")
     assert gitutil.show(repo, sha, "a.txt/") is None
+    assert not gitutil.exists_at(repo, sha, "d/")
+    assert gitutil.show(repo, sha, "d/") is None
+
+
+def test_commit_exists_rejects_a_non_repo(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    with pytest.raises(RuntimeError):
+        gitutil.commit_exists(plain, "a" * 40)
+    with pytest.raises(RuntimeError):
+        gitutil.commit_exists(tmp_path / "missing", "a" * 40)
 
 
 def test_refs_starting_with_dash_are_rejected(tmp_path: Path) -> None:

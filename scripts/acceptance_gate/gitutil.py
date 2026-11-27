@@ -92,9 +92,13 @@ def commit_message(repo: Path, sha: str) -> str:
 
 def exists_at(repo: Path, ref: str, path: str) -> bool:
     rev_parse(repo, ref)
+    if path.endswith("/"):
+        return False
     for entry in _nul(git(repo, "ls-tree", "-z", _ref(ref), "--", path)):
-        meta = entry.split("\t", 1)[0].split()
-        if len(meta) >= 2 and meta[1] == "blob":
+        meta, _, name = entry.partition("\t")
+        fields = meta.split()
+        # A symlink counts as a blob: it exists, and show returns the link target.
+        if name == path and len(fields) >= 2 and fields[1] == "blob":
             return True
     return False
 
@@ -103,6 +107,7 @@ def commit_exists(repo: Path, sha: str) -> bool:
     """True when *sha* names a commit present in the clone; False otherwise."""
     if sha.startswith("-"):
         return False
+    git(repo, "rev-parse", "--git-dir")
     return _run(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
