@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 LITERAL_RE = re.compile(
-    r"(?P<money>-?\$(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)|(?P<pct>-?\d+(?:\.\d+)?%)"
+    r"(?<![\w,.])(?:"
+    r"(?P<money>-?\$(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|,\d))"
+    r"|(?P<pct>-?\d+(?:\.\d+)?%)"
+    r")",
+    re.ASCII,
 )
 _MIN_MONEY_NUDGE = Decimal(10)
 
@@ -78,7 +82,10 @@ def format_money(value: Decimal, decimals: int) -> str:
 
 def nudge(lit: Literal, direction: int) -> str:
     """The literal moved one step: 1 percentage point, or max($10, 1%) for money."""
+    if direction not in (1, -1):
+        raise ValueError(f"direction must be 1 or -1, got {direction!r}")
     if lit.kind == "percent":
         return f"{lit.value + direction:f}%"
+    # quantize uses the default ROUND_HALF_EVEN context ($1,050 -> step 10).
     step = max(_MIN_MONEY_NUDGE, (abs(lit.value) / 100).quantize(Decimal(1)))
     return format_money(lit.value + direction * step, _decimals(lit.text))
