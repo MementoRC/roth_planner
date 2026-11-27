@@ -108,6 +108,19 @@ def test_only_blobs_count_as_existing_paths(tmp_path: Path) -> None:
     assert gitutil.show(repo, sha, "d/") is None
 
 
+def test_exists_at_and_show_agree_from_a_subdirectory(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    sha = h.commit(repo, {"a.txt": "1", "d/x.txt": "2"}, "base")
+    sub = repo / "d"
+
+    assert gitutil.show(sub, sha, "d/x.txt") == "2"
+    assert gitutil.exists_at(sub, sha, "d/x.txt")
+    assert gitutil.show(sub, sha, "a.txt") == "1"
+    assert gitutil.exists_at(sub, sha, "a.txt")
+    assert not gitutil.exists_at(sub, sha, "x.txt")
+    assert gitutil.show(sub, sha, "x.txt") is None
+
+
 def test_commit_exists_rejects_a_non_repo(tmp_path: Path) -> None:
     plain = tmp_path / "plain"
     plain.mkdir()

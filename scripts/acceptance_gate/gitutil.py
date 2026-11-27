@@ -94,7 +94,7 @@ def exists_at(repo: Path, ref: str, path: str) -> bool:
     rev_parse(repo, ref)
     if path.endswith("/"):
         return False
-    for entry in _nul(git(repo, "ls-tree", "-z", _ref(ref), "--", path)):
+    for entry in _nul(git(repo, "ls-tree", "-z", "--full-tree", _ref(ref), "--", path)):
         meta, _, name = entry.partition("\t")
         fields = meta.split()
         # A symlink counts as a blob: it exists, and show returns the link target.
