@@ -103,6 +103,16 @@ def exists_at(repo: Path, ref: str, path: str) -> bool:
     return False
 
 
+def blob_mode(repo: Path, ref: str, path: str) -> str | None:
+    """The git mode of the exact-path entry at *ref* (``120000`` is a symlink), or None."""
+    rev_parse(repo, ref)
+    for entry in _nul(git(repo, "ls-tree", "-z", "--full-tree", _ref(ref), "--", path)):
+        meta, _, name = entry.partition("\t")
+        if name == path:
+            return meta.split()[0]
+    return None
+
+
 def commit_exists(repo: Path, sha: str) -> bool:
     """True when *sha* names a commit present in the clone; False otherwise."""
     if sha.startswith("-"):

@@ -66,10 +66,86 @@ def test_scenario_name_needs_a_row_id_group() -> None:
         config.parse(data)
 
 
-def test_load_prefers_the_trusted_ref_and_falls_back_for_bootstrap(tmp_path: Path) -> None:
+def test_load_reads_the_trusted_ref_and_ignores_the_work_tree(tmp_path: Path) -> None:
     repo = h.init_repo(tmp_path / "repo")
     h.commit(repo, {".acceptance.yml": yaml.safe_dump(h.config_data())}, "config")
     (repo / ".acceptance.yml").write_text(yaml.safe_dump(h.config_data(schema=2)))
     assert config.load(repo, ref="main").integration_branch == "main"
-    with pytest.raises(config.ConfigError, match="schema"):
+
+
+def test_load_unknown_ref_raises_instead_of_using_the_work_tree(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    h.commit(repo, {".acceptance.yml": yaml.safe_dump(h.config_data())}, "config")
+    with pytest.raises(config.ConfigError, match="no-such-ref"):
         config.load(repo, ref="no-such-ref")
+
+
+def test_load_bootstrap_falls_back_with_a_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    h.commit(repo, {"README.md": "x"}, "no config yet")
+    data = h.config_data()
+    data["owner"] = "boot"
+    (repo / ".acceptance.yml").write_text(yaml.safe_dump(data))
+    assert config.load(repo, ref="main").owner == "boot"
+    assert "bootstrap" in capsys.readouterr().err
+
+
+def test_symlinked_work_tree_config_is_rejected(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    real = tmp_path / "real.yml"
+    real.write_text(yaml.safe_dump(h.config_data()))
+    (repo / ".acceptance.yml").symlink_to(real)
+    with pytest.raises(config.ConfigError, match="symlink"):
+        config.load(repo)
+
+
+def test_symlinked_config_at_the_ref_is_rejected(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    h.commit(repo, {"real.yml": yaml.safe_dump(h.config_data())}, "real")
+    (repo / ".acceptance.yml").symlink_to("real.yml")
+    h.git_run(repo, "add", ".acceptance.yml")
+    h.git_run(repo, "commit", "-q", "-m", "link")
+    with pytest.raises(config.ConfigError, match="symlink"):
+        config.load(repo, ref="main")
+
+
+def test_unknown_keys_are_rejected() -> None:
+    with pytest.raises(config.ConfigError, match="ownre"):
+        config.parse({**h.config_data(), "ownre": "x"})
+    data = h.config_data()
+    data["adapter"]["run_extras"] = ["x"]
+    with pytest.raises(config.ConfigError, match="run_extras"):
+        config.parse(data)
+    data = h.config_data()
+    data["checks"]["per_row_coment"] = True
+    with pytest.raises(config.ConfigError, match="per_row_coment"):
+        config.parse(data)
+
+
+def test_duplicate_yaml_keys_are_rejected() -> None:
+    with pytest.raises(config.ConfigError, match="duplicate"):
+        config.parse_text("schema: 1\nschema: 1\n")
+
+
+def test_paths_are_normalized_and_unsafe_entries_rejected() -> None:
+    data = h.config_data()
+    data["protected"]["paths"] = ["./derivations//**", "demo.feature"]
+    cfg = config.parse(data)
+    assert cfg.protected_paths[0] == "derivations/**"
+    assert cfg.is_guarded("./derivations/a.yaml")
+    assert cfg.is_guarded("derivations/x/../a.yaml")
+    assert cfg.is_derivation("./derivations/a.yaml")
+    for bad in ("/etc/passwd", "../outside", "a/../../b"):
+        data = h.config_data()
+        data["protected"]["paths"] = [bad]
+        with pytest.raises(config.ConfigError, match="protected.paths"):
+            config.parse(data)
+
+
+def test_check_flags_must_be_booleans() -> None:
+    data = h.config_data()
+    data["checks"]["per_row_comment"] = "false"
+    with pytest.raises(config.ConfigError, match="per_row_comment"):
+        config.parse(data)

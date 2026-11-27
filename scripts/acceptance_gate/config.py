@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import sys
 from collections.abc import Iterable
@@ -39,7 +40,13 @@ def glob_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out) + r"\Z")
 
 
+def normalize(path: str) -> str:
+    """Collapse ``./``, ``//`` and ``x/..`` so a spelling variant cannot dodge a rule."""
+    return posixpath.normpath(path)
+
+
 def matches(path: str, patterns: Iterable[str]) -> bool:
+    path = normalize(path)
     return any(glob_regex(p).match(path) for p in patterns)
 
 
@@ -75,7 +82,7 @@ class Config:
         return matches(path, self.glue_paths)
 
     def is_derivation(self, path: str) -> bool:
-        return path.startswith(self.derivations_dir + "/")
+        return normalize(path).startswith(self.derivations_dir + "/")
 
     def is_record(self, path: str) -> bool:
         return matches(path, (f"{self.derivations_dir}/*.yaml",))
@@ -113,6 +120,57 @@ def _strings(data: dict[str, Any], dotted: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _safe_path(dotted: str, value: str) -> str:
+    if value.startswith("/") or ".." in value.split("/"):
+        raise ConfigError(
+            f"{CONFIG_NAME}: {dotted!r} entry {value!r} must be repo-relative, no '..'"
+        )
+    return normalize(value)
+
+
+def _paths(data: dict[str, Any], dotted: str) -> tuple[str, ...]:
+    return tuple(_safe_path(dotted, v) for v in _strings(data, dotted))
+
+
+_KEYS: dict[str, set[str]] = {
+    "": {
+        "schema",
+        "owner",
+        "integration_branch",
+        "accept_branch_prefix",
+        "spec",
+        "glue",
+        "derivations",
+        "protected",
+        "red_at_base",
+        "adapter",
+        "sources",
+        "domain_notes",
+        "checks",
+    },
+    "spec": {"format", "paths"},
+    "glue": {"paths"},
+    "derivations": {"dir"},
+    "protected": {"paths"},
+    "red_at_base": {"overlay"},
+    "adapter": {"row_id_pattern", "scenario_name", "run", "run_extra"},
+    "checks": {"per_row_comment"},
+}
+
+
+def _reject_unknown_keys(data: dict[str, Any]) -> None:
+    for section, allowed in _KEYS.items():
+        node = data.get(section) if section else data
+        if node is None and section:
+            continue
+        if not isinstance(node, dict):
+            raise ConfigError(f"{CONFIG_NAME}: {section!r} must be a mapping")
+        unknown = sorted(str(k) for k in node if k not in allowed)
+        if unknown:
+            where = f"{section}." if section else ""
+            raise ConfigError(f"{CONFIG_NAME}: unknown key(s) {where}{', '.join(unknown)}")
+
+
 def _adapter(data: dict[str, Any]) -> Adapter:
     adapter = Adapter(
         row_id_pattern=_string(data, "adapter.row_id_pattern"),
@@ -128,31 +186,64 @@ def _adapter(data: dict[str, Any]) -> Adapter:
 def parse(data: object) -> Config:
     if not isinstance(data, dict) or data.get("schema") != 1:
         raise ConfigError(f"{CONFIG_NAME}: expected a mapping with schema: 1")
-    checks = data.get("checks") or {}
+    _reject_unknown_keys(data)
+    flag = (data.get("checks") or {}).get("per_row_comment", False)
+    if not isinstance(flag, bool):
+        raise ConfigError(f"{CONFIG_NAME}: 'checks.per_row_comment' must be a boolean")
     return Config(
         owner=_string(data, "owner"),
         integration_branch=_string(data, "integration_branch"),
         accept_prefix=_string(data, "accept_branch_prefix"),
-        spec_paths=_strings(data, "spec.paths"),
-        glue_paths=_strings(data, "glue.paths"),
-        derivations_dir=_string(data, "derivations.dir").rstrip("/"),
-        protected_paths=_strings(data, "protected.paths"),
-        overlay_paths=_strings(data, "red_at_base.overlay"),
+        spec_paths=_paths(data, "spec.paths"),
+        glue_paths=_paths(data, "glue.paths"),
+        derivations_dir=_safe_path("derivations.dir", _string(data, "derivations.dir")),
+        protected_paths=_paths(data, "protected.paths"),
+        overlay_paths=_paths(data, "red_at_base.overlay"),
         adapter=_adapter(data),
-        per_row_comment=bool(checks.get("per_row_comment", False)),
+        per_row_comment=flag,
     )
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """A SafeLoader that rejects duplicate mapping keys instead of keeping the last."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in seen:
+                raise ConfigError(f"{CONFIG_NAME}: duplicate key {key!r}")
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def parse_text(text: str) -> Config:
+    try:
+        return parse(yaml.load(text, Loader=_UniqueKeyLoader))  # noqa: S506 - SafeLoader subclass
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{CONFIG_NAME}: invalid YAML: {exc}") from exc
 
 
 def load(repo: Path, ref: str | None = None) -> Config:
     """Load the config from *ref* (the trusted integration branch), else from the work tree."""
-    text: str | None = None
-    if ref and gitutil.commit_exists(repo, ref):
-        text = gitutil.show(repo, ref, CONFIG_NAME)
-    if text is None:
-        if ref:
-            print(
-                f"warning: {CONFIG_NAME} not found at {ref}; using the work tree copy (bootstrap)",
-                file=sys.stderr,
+    if ref:
+        if not gitutil.commit_exists(repo, ref):
+            raise ConfigError(
+                f"trusted ref {ref!r} not found; fetch it before loading {CONFIG_NAME}"
             )
-        text = (repo / CONFIG_NAME).read_text(encoding="utf-8")
-    return parse(yaml.safe_load(text))
+        mode = gitutil.blob_mode(repo, ref, CONFIG_NAME)
+        if mode == "120000":
+            raise ConfigError(f"{CONFIG_NAME} at {ref} is a symlink")
+        if mode is not None:
+            text = gitutil.show(repo, ref, CONFIG_NAME)
+            if text is not None:
+                return parse_text(text)
+        # The integration branch predates the gate: bootstrap from the work tree.
+        print(
+            f"warning: {CONFIG_NAME} not found at {ref}; using the work tree copy (bootstrap)",
+            file=sys.stderr,
+        )
+    path = repo / CONFIG_NAME
+    if path.is_symlink():
+        raise ConfigError(f"{CONFIG_NAME} in the work tree is a symlink")
+    return parse_text(path.read_text(encoding="utf-8"))
