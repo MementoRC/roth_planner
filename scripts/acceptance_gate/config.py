@@ -211,7 +211,11 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         seen: set[Any] = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=True)
-            if key in seen:
+            try:
+                is_duplicate = key in seen
+            except TypeError as exc:
+                raise ConfigError(f"{CONFIG_NAME}: unhashable mapping key {key!r}") from exc
+            if is_duplicate:
                 raise ConfigError(f"{CONFIG_NAME}: duplicate key {key!r}")
             seen.add(key)
         return super().construct_mapping(node, deep=deep)
@@ -222,6 +226,9 @@ def parse_text(text: str) -> Config:
         return parse(yaml.load(text, Loader=_UniqueKeyLoader))  # noqa: S506 - SafeLoader subclass
     except yaml.YAMLError as exc:
         raise ConfigError(f"{CONFIG_NAME}: invalid YAML: {exc}") from exc
+
+
+_REGULAR_MODES = frozenset({"100644", "100755"})
 
 
 def load(repo: Path, ref: str | None = None) -> Config:
@@ -235,6 +242,8 @@ def load(repo: Path, ref: str | None = None) -> Config:
         if mode == "120000":
             raise ConfigError(f"{CONFIG_NAME} at {ref} is a symlink")
         if mode is not None:
+            if mode not in _REGULAR_MODES:
+                raise ConfigError(f"{CONFIG_NAME} at {ref} is not a regular file (mode {mode})")
             text = gitutil.show(repo, ref, CONFIG_NAME)
             if text is not None:
                 return parse_text(text)

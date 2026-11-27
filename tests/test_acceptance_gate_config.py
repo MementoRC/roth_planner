@@ -124,6 +124,18 @@ def test_unknown_keys_are_rejected() -> None:
         config.parse(data)
 
 
+def test_non_blob_config_at_the_ref_fails_closed(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    h.commit(repo, {".acceptance.yml/inner.txt": "x"}, "dir named like the config")
+    with pytest.raises(config.ConfigError, match="not a regular file"):
+        config.load(repo, ref="main")
+
+
+def test_unhashable_yaml_key_is_a_config_error() -> None:
+    with pytest.raises(config.ConfigError, match="key"):
+        config.parse_text("? [a]\n: 1\n")
+
+
 def test_duplicate_yaml_keys_are_rejected() -> None:
     with pytest.raises(config.ConfigError, match="duplicate"):
         config.parse_text("schema: 1\nschema: 1\n")
