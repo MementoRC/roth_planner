@@ -1,0 +1,27 @@
+name: Acceptance gate setup
+description: Fetch the PR base and the integration branch into head/, then install the pixi ci environment.
+inputs:
+  base-ref:
+    description: The PR base branch name
+    required: true
+  cache:
+    description: Whether setup-pixi may use the Actions cache (off for the job that runs PR code)
+    default: "false"
+runs:
+  using: composite
+  steps:
+    # Runs from the trusted gate/ checkout; head/ is the PR head, used as data only.
+    # Hooks are disabled: head/ is PR-controlled. Full refs are what the CLI requires.
+    - name: Fetch base and integration branches into the head checkout
+      shell: bash
+      env:
+        BASE_REF: ${{ inputs.base-ref }}
+      run: |
+        git -c core.hooksPath=/dev/null -C head fetch --no-tags origin \
+          "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+          "+refs/heads/development:refs/remotes/origin/development"
+    - uses: prefix-dev/setup-pixi@v0.8.8
+      with:
+        manifest-path: gate/pixi.toml
+        environments: ci
+        cache: ${{ inputs.cache }}
