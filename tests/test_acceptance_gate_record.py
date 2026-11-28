@@ -59,6 +59,23 @@ def test_a_ruled_row_with_an_owner_comment_is_valid() -> None:
     assert _errors(_row_record(codex=_NO_AGREE, dispute=dispute)) == []
 
 
+@pytest.mark.parametrize(
+    ("url", "matches"),
+    [
+        (h.COMMENT_URL, True),
+        ("https://github.com/example/repo/pull/7#discussion_r12", True),
+        ("https://github.com/example/repo/issues/9001#issuecomment-١", False),
+        ("https://github.com/example/repo/issues/٩#issuecomment-1", False),
+        ("https://github.com/../repo/issues/1#issuecomment-1", False),
+        ("https://github.com/example/../issues/1#issuecomment-1", False),
+        ("https://github.com/./repo/issues/1#issuecomment-1", False),
+        ("https://github.com/.x/..y/issues/1#issuecomment-1", True),
+    ],
+)
+def test_comment_url_is_ascii_and_has_no_dot_segments(url: str, matches: bool) -> None:
+    assert (record.COMMENT_URL_RE.fullmatch(url) is not None) is matches
+
+
 def test_an_owner_override_is_valid() -> None:
     gates = {**_GATES, "framing_lint": "fail", "override": _OWNER_OVERRIDE}
     assert _errors(h.record_data(gates=gates)) == []

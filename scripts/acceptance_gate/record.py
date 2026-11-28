@@ -13,8 +13,9 @@ from scripts.acceptance_gate import config, literals
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 COMMENT_URL_RE = re.compile(
-    r"https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+"
-    r"#(?:issuecomment-\d+|discussion_r\d+|pullrequestreview-\d+)"
+    r"https://github\.com/(?!\.{1,2}/)[\w.-]+/(?!\.{1,2}/)[\w.-]+/(?:issues|pull)/\d+"
+    r"#(?:issuecomment-\d+|discussion_r\d+|pullrequestreview-\d+)",
+    re.ASCII,
 )
 FRAMING = {"pass", "fail"}
 INTENT = {"ok", "unattainable", "ill_posed"}

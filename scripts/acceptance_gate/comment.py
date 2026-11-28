@@ -4,12 +4,16 @@ Every field comes from a PR-editable record, so it is untrusted data rendered in
 markdown. ``_inert`` flattens it to one printable line, truncates it with a marker, and
 neutralises markdown, HTML, @mentions, issue references, emoji codes and autolinks. Only a URL
 that fully matches ``COMMENT_URL_RE`` is rendered as a link. A malformed row becomes an error
-entry, never an exception. Output order is stable: records by (issue, path), rows by id.
+entry, never an exception. Output order is stable: records by (issue, path), rows by natural id
+order (D2 before D10).
+
+Rendering was verified by string tests only; check once on a sandbox PR.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from scripts.acceptance_gate.record import COMMENT_URL_RE, Record, Row
@@ -19,9 +23,14 @@ MAX_BODY = 60000
 TRUNCATED = "...[truncated]"
 _QUOTE, _LOCATOR, _ARITHMETIC, _RULING, _FINDINGS, _FIELD = 160, 80, 100, 100, 160, 60
 _FOOTER_RESERVE = 80
-_ZERO_WIDTH_SPACE = "​"
-_ENTITIES = {"<": "&lt;", ">": "&gt;", "&": "&amp;", "#": "&#35;", ":": "&#58;"}
+_ZWS = "​"
+_ENTITIES = {"<": "&lt;", ">": "&gt;", "&": "&amp;"}
+_BROKEN = frozenset("@#:")
 _BACKSLASHED = frozenset("\\`*_[]()!~|$")
+_GH_REF = re.compile(r"(gh)-(?=\d)", re.IGNORECASE)
+_HEX_RUN = re.compile(r"[0-9a-fA-F]{7,}")
+_WWW = re.compile(r"www\.", re.IGNORECASE)
+_ROW_ID = re.compile(r"([A-Za-z]*)(\d+)(.*)", re.DOTALL)
 
 
 def _escape_char(char: str) -> str:
@@ -29,15 +38,25 @@ def _escape_char(char: str) -> str:
         return _ENTITIES[char]
     if char in _BACKSLASHED:
         return "\\" + char
-    return char + _ZERO_WIDTH_SPACE if char == "@" else char
+    return char + _ZWS if char in _BROKEN else char
+
+
+def _break_hex(match: re.Match[str]) -> str:
+    run = match.group(0)
+    return _ZWS.join(run[i : i + 6] for i in range(0, len(run), 6))
 
 
 def _inert(text: object, limit: int) -> str:
-    """One printable line, clipped to *limit* characters plus a marker, markup neutralised."""
+    """One printable line, clipped to *limit* characters plus a marker, markup neutralised.
+
+    GitHub's reference, SHA, emoji and mention filters run on rendered text, so HTML entities
+    would turn back into the live character. A zero-width space breaks those filters instead.
+    """
     printable = "".join(c if c.isprintable() else " " for c in str(text))
     flat = " ".join(printable.split())
-    safe = "".join(map(_escape_char, flat[:limit])).replace("www.", "www\\.")
-    return safe + TRUNCATED if len(flat) > limit else safe
+    spaced = _HEX_RUN.sub(_break_hex, _GH_REF.sub(lambda m: m.group(1) + _ZWS + "-", flat[:limit]))
+    escaped = _WWW.sub(lambda m: m.group(0)[:-1] + "\\.", "".join(map(_escape_char, spaced)))
+    return escaped + TRUNCATED if len(flat) > limit else escaped
 
 
 def _agree(flag: object) -> str:
@@ -67,7 +86,7 @@ def _ruling(row: Row) -> str:
 
 def _finding(finding: object) -> str:
     if isinstance(finding, dict):
-        pairs = sorted((str(k), v) for k, v in finding.items())
+        pairs = sorted(((str(k), v) for k, v in finding.items()), key=lambda p: (p[0], str(p[1])))
         return ", ".join(f"{k}={v}" for k, v in pairs)
     return str(finding)
 
@@ -108,20 +127,36 @@ def row_comment(row: Row, failure_kind: str | None, findings: Sequence[object] =
     return _rendered(row, failure_kind, findings) or _error(row)
 
 
-def _ordered(records: Iterable[Record]) -> list[tuple[Row, Sequence[object]]]:
+def _natural(row: Row) -> tuple[int, str, int, str]:
+    """D2a before D10a: (letter prefix, number, suffix); ids of another shape sort last by text."""
+    match = _ROW_ID.fullmatch(str(row.row_id))
+    if match is None:
+        return (1, str(row.row_id), 0, "")
+    return (0, match.group(1), int(match.group(2)), match.group(3))
+
+
+def _ordered(records: Iterable[Record]) -> list[tuple[int, Row, Sequence[object]]]:
     pairs = []
     for rec in sorted(records, key=lambda r: (r.issue, str(r.path))):
         findings = _dig(rec.gates, "findings")
         shared = findings if isinstance(findings, list) else []
-        pairs += [(row, shared) for row in sorted(rec.rows, key=lambda r: r.row_id)]
+        pairs += [(rec.issue, row, shared) for row in sorted(rec.rows, key=_natural)]
     return pairs
 
 
-def body(records: Iterable[Record], kinds: dict[str, str]) -> str:
+def _safe_comment(row: Row, failure_kind: str | None, findings: Sequence[object]) -> str:
+    try:
+        return row_comment(row, failure_kind, findings)
+    except Exception:  # noqa: BLE001 - one bad row must not sink the whole comment
+        return _error(row)
+
+
+def body(records: Iterable[Record], kinds: Mapping[tuple[int, str], str]) -> str:
+    """Comment body; *kinds* maps (issue, row_id) to the red-at-base failure kind."""
     out, size = [MARKER], len(MARKER)
     pairs = _ordered(records)
-    for done, (row, findings) in enumerate(pairs):
-        block = row_comment(row, kinds.get(row.row_id), findings)
+    for done, (issue, row, findings) in enumerate(pairs):
+        block = _safe_comment(row, kinds.get((issue, row.row_id)), findings)
         if size + len(block) + 2 > MAX_BODY - _FOOTER_RESERVE:
             out.append(f"... {len(pairs) - done} more row(s) omitted")
             return "\n\n".join(out).replace("\n\n", "\n", 1)

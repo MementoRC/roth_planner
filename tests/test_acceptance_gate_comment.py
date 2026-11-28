@@ -47,8 +47,8 @@ def test_markup_in_a_quote_is_inert(tmp_path: Path) -> None:
     row = _quoted(_rec(tmp_path).rows[0], nasty)
     line = comment.row_comment(row, None).splitlines()[0]
     assert line == (
-        f'> "hi @{ZW}bob &lt;b&gt;x&lt;/b&gt; \\!\\[i\\]\\(http&#58;//e.co/p\\) '
-        '\\`c\\` \\| z &#35;12 \\`\\`\\` \\| a \\|" '
+        f'> "hi @{ZW}bob &lt;b&gt;x&lt;/b&gt; \\!\\[i\\]\\(http:{ZW}//e.co/p\\) '
+        f'\\`c\\` \\| z #{ZW}12 \\`\\`\\` \\| a \\|" '
         "(Synthetic Handbook \\(2026\\), section 1, table A)"
     )
 
@@ -72,8 +72,8 @@ def test_only_comment_urls_render_as_links(tmp_path: Path) -> None:
         f'{tail} "&lt;i&gt;ok&lt;/i&gt;" ([comment]({URL}))'
     )
     assert comment.row_comment(evil, None).splitlines()[2] == (
-        f'{tail} "&lt;i&gt;ok&lt;/i&gt;" (unverified link: https&#58;//evil.example/x\\) '
-        "\\!\\[p\\]\\(https&#58;//evil.example/i.png)"
+        f'{tail} "&lt;i&gt;ok&lt;/i&gt;" (unverified link: https:{ZW}//evil.example/x\\) '
+        f"\\!\\[p\\]\\(https:{ZW}//evil.example/i.png)"
     )
 
 
@@ -94,7 +94,7 @@ def test_findings_are_escaped_on_line_three(tmp_path: Path) -> None:
 def test_body_has_a_marker_and_one_block_per_row(tmp_path: Path) -> None:
     rec = _rec(tmp_path)
     expected = comment.MARKER + "\n" + comment.row_comment(rec.rows[0], "assertion")
-    assert comment.body([rec], {"D1a": "assertion"}) == expected
+    assert comment.body([rec], {(9001, "D1a"): "assertion"}) == expected
 
 
 def test_body_passes_record_findings_to_each_row(tmp_path: Path) -> None:
@@ -129,4 +129,163 @@ def test_body_is_capped_with_an_omitted_footer(
     monkeypatch.setattr(comment, "MAX_BODY", len(comment.MARKER) + 1 + len(one) + 120)
     assert comment.body([second, first], {}) == (
         comment.MARKER + "\n" + one + "\n\n... 1 more row(s) omitted"
+    )
+
+
+LOCATOR = "(Synthetic Handbook \\(2026\\), section 1, table A)"
+OMITTED = "... 1 more row(s) omitted"
+ERROR = "**D1a** error: malformed row; no comment rendered"
+
+
+def _line(tmp_path: Path, quote: str) -> str:
+    row = _quoted(_rec(tmp_path).rows[0], quote)
+    return comment.row_comment(row, None).splitlines()[0]
+
+
+def _wrapped(text: str) -> str:
+    return f'> "{text}" {LOCATOR}'
+
+
+def _multi(root: Path, ids: list[str], issue: int = 9001) -> record.Record:
+    data = h.record_data(issue=issue, rows=[h.row_data(id=i) for i in ids])
+    return record.load_record(h.write_record(root, issue, data), h.ROW_ID)
+
+
+def _disputed_row(tmp_path: Path, status: str) -> record.Row:
+    row = _rec(tmp_path).rows[0]
+    dispute = {
+        "status": status,
+        "ruling": "r",
+        "ruled_by": "owner",
+        "issue_comment_url": URL,
+    }
+    return dataclasses.replace(row, dispute_status=status, raw={**row.raw, "dispute": dispute})
+
+
+class _Boom:
+    def __str__(self) -> str:
+        raise ValueError("boom")
+
+
+def test_github_issue_prefixes_keep_case_and_are_broken(tmp_path: Path) -> None:
+    assert _line(tmp_path, "GH-1 and gh-12 and gh-x") == _wrapped(
+        f"GH{ZW}-1 and gh{ZW}-12 and gh-x"
+    )
+
+
+def test_long_hex_runs_are_broken_every_six_characters(tmp_path: Path) -> None:
+    assert _line(tmp_path, "abcdef 0123456789abcdef abcdef0") == _wrapped(
+        f"abcdef 012345{ZW}6789ab{ZW}cdef abcdef{ZW}0"
+    )
+
+
+def test_www_is_escaped_in_any_case(tmp_path: Path) -> None:
+    assert _line(tmp_path, "www.a WWW.b Www.c") == _wrapped("www\\.a WWW\\.b Www\\.c")
+
+
+def test_references_and_emoji_codes_are_broken_with_a_zero_width_space(tmp_path: Path) -> None:
+    assert _line(tmp_path, "#12 :+1: owner/repo#1") == _wrapped(
+        f"#{ZW}12 :{ZW}+1:{ZW} owner/repo#{ZW}1"
+    )
+
+
+def test_a_mid_escape_clip_leaves_no_partial_entity(tmp_path: Path) -> None:
+    assert _line(tmp_path, "<" * 200) == _wrapped("&lt;" * 160 + "...[truncated]")
+
+
+def test_unprintable_and_separator_characters_are_flattened(tmp_path: Path) -> None:
+    assert _line(tmp_path, "a b c\rd\x00e‮f") == _wrapped("a b c d e f")
+
+
+def test_a_zero_width_space_in_the_input_is_flattened(tmp_path: Path) -> None:
+    assert _line(tmp_path, f"a{ZW}b @{ZW}c") == _wrapped(f"a b @{ZW} c")
+
+
+def test_ampersand_star_underscore_tilde_backslash_are_escaped(tmp_path: Path) -> None:
+    assert _line(tmp_path, "&*_~\\") == _wrapped("&amp;\\*\\_\\~\\\\")
+
+
+@pytest.mark.parametrize("codex", ["nope", None])
+def test_a_malformed_codex_block_is_an_error_entry(tmp_path: Path, codex: object) -> None:
+    row = _rec(tmp_path).rows[0]
+    raw = {k: v for k, v in row.raw.items() if k != "codex"}
+    if codex is not None:
+        raw["codex"] = codex
+    assert comment.row_comment(dataclasses.replace(row, raw=raw), None) == ERROR
+
+
+def test_findings_with_colliding_keys_do_not_raise(tmp_path: Path) -> None:
+    text = comment.row_comment(_rec(tmp_path).rows[0], None, [{1: "a", "1": 2}])
+    assert text.splitlines()[2] == (
+        "Codex: quotes agree, values agree; dispute: none; findings: 1=2, 1=a"
+    )
+
+
+def test_a_row_that_raises_becomes_an_error_and_the_comment_survives(tmp_path: Path) -> None:
+    bad = dataclasses.replace(_rec(tmp_path / "x", issue=9001), gates={"findings": [_Boom()]})
+    good = _rec(tmp_path / "y", issue=9002, id="D2a")
+    assert comment.body([good, bad], {}) == (
+        comment.MARKER + "\n" + ERROR + "\n\n" + comment.row_comment(good.rows[0], None)
+    )
+
+
+def test_kinds_are_keyed_by_issue_and_row_id(tmp_path: Path) -> None:
+    first = _rec(tmp_path / "x", issue=9001)
+    second = _rec(tmp_path / "y", issue=9002)
+    kinds = {(9002, "D1a"): "assertion"}
+    assert comment.body([first, second], kinds) == (
+        comment.MARKER
+        + "\n"
+        + comment.row_comment(first.rows[0], None)
+        + "\n\n"
+        + comment.row_comment(second.rows[0], "assertion")
+    )
+
+
+def test_a_first_row_bigger_than_the_cap_leaves_only_the_footer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(comment, "MAX_BODY", 100)
+    assert comment.body([_rec(tmp_path)], {}) == comment.MARKER + "\n" + OMITTED
+
+
+def test_rows_in_one_record_sort_naturally(tmp_path: Path) -> None:
+    rec = _multi(tmp_path, ["D10a", "D2a", "D1a"])
+    by_id = {row.row_id: comment.row_comment(row, None) for row in rec.rows}
+    assert comment.body([rec], {}) == (
+        comment.MARKER + "\n" + "\n\n".join(by_id[i] for i in ["D1a", "D2a", "D10a"])
+    )
+
+
+def test_records_with_the_same_issue_tie_break_on_path(tmp_path: Path) -> None:
+    in_b = _multi(tmp_path / "b", ["D1a"])
+    in_a = _multi(tmp_path / "a", ["D9a"])
+    expected = (
+        comment.MARKER
+        + "\n"
+        + comment.row_comment(in_a.rows[0], None)
+        + "\n\n"
+        + comment.row_comment(in_b.rows[0], None)
+    )
+    assert comment.body([in_b, in_a], {}) == expected
+
+
+def test_a_ruling_renders_only_for_a_ruled_row(tmp_path: Path) -> None:
+    tail = "Codex: quotes agree, values agree; dispute: "
+    ruled = comment.row_comment(_disputed_row(tmp_path, "ruled"), None).splitlines()[2]
+    open_ = comment.row_comment(_disputed_row(tmp_path, "disputed"), None).splitlines()[2]
+    assert ruled == f'{tail}ruled "r" ([comment]({URL}))'
+    assert open_ == f"{tail}disputed"
+
+
+def test_ruling_arithmetic_and_findings_are_clipped(tmp_path: Path) -> None:
+    row = _disputed_row(tmp_path, "ruled")
+    dispute = {**row.raw["dispute"], "ruling": "z" * 150}
+    row = dataclasses.replace(row, raw={**row.raw, "dispute": dispute, "arithmetic": "z" * 150})
+    lines = comment.row_comment(row, None, ["z" * 200]).splitlines()
+    marker = "...[truncated]"
+    assert lines[1] == f"**D1a** expects \\$42: {'z' * 100}{marker}"
+    assert lines[2] == (
+        f'Codex: quotes agree, values agree; dispute: ruled "{"z" * 100}{marker}" '
+        f"([comment]({URL})); findings: {'z' * 160}{marker}"
     )
