@@ -453,6 +453,43 @@ def test_the_promotion_exemption_needs_same_repo_and_the_release_base(
     assert (errors == []) is exempt
 
 
+def test_a_fork_accept_branch_gets_no_accept_allowance() -> None:
+    fork = _evaluate("accept/x", ["demo.feature"], same_repo=False)
+    assert len(fork) == 1
+    assert "demo.feature" in fork[0]
+    assert _evaluate("accept/x", ["demo.feature"], same_repo=True) == []
+
+
+@pytest.mark.parametrize("line", ["null", "[]", "[1]", "42", '"text"', "true"])
+def test_a_non_object_status_line_is_rejected(line: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ghcli, "gh", lambda *a: line)
+    with pytest.raises(ValueError, match="not a JSON object"):
+        _has_status(SHA)
+
+
+def _page(*rows: tuple[str, str, str]) -> str:
+    return _statuses(*rows) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("newest_page", "older_page", "expected"),
+    [
+        ([("failure", "ci-bot", C)], [("success", "ci-bot", C)], False),
+        ([("success", "ci-bot", C)], [("failure", "ci-bot", C)], True),
+        ([("success", "someone-else", C)], [("success", "ci-bot", C)], True),
+    ],
+)
+def test_latest_wins_across_a_page_boundary(
+    newest_page: list[tuple[str, str, str]],
+    older_page: list[tuple[str, str, str]],
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gh --paginate concatenates the pages in order, newest page first.
+    monkeypatch.setattr(ghcli, "gh", lambda *a: _page(*newest_page) + _page(*older_page))
+    assert _has_status(SHA) is expected
+
+
 def test_a_guarded_change_in_a_middle_commit_is_caught(tmp_path: Path) -> None:
     repo = _fix_branch(tmp_path)
     h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "middle: edit spec")

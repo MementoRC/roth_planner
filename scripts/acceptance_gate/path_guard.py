@@ -51,7 +51,8 @@ def evaluate(
     is_promotion = (
         head_ref == cfg.integration_branch and head_is_same_repo and base_ref == RELEASE_BRANCH
     )
-    may_change = head_ref.startswith(cfg.accept_prefix) or is_promotion
+    is_accept = head_ref.startswith(cfg.accept_prefix) and head_is_same_repo
+    may_change = is_accept or is_promotion
     if guarded and not may_change:
         errors.append(
             f"acceptance paths may change only on {cfg.accept_prefix}* PRs; "

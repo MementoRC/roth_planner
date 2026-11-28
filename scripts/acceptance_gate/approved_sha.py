@@ -66,7 +66,10 @@ def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Ca
             if not line.strip():
                 continue
             status = json.loads(line)
-            creator = status.get("creator") or {}
+            if not isinstance(status, dict):
+                raise ValueError(f"status line is not a JSON object: {line[:60]!r}")
+            creator = status.get("creator")
+            creator = creator if isinstance(creator, dict) else {}
             if (
                 status.get("context") != STATUS_CONTEXT
                 or creator.get("login") not in allowed_creators
