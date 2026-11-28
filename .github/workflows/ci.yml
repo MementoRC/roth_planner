@@ -57,10 +57,12 @@ jobs:
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
     steps:
       - name: Check source branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [ "${{ github.head_ref }}" != "development" ]; then
+          if [ "$HEAD_REF" != "development" ]; then
             echo "❌ PRs to main must come from development branch"
-            echo "   Source: ${{ github.head_ref }}"
+            echo "   Source: $HEAD_REF"
             echo "   Expected: development"
             exit 1
           fi
