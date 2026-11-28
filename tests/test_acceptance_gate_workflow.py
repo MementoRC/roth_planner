@@ -675,6 +675,39 @@ def test_detect_treats_a_differently_cased_guarded_path_as_guarded(work: Path) -
     assert _detect(work)[1]["changed"] == "true"
 
 
+def _drop_from_base(work: Path, rel: str) -> None:
+    """Remove `rel` from origin's main, then move the feature branch onto that new base."""
+    origin = work.parent / "origin"
+    _git(origin, "rm", "-r", "-q", rel)
+    _git(origin, "commit", "-q", "-m", f"drop {rel}")
+    _git(work, "fetch", "-q", "origin")
+    _git(work, "reset", "-q", "--hard", "origin/main")
+
+
+@pytest.mark.parametrize("entry", ["tests/acceptance", "scripts/acceptance_gate"])
+def test_detect_guards_a_symlink_at_the_directory_itself(work: Path, entry: str) -> None:
+    _drop_from_base(work, entry)
+    (work / entry).parent.mkdir(parents=True, exist_ok=True)
+    (work / entry).symlink_to("../engine")
+    _commit(work)
+    assert _detect(work)[1]["changed"] == "true"
+
+
+def test_detect_guards_a_gitlink_at_the_directory_itself(work: Path) -> None:
+    _drop_from_base(work, "tests/acceptance")
+    sha = _git(work, "rev-parse", "HEAD", capture=True)
+    _git(work, "update-index", "--add", "--cacheinfo", f"160000,{sha},tests/acceptance")
+    _git(work, "commit", "-q", "-m", "gitlink")  # no `add -A`: it would drop the dirless gitlink
+    assert _detect(work)[1]["changed"] == "true"
+
+
+def test_detect_does_not_guard_a_sibling_with_the_same_prefix(work: Path) -> None:
+    _put(work, "tests/acceptance_extra/x.py", "X = 1\n")
+    _put(work, "scripts/acceptance_gate_extra/x.py", "X = 1\n")
+    _commit(work)
+    assert _detect(work)[1]["changed"] == "false"
+
+
 def test_detect_sees_a_non_ascii_guarded_path(work: Path) -> None:
     _put(work, "tests/acceptance/café.feature", "Feature: c\n")
     _commit(work)

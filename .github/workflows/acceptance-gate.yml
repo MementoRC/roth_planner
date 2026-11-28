@@ -94,7 +94,8 @@ jobs:
           # Mirrors the guarded and gate paths of .acceptance.yml (both owner-protected).
           # Matched case-insensitively: a differently-cased path is treated as guarded, so a
           # case-folding checkout cannot alias a guarded file past the filter.
-          pattern='^(tests/acceptance/|tests/acceptance\.sha256$|\.acceptance\.yml$|scripts/acceptance_gate/|\.github/workflows/acceptance-gate\.yml$|\.github/actions/acceptance-setup/)'
+          # A directory alternative ends in (/|$) so a symlink or gitlink AT the directory is guarded too.
+          pattern='^(tests/acceptance(/|$)|tests/acceptance\.sha256$|\.acceptance\.yml$|scripts/acceptance_gate(/|$)|\.github/workflows/acceptance-gate\.yml$|\.github/actions/acceptance-setup(/|$))'
           changed=false
           if [ "$HEAD_REF" = "development" ] && [ "$SAME_REPO" = true ]; then
             echo "Promotion PR from the integration branch: every gate job skips."
