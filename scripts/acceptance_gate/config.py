@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
-from scripts.acceptance_gate import gitutil
+from scripts.acceptance_gate import emit, gitutil
 
 CONFIG_NAME = ".acceptance.yml"
 
@@ -245,8 +245,12 @@ def parse_text(text: str) -> Config:
 _REGULAR_MODES = frozenset({"100644", "100755"})
 
 
-def load(repo: Path, ref: str | None = None) -> Config:
-    """Load the config from *ref* (the trusted integration branch), else from the work tree."""
+def load(repo: Path, ref: str | None = None, bootstrap: bool = False) -> Config:
+    """Load the config from *ref* (the trusted integration branch), else from the work tree.
+
+    A *ref* that lacks the config is an error unless *bootstrap* is set: a PR must never
+    be able to supply the config that judges it.
+    """
     if ref:
         if not gitutil.commit_exists(repo, ref):
             raise ConfigError(
@@ -261,9 +265,14 @@ def load(repo: Path, ref: str | None = None) -> Config:
             text = gitutil.show(repo, ref, CONFIG_NAME)
             if text is not None:
                 return parse_text(text)
-        # The integration branch predates the gate: bootstrap from the work tree.
+        if not bootstrap:
+            raise ConfigError(
+                f"{CONFIG_NAME} not found at {ref}; the work tree copy is used only with --bootstrap"
+            )
+        # The integration branch predates the gate (the config PR itself): explicit bootstrap.
         print(
-            f"warning: {CONFIG_NAME} not found at {ref}; using the work tree copy (bootstrap)",
+            f"warning: {emit.escape(CONFIG_NAME)} not found at {emit.escape(ref)}; "
+            "using the work tree copy (bootstrap)",
             file=sys.stderr,
         )
     path = repo / CONFIG_NAME

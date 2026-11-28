@@ -94,8 +94,19 @@ def test_load_bootstrap_falls_back_with_a_warning(
     data = h.config_data()
     data["owner"] = "boot"
     (repo / ".acceptance.yml").write_text(yaml.safe_dump(data))
-    assert config.load(repo, ref="main").owner == "boot"
+    assert config.load(repo, ref="main", bootstrap=True).owner == "boot"
     assert "bootstrap" in capsys.readouterr().err
+
+
+def test_load_without_bootstrap_never_uses_the_work_tree_copy(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    h.commit(repo, {"README.md": "x"}, "no config yet")
+    (repo / ".acceptance.yml").write_text(yaml.safe_dump(h.config_data()))
+    with pytest.raises(config.ConfigError) as caught:
+        config.load(repo, ref="main")
+    assert str(caught.value) == (
+        ".acceptance.yml not found at main; the work tree copy is used only with --bootstrap"
+    )
 
 
 def test_symlinked_work_tree_config_is_rejected(tmp_path: Path) -> None:
