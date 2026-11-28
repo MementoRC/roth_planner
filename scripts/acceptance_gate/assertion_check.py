@@ -10,8 +10,10 @@ as a kill (no re-runs are made).
 
 *work* must be a linked git worktree (its ``.git`` is a file), never the trusted checkout.
 PR code runs between the writes, so every write (each nudge and the restore) goes to a temp
-file in the same directory followed by ``os.replace`` (a symlink is replaced, never followed),
-and the file is re-checked before every nudge. The original bytes are read once, before any
+file in the same directory followed by ``os.replace`` (a symlink is replaced, never followed).
+The directory is opened with O_NOFOLLOW, proven inside *work* through /proc/self/fd (Linux
+only), and every operation is relative to that fd. The file's mode is kept, and the file is
+re-checked before every nudge. The original bytes are read once, before any
 PR code runs, and restored on every path.
 
 A row that is already red on its assertion at head is *deferred* (``CheckResult.deferred``):
@@ -21,7 +23,9 @@ fix merges; a deferred result is not a pass.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import stat
 import uuid
 from collections.abc import Iterator
 from decimal import InvalidOperation
@@ -91,37 +95,64 @@ def _inside(work: Path, path: Path) -> bool:
     return not path.is_symlink() and _dir_inside(work, path)
 
 
-def _read_original(feature: Path) -> bytes:
-    """The file's bytes; a symlink is never followed."""
+def _read_original(feature: Path) -> tuple[bytes, int]:
+    """The file's bytes and permission bits; a symlink is never followed."""
     try:
         fd = os.open(feature, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as exc:
         raise ValueError(f"{feature} cannot be read as a regular file: {exc}") from exc
     with os.fdopen(fd, "rb") as handle:
-        return handle.read()
+        return handle.read(), stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
 
 
-def _write(work: Path, feature: Path, data: bytes, *, restoring: bool = False) -> None:
-    """Replace the file atomically through a temp file; refuse an unsafe target.
+def _open_dir(work: Path, feature: Path) -> int:
+    """An fd on the feature's directory, proven (through /proc, Linux) to be inside *work*."""
+    try:
+        fd = os.open(feature.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise UnsafeFeatureError(f"{feature.parent} cannot be opened safely: {exc}") from exc
+    if not Path(os.path.realpath(f"/proc/self/fd/{fd}")).is_relative_to(work.resolve()):
+        os.close(fd)
+        raise UnsafeFeatureError(f"{feature.parent} is outside the work tree")
+    return fd
+
+
+def _is_link(dir_fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _write(work: Path, feature: Path, data: bytes, mode: int, *, restoring: bool = False) -> None:
+    """Replace the file atomically through a temp file, all relative to one directory fd.
 
     A symlink at the target is refused for a nudge, but replaced (not followed) on restore.
+    The temp file gets *mode*, so the original permission bits survive.
     """
-    if not _dir_inside(work, feature) or (not restoring and feature.is_symlink()):
-        raise UnsafeFeatureError(f"{feature} is no longer a plain file inside the work tree")
-    tmp = feature.with_name(f".{feature.name}.{uuid.uuid4().hex}.tmp")
+    dir_fd = _open_dir(work, feature)
+    name = feature.name
+    tmp = f".{name}.{uuid.uuid4().hex}.tmp"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        if not restoring and _is_link(dir_fd, name):
+            raise UnsafeFeatureError(f"{feature} is no longer a plain file inside the work tree")
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd
+        )
         with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
             handle.write(data)
-        os.replace(tmp, feature)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     finally:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=dir_fd)
+        os.close(dir_fd)
 
 
 def _kind(
-    feature: Path, text: str, work: Path, adapter: Adapter, row_id: str, scratch: Path
+    feature: Path, text: str, work: Path, mode: int, adapter: Adapter, row_id: str, scratch: Path
 ) -> str:
-    _write(work, feature, text.encode("utf-8"))
+    _write(work, feature, text.encode("utf-8"), mode)
     return run_row(work, adapter, row_id, scratch).kind
 
 
@@ -130,7 +161,7 @@ def _survivor_message(row_id: str, description: str, kinds: list[str]) -> str:
         return f"{row_id}: nudging {description} left the row green"
     return (
         f"{row_id}: nudging {description} did not turn the row red on its assertion "
-        f"(up: {kinds[0]}, down: {kinds[1] if len(kinds) > 1 else 'not run'})"
+        f"(up: {kinds[0]}, down: {kinds[1]})"
     )
 
 
@@ -152,11 +183,13 @@ def _plan(row: Row, scenario: Scenario, text: str) -> tuple[list[_Nudge], list[s
     return nudges, missing
 
 
-def _restore(work: Path, feature: Path, original: bytes, row_id: str, errors: list[str]) -> None:
+def _restore(
+    work: Path, feature: Path, original: tuple[bytes, int], row_id: str, errors: list[str]
+) -> None:
     if feature.is_symlink():
         errors.append(f"{row_id}: the feature file was replaced by a symlink while the row ran")
     try:
-        _write(work, feature, original, restoring=True)
+        _write(work, feature, *original, restoring=True)
     except (UnsafeFeatureError, OSError) as exc:
         errors.append(f"{row_id}: the feature file could not be restored: {exc}")
 
@@ -165,13 +198,18 @@ def check_row(
     work: Path, adapter: Adapter, row: Row, scenario: Scenario, scratch: Path
 ) -> CheckResult:
     """Check one row; *work* is a disposable linked worktree holding *scenario*'s file."""
-    if not (work / ".git").is_file():
-        raise ValueError(f"{work} is not a linked git worktree (its .git must be a file)")
+    git = work / ".git"
+    if git.is_symlink() or not git.is_file():
+        raise ValueError(f"{work} is not a linked git worktree (its .git must be a plain file)")
     feature = scenario.path
     if not _inside(work, feature):
         raise ValueError(f"{feature} is outside the work tree {work} or is a symlink")
     original = _read_original(feature)
-    nudges, errors = _plan(row, scenario, original.decode("utf-8", errors="replace"))
+    try:
+        text = original[0].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return CheckResult([f"{row.row_id}: the feature file is not valid UTF-8: {exc}"], [])
+    nudges, errors = _plan(row, scenario, text)
     if errors:
         return CheckResult(errors, [])
     try:
@@ -185,7 +223,9 @@ def check_row(
         for _key, description, variants in nudges:
             kinds: list[str] = []
             for variant in variants:
-                kinds.append(_kind(feature, variant, work, adapter, row.row_id, scratch))
+                kinds.append(
+                    _kind(feature, variant, work, original[1], adapter, row.row_id, scratch)
+                )
                 if kinds[-1] == "assertion":
                     break
             if kinds[-1] != "assertion":

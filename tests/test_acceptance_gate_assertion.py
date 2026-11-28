@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import stat
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -321,3 +323,143 @@ def test_a_value_error_from_a_nudge_run_propagates(
     with pytest.raises(ValueError, match="row id rejected"):
         assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch)
     assert scenario.path.read_text(encoding="utf-8") == h.DEMO_FEATURE
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_the_file_mode_survives_the_nudges_and_the_restore(tmp_path: Path) -> None:
+    work, scratch, cfg, scenario = _setup(tmp_path)
+    scenario.path.chmod(0o600)
+    result = assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch)
+    assert _errors(result) == []
+    assert _mode(scenario.path) == 0o600
+    assert scenario.path.read_text(encoding="utf-8") == h.DEMO_FEATURE
+
+
+def test_the_file_mode_is_kept_while_a_nudge_is_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, scratch, cfg, scenario = _setup(tmp_path)
+    scenario.path.chmod(0o640)
+    seen = []
+
+    def fake(*_args: object, **_kw: object) -> runner.RowRun:
+        seen.append(_mode(scenario.path))
+        return runner.RowRun("D1a", "assertion" if len(seen) > 1 else "passed", "")
+
+    monkeypatch.setattr(assertion_check, "run_row", fake)
+    assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch)
+    assert seen == [0o640, 0o640]
+
+
+def test_a_git_symlink_is_not_a_linked_worktree(tmp_path: Path) -> None:
+    work, scratch, cfg, scenario = _setup(tmp_path)
+    (work / ".git").unlink()
+    target = tmp_path / "gitfile"
+    target.write_text("gitdir: /nonexistent/worktree\n", encoding="utf-8")
+    (work / ".git").symlink_to(target)
+    with pytest.raises(ValueError, match="worktree"):
+        assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch)
+
+
+def test_a_feature_that_is_not_utf8_is_a_row_error_and_stays_intact(tmp_path: Path) -> None:
+    work, scratch, cfg, scenario = _setup(tmp_path)
+    data = h.DEMO_FEATURE.encode("utf-8") + b"# caf\xe9\n"
+    scenario.path.write_bytes(data)
+    errors = _errors(assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch))
+    assert len(errors) == 1
+    assert errors[0].startswith("D1a: the feature file is not valid UTF-8")
+    assert scenario.path.read_bytes() == data
+
+
+def test_read_original_never_follows_a_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "target.feature"
+    target.write_text("secret", encoding="utf-8")
+    link = tmp_path / "link.feature"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="regular file"):
+        assertion_check._read_original(link)
+
+
+def test_a_symlink_at_nudge_time_is_refused_with_its_own_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, scratch, cfg, scenario = _setup(tmp_path)
+    outside = tmp_path / "outside.feature"
+    outside.write_text("untouched", encoding="utf-8")
+
+    def swap(*_args: object, **_kw: object) -> runner.RowRun:
+        scenario.path.unlink()
+        scenario.path.symlink_to(outside)
+        return runner.RowRun("D1a", "passed", "")
+
+    monkeypatch.setattr(assertion_check, "run_row", swap)
+    errors = _errors(assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch))
+    assert any("no longer a plain file" in e for e in errors)
+    assert outside.read_text(encoding="utf-8") == "untouched"
+    assert not scenario.path.is_symlink()
+    assert scenario.path.read_text(encoding="utf-8") == h.DEMO_FEATURE
+
+
+def test_no_temp_file_is_left_when_the_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, scratch, cfg, scenario = _setup(tmp_path)
+
+    def boom(*_args: object, **_kw: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(
+        assertion_check, "run_row", lambda *_a, **_k: runner.RowRun("D1a", "passed", "")
+    )
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError, match="replace failed"):
+        assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch)
+    assert [p.name for p in work.iterdir() if p.name.endswith(".tmp")] == []
+    assert scenario.path.read_text(encoding="utf-8") == h.DEMO_FEATURE
+
+
+def test_a_failed_restore_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work, scratch, cfg, scenario = _setup(tmp_path)
+    calls = []
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("disk gone")
+
+    def fake(*_args: object, **_kw: object) -> runner.RowRun:
+        calls.append(1)
+        if len(calls) == 1:
+            return runner.RowRun("D1a", "passed", "")
+        monkeypatch.setattr(os, "replace", boom)
+        return runner.RowRun("D1a", "assertion", "")
+
+    monkeypatch.setattr(assertion_check, "run_row", fake)
+    errors = _errors(assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch))
+    assert len(errors) == 1
+    assert errors[0].startswith("D1a: the feature file could not be restored")
+    assert [p.name for p in work.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_one_non_affecting_occurrence_of_a_repeated_value_survives(tmp_path: Path) -> None:
+    feature = h.DEMO_FEATURE.replace(
+        "    Then the result is $42\n", "    Then the result is $42\n    And the label is $42\n", 1
+    )
+    label = '@then(parsers.parse("the label is {amount}"))\ndef _label(amount):\n    pass\n\n\n'
+    result_step = '@then(parsers.parse("the result is'
+    steps = h.DEMO_STEPS.replace(result_step, label + result_step)
+    work, scratch, cfg, scenario = _setup(tmp_path, feature=feature, steps=steps)
+    errors = _errors(assertion_check.check_row(work, cfg.adapter, ROW, scenario, scratch))
+    assert errors == ["D1a: nudging $42 on line 7 left the row green"]
+    assert scenario.path.read_text(encoding="utf-8") == feature
+
+
+def test_a_parent_directory_swapped_for_a_symlink_is_refused(tmp_path: Path) -> None:
+    work, _scratch, _cfg, _scenario = _setup(tmp_path)
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (work / "sub").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(assertion_check.UnsafeFeatureError):
+        assertion_check._write(work, work / "sub" / "x.feature", b"data", 0o644)
+    assert list(outside.iterdir()) == []
