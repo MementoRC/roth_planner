@@ -6,6 +6,7 @@ import dataclasses
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -380,24 +381,23 @@ def _sleeper(pid_file: Path) -> Adapter:
 
 def _run_with_failing_waitid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[bool, list[Path]]:
-    """Run a row whose wait loop raises OSError; (child still alive afterwards, run dirs made)."""
+) -> tuple[bool, list[Path], runner.RowRun]:
+    """Run a row whose wait loop raises; (child still alive afterwards, run dirs, the result)."""
     pid_file = tmp_path / "child.pid"
     made = _spy_run_dirs(monkeypatch)
 
     def boom(*_args: object) -> None:
         _wait_for(pid_file)  # let the child start, then fail
-        raise OSError("waitid failed")
+        raise ChildProcessError("waitid failed")
 
     monkeypatch.setattr(runner.os, "waitid", boom)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     pid = 0
     try:
-        with pytest.raises(OSError, match="waitid failed"):
-            runner.run_row(tmp_path, _sleeper(pid_file), "D1a", scratch)
+        result = runner.run_row(tmp_path, _sleeper(pid_file), "D1a", scratch)
         pid = int(pid_file.read_text())
-        return _alive(pid), made
+        return _alive(pid), made, result
     finally:
         if pid and _alive(pid):
             os.kill(pid, 9)  # never leave the sleeper behind if the code under test failed
@@ -406,16 +406,92 @@ def _run_with_failing_waitid(
 def test_the_child_is_killed_and_reaped_when_the_wait_loop_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    alive, _made = _run_with_failing_waitid(tmp_path, monkeypatch)
+    alive, _made, _result = _run_with_failing_waitid(tmp_path, monkeypatch)
     assert not alive
 
 
 def test_the_run_dir_is_removed_when_the_wait_loop_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _alive_after, made = _run_with_failing_waitid(tmp_path, monkeypatch)
+    _alive_after, made, _result = _run_with_failing_waitid(tmp_path, monkeypatch)
     assert made
     assert not any(path.exists() for path in made)
+
+
+def test_a_failing_waitid_is_an_error_result_not_an_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _alive_after, _made, result = _run_with_failing_waitid(tmp_path, monkeypatch)
+    assert result.kind == "error"
+    assert "waitid failed" in result.detail
+
+
+def test_discard_never_raises_even_when_is_dir_does_(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "x"
+    target.write_text("x")
+
+    def denied(self: Path) -> bool:
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "is_dir", denied)
+        runner._discard(target)
+
+
+def test_read_report_closes_the_fd_when_fstat_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = tmp_path / "r.xml"
+    report.write_text("<x/>")
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(*args: Any, **kwargs: Any) -> int:
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def broken_fstat(_fd: int) -> None:
+        raise OSError("fstat failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.os, "open", spy_open)
+        patch.setattr(runner.os, "close", spy_close)
+        patch.setattr(runner.os, "fstat", broken_fstat)
+        assert runner._read_report(report) is None
+    assert opened
+    assert set(opened) <= set(closed)
+
+
+def test_cleanup_survives_a_child_that_makes_its_dirs_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _spy_run_dirs(monkeypatch)
+    code = (
+        "import os\n"
+        "deep = os.path.join(os.environ['HOME'], 'sub', 'deep')\n"
+        "os.makedirs(deep)\n"
+        "open(os.path.join(deep, 'f'), 'w').write('x')\n"
+        "os.chmod(os.path.join(os.environ['HOME'], 'sub'), 0o500)\n"
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    try:
+        runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
+        assert made
+        assert not any(path.exists() for path in made)
+    finally:
+        for run_dir in made:  # do not leave read-only dirs behind if the code under test failed
+            for sub in run_dir.glob("home/sub"):
+                sub.chmod(0o700)
+            shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def test_the_run_dir_with_home_and_tmp_is_removed_after_a_timeout(

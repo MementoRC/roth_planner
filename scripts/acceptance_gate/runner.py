@@ -187,19 +187,35 @@ def _read_report(junit: Path) -> str | None:
         fd = os.open(junit, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
+    try:
+        handle = os.fdopen(fd, "rb") if stat.S_ISREG(os.fstat(fd).st_mode) else None
+    except OSError:
+        handle = None
+    if handle is None:
+        os.close(fd)  # not adopted by a file object, so it is still ours to close
         return None
-    with os.fdopen(fd, "rb") as handle:
+    with handle:
         return handle.read(MAX_JUNIT_BYTES + 1).decode("utf-8", errors="replace")
+
+
+def _rmtree(path: Path) -> None:
+    """Remove a directory tree even if the child chmod-ed parts of it read-only."""
+    subdirs: list[Path] = []
+    with contextlib.suppress(OSError):
+        path.chmod(0o700)
+    with contextlib.suppress(OSError), os.scandir(path) as entries:
+        subdirs = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+    for sub in subdirs:
+        _rmtree(sub)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def _discard(path: Path) -> None:
     """Remove whatever the child left at path: a file, a symlink, or a real directory."""
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path, ignore_errors=True)
-    else:
-        with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError):
+        if path.is_dir() and not path.is_symlink():
+            _rmtree(path)
+        else:
             path.unlink(missing_ok=True)
 
 
@@ -243,13 +259,18 @@ def _execute(
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return None, f"could not start the adapter command: {exc}"
     exited = False
+    problem = ""
     try:
         exited = _exited(proc, timeout)
+    except OSError as exc:  # includes ChildProcessError from waitid
+        problem = f"waiting for the adapter command failed: {exc}"
     finally:
         # Any exit path (timeout, KeyboardInterrupt, a failing waitid): the leader is still
         # unreaped here, so kill the group, then reap the leader.
         _kill_group(proc.pid)
         code = proc.wait()
+    if problem:
+        return None, problem
     if not exited:
         return None, f"timed out after {timeout}s"
     return code, ""
@@ -285,7 +306,7 @@ def run_row(
         kind, detail = classify(_read_report(junit), code, row_id)
         return RowRun(row_id, kind, detail, tail)
     finally:
-        shutil.rmtree(run_dir, ignore_errors=True)
+        _rmtree(run_dir)
         _discard(junit)
 
 
