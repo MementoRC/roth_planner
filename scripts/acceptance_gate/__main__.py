@@ -287,7 +287,7 @@ def _canonical(raw: object) -> object:
     """
     try:
         return yaml.safe_dump(raw, sort_keys=True)
-    except (TypeError, yaml.YAMLError):
+    except Exception:  # noqa: BLE001 - any failure must fail closed (row re-checked)
         return object()
 
 

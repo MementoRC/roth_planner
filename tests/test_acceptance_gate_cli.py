@@ -756,6 +756,18 @@ def test_a_row_whose_raw_form_cannot_be_dumped_counts_as_changed(
     assert _result(out)["rows"] == 1
 
 
+@pytest.mark.parametrize("exc", [ValueError("bad"), RecursionError("deep")])
+def test_canonical_fails_closed_on_any_exception(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> str:
+        raise exc
+
+    monkeypatch.setattr(cli.yaml, "safe_dump", boom)
+    first, second = cli._canonical({"a": 1}), cli._canonical({"a": 1})
+    assert first != second  # a fresh sentinel equals nothing: the row counts as changed
+
+
 def _second_row() -> dict[str, object]:
     return h.row_data(
         id="D2a",
