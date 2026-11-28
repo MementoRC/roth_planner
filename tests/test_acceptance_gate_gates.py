@@ -105,6 +105,37 @@ def test_the_defaults_fail_closed(tmp_path: Path) -> None:
     assert errors == ["issue #9001: live lint not run"]
 
 
+def test_the_default_override_flag_does_not_trust_the_record(tmp_path: Path) -> None:
+    rec = _load(tmp_path, gates={**_GATES, "framing_lint": "fail", "override": _OVERRIDE})
+    errors = gates.evaluate(rec, config_sha_known=True, live_lint_errors=[])
+    assert _has(errors, "no owner override")
+
+
+def test_the_default_ruling_flag_does_not_trust_the_record(tmp_path: Path) -> None:
+    rec = _load(tmp_path, rows=[h.row_data(dispute=_RULED)])
+    errors = gates.evaluate(rec, config_sha_known=True, live_lint_errors=[])
+    assert _has(errors, "ruling not verified")
+
+
+@pytest.mark.parametrize("bad", ["D1a: weak", b"D1a: weak", 5, {"D1a": "x"}, {"D1a: x"}])
+def test_live_lint_errors_must_be_a_list_or_tuple(tmp_path: Path, bad: Any) -> None:
+    errors = _evaluate(_load(tmp_path), live_lint_errors=bad)
+    assert len(errors) == 1
+    assert "live lint errors are not a list or tuple" in errors[0]
+
+
+def test_a_tuple_of_live_lint_errors_is_accepted(tmp_path: Path) -> None:
+    errors = _evaluate(_load(tmp_path), live_lint_errors=("D1a: x",))
+    assert errors == ["issue #9001: live lint: D1a: x"]
+
+
+@pytest.mark.parametrize("url", ["not a url", "https://example.com/x", h.COMMENT_URL + "\n"])
+def test_an_override_url_that_is_not_a_comment_url_does_not_count(tmp_path: Path, url: str) -> None:
+    rec = _load(tmp_path, gates={**_GATES, "framing_lint": "fail"})
+    forged = _with_gates(rec, {**rec.gates, "override": {**_OVERRIDE, "comment_url": url}})
+    assert _has(_evaluate(forged), "no owner override")
+
+
 def test_live_lint_not_run_blocks(tmp_path: Path) -> None:
     errors = _evaluate(_load(tmp_path), live_lint_errors=None)
     assert errors == ["issue #9001: live lint not run"]
@@ -217,6 +248,16 @@ def test_a_missing_or_malformed_sha_is_unknown(repo: _Repo, sha: str) -> None:
 
 @pytest.mark.parametrize("ref", ["main", "heads/main", "origin/main", "--all", "", "HEAD"])
 def test_a_ref_that_is_not_a_full_ref_is_unknown(repo: _Repo, ref: str) -> None:
+    assert gates.config_sha_known(repo.root, repo.tip, ref) is False
+
+
+@pytest.mark.parametrize("sha", [None, 7, b"x"])
+def test_a_non_string_sha_is_unknown(repo: _Repo, sha: Any) -> None:
+    assert gates.config_sha_known(repo.root, sha, _MAIN) is False
+
+
+@pytest.mark.parametrize("ref", [None, "refs/\x00"])
+def test_a_non_string_or_nul_ref_is_unknown(repo: _Repo, ref: Any) -> None:
     assert gates.config_sha_known(repo.root, repo.tip, ref) is False
 
 

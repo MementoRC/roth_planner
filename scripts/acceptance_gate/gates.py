@@ -9,6 +9,13 @@ override, dispute ruling and lint result count only when the CALLER confirms the
 - ``dispute_ruling_verified``: the same check for every ``ruled`` dispute's comment URL.
 - ``live_lint_errors``: the framing lint re-run now on the PR's rows (``None`` = not run).
 
+Task 16 must bind each verification flag to its own input: the config_sha, the override
+comment_url, and each ruling URL are verified separately, and one verification is never reused
+for another.
+
+``gates.intent_check`` is a self-declared agent judgment. It is NOT independently verified and
+relies on owner review; only the framing lint is re-run live.
+
 Every default fails closed. Every failure is an error string; nothing raises on bad input.
 """
 
@@ -20,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.acceptance_gate import config, gitutil
-from scripts.acceptance_gate.record import Record
+from scripts.acceptance_gate.record import COMMENT_URL_RE, Record
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _FULL_REF = "refs/"
@@ -33,6 +40,7 @@ def _has_owner_override(gates: dict[str, Any]) -> bool:
         and isinstance(override.get("override_by"), str)
         and override["override_by"] == "owner"
         and isinstance(override.get("comment_url"), str)
+        and COMMENT_URL_RE.fullmatch(override["comment_url"]) is not None
     )
 
 
@@ -69,6 +77,8 @@ def _record_gate_errors(
 def _lint_errors(rec: Record, live_lint_errors: Sequence[str] | None) -> list[str]:
     if live_lint_errors is None:
         return [f"issue #{rec.issue}: live lint not run"]
+    if not isinstance(live_lint_errors, (list, tuple)):
+        return [f"issue #{rec.issue}: live lint errors are not a list or tuple"]
     return [f"issue #{rec.issue}: live lint: {error}" for error in live_lint_errors]
 
 
