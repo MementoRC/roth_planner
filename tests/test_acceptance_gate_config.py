@@ -52,6 +52,12 @@ def test_adapter_command_substitutes_row_and_junit(tmp_path: Path) -> None:
     assert "--no-cov" in cmd
 
 
+@pytest.mark.parametrize("bad", ["I9001a; rm -rf /", "I9001a\n", "I9001a -k x", "", "i9001a"])
+def test_adapter_command_rejects_row_ids_outside_the_pattern(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(config.ConfigError, match="does not match"):
+        config.load(REPO).adapter.command(bad, tmp_path / "r.xml")
+
+
 def test_missing_key_is_reported() -> None:
     data = h.config_data()
     del data["adapter"]["run"]

@@ -106,7 +106,11 @@ def scenarios_in(path: Path, name_re: re.Pattern[str]) -> list[Scenario]:
 
 
 def spec_files(repo: Path, cfg: Config) -> list[Path]:
-    return sorted({p for pattern in cfg.spec_paths for p in repo.glob(pattern) if p.is_file()})
+    files = {p for pattern in cfg.spec_paths for p in repo.glob(pattern) if p.is_file()}
+    for path in sorted(files):
+        if path.is_symlink():
+            raise SpecError(f"{path}: feature file is a symlink")
+    return sorted(files)
 
 
 def find_scenario(repo: Path, cfg: Config, row_id: str) -> Scenario:

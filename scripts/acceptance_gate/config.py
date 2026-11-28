@@ -58,6 +58,10 @@ class Adapter:
     run_extra: tuple[str, ...]
 
     def command(self, row_id: str, junit: Path) -> list[str]:
+        if not re.fullmatch(self.row_id_pattern, row_id):
+            raise ConfigError(
+                f"row id {row_id!r} does not match adapter pattern {self.row_id_pattern!r}"
+            )
         fields = {"row_id": row_id, "junit": str(junit)}
         return [part.format(**fields) for part in (*self.run, *self.run_extra)]
 
