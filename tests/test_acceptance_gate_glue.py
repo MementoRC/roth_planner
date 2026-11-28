@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from scripts.acceptance_gate import glue_lint
 
 EXPECTED = {("money", Decimal("136200")), ("percent", Decimal("20"))}
@@ -66,6 +68,36 @@ def test_deeply_nested_source_becomes_a_finding_not_a_crash() -> None:
     found = glue_lint.literal_findings("t.py", src, EXPECTED)
     assert [f.rule for f in found] == ["unparsable_glue"]
     assert glue_lint.formula_warnings("t.py", src) == []
+
+
+def test_recursion_error_becomes_a_finding() -> None:
+    src = "x = " + "1+" * 90000 + "1"
+    assert len(src) < glue_lint.MAX_SOURCE_CHARS
+    found = glue_lint.literal_findings("t.py", src, EXPECTED)
+    assert [(f.rule, f.detail) for f in found] == [("unparsable_glue", "nesting too deep to parse")]
+    assert glue_lint.formula_warnings("t.py", src) == []
+
+
+def test_memory_error_becomes_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise MemoryError
+
+    monkeypatch.setattr(glue_lint.ast, "parse", boom)
+    found = glue_lint.literal_findings("t.py", "x = 1\n", EXPECTED)
+    assert [(f.rule, f.detail) for f in found] == [("unparsable_glue", "cannot parse: MemoryError")]
+    assert glue_lint.formula_warnings("t.py", "x = 1\n") == []
+
+
+def test_signed_constants_match_a_negative_expected_value() -> None:
+    expected = {("money", Decimal("-500")), ("percent", Decimal("-20"))}
+    src = "A = -500\nB = -0.2\nC = +500\nD = 500\nE = -(500)\n"
+    found = [(f.line, f.rule) for f in glue_lint.literal_findings("t.py", src, expected)]
+    assert found == [(1, "frozen_literal"), (2, "frozen_literal"), (5, "frozen_literal")]
+
+
+def test_unsigned_operand_of_a_minus_is_not_matched_on_its_own() -> None:
+    src = "A = -500\n"
+    assert glue_lint.literal_findings("t.py", src, {("money", Decimal("500"))}) == []
 
 
 def test_null_byte_becomes_a_finding() -> None:

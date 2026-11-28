@@ -130,6 +130,28 @@ def _parse(path: str, source: str) -> tuple[ast.AST | None, Finding | None]:
         return None, Finding(path, 1, "unparsable_glue", f"cannot parse: {type(exc).__name__}")
 
 
+def _constants(tree: ast.AST) -> list[tuple[int, ast.Constant]]:
+    """Every constant with its line; ``-500`` / ``+500`` fold into one signed constant.
+
+    The operand of a folded sign is not reported on its own (``-500`` is not a hit for ``500``).
+    """
+    signed: dict[int, ast.Constant] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.USub, ast.UAdd))
+            and _number(node.operand) is not None
+            and isinstance(node.operand, ast.Constant)
+        ):
+            value = -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
+            signed[id(node.operand)] = ast.Constant(value=value)
+    return [
+        (node.lineno, signed.get(id(node), node))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+    ]
+
+
 def literal_findings(path: str, source: str, expected: set[literals.Key]) -> list[Finding]:
     """Mandatory findings for one glue file."""
     tree, refusal = _parse(path, source)
@@ -138,11 +160,10 @@ def literal_findings(path: str, source: str, expected: set[literals.Key]) -> lis
     numbers = frozen_values(expected)
     keys = {k for k in expected if k[1] not in _TRIVIAL}
     found = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant):
-            detail = _frozen_detail(node, numbers, keys)
-            if detail:
-                found.append(Finding(path, node.lineno, "frozen_literal", detail))
+    for line, constant in _constants(tree):
+        detail = _frozen_detail(constant, numbers, keys)
+        if detail:
+            found.append(Finding(path, line, "frozen_literal", detail))
     return found + _arithmetic_findings(path, tree)
 
 
