@@ -127,17 +127,39 @@ def row_comment(row: Row, failure_kind: str | None, findings: Sequence[object] =
     return _rendered(row, failure_kind, findings) or _error(row)
 
 
-def _natural(row: Row) -> tuple[int, str, int, str]:
-    """D2a before D10a: (letter prefix, number, suffix); ids of another shape sort last by text."""
-    match = _ROW_ID.fullmatch(str(row.row_id))
+def _text(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - a hostile __str__ must not break ordering
+        return ""
+
+
+_NaturalKey = tuple[int, str, int, str, str, str]
+
+
+def _natural(row: Row) -> _NaturalKey:
+    """D2a before D10a, never raising and total: (shape, prefix, digits, suffix, text).
+
+    The digit group compares by (length, text) once leading zeros are stripped, so no int()
+    conversion can hit Python's digit limit. The full id text is the last tie-breaker
+    (D01a vs D1a). Ids of another shape sort last, by text.
+    """
+    text = _text(row.row_id)
+    match = _ROW_ID.fullmatch(text)
     if match is None:
-        return (1, str(row.row_id), 0, "")
-    return (0, match.group(1), int(match.group(2)), match.group(3))
+        return (1, text, 0, "", "", text)
+    stripped = match.group(2).lstrip("0")
+    return (0, match.group(1), len(stripped), stripped, match.group(3), text)
 
 
 def _ordered(records: Iterable[Record]) -> list[tuple[int, Row, Sequence[object]]]:
     pairs = []
-    for rec in sorted(records, key=lambda r: (r.issue, str(r.path))):
+    records = list(records)
+    try:
+        ordered = sorted(records, key=lambda r: (r.issue, _text(r.path)))
+    except Exception:  # noqa: BLE001 - mixed or odd issue values: fall back to text order
+        ordered = sorted(records, key=lambda r: (_text(r.issue), _text(r.path)))
+    for rec in ordered:
         findings = _dig(rec.gates, "findings")
         shared = findings if isinstance(findings, list) else []
         pairs += [(rec.issue, row, shared) for row in sorted(rec.rows, key=_natural)]

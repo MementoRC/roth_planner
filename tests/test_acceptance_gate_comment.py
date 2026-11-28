@@ -289,3 +289,58 @@ def test_ruling_arithmetic_and_findings_are_clipped(tmp_path: Path) -> None:
         f'Codex: quotes agree, values agree; dispute: ruled "{"z" * 100}{marker}" '
         f"([comment]({URL})); findings: {'z' * 160}{marker}"
     )
+
+
+def _with_ids(rec: record.Record, ids: list[str]) -> record.Record:
+    rows = tuple(dataclasses.replace(rec.rows[0], row_id=i) for i in ids)
+    return dataclasses.replace(rec, rows=rows)
+
+
+def _expected_body(rec: record.Record, ids: list[str]) -> str:
+    by_id = {row.row_id: comment.row_comment(row, None) for row in rec.rows}
+    return comment.MARKER + "\n" + "\n\n".join(by_id[i] for i in ids)
+
+
+def test_a_huge_digit_row_id_does_not_raise_and_sorts_after_a_small_one(tmp_path: Path) -> None:
+    huge = "I" + "9" * 5000 + "a"
+    rec = _with_ids(_rec(tmp_path), [huge, "I2a"])
+    assert comment.body([rec], {}) == _expected_body(rec, ["I2a", huge])
+
+
+def test_leading_zero_ids_order_the_same_whatever_the_input_order(tmp_path: Path) -> None:
+    rec = _with_ids(_rec(tmp_path), ["D1a", "D01a"])
+    flipped = dataclasses.replace(rec, rows=tuple(reversed(rec.rows)))
+    expected = _expected_body(rec, ["D01a", "D1a"])
+    assert comment.body([rec], {}) == expected
+    assert comment.body([flipped], {}) == expected
+
+
+def test_a_mixed_case_hex_run_is_broken(tmp_path: Path) -> None:
+    assert _line(tmp_path, "DeadBeef12") == _wrapped(f"DeadBe{ZW}ef12")
+
+
+def test_hex_runs_next_to_colon_and_hash_are_broken(tmp_path: Path) -> None:
+    assert _line(tmp_path, "abcdef0:#1234567") == _wrapped(f"abcdef{ZW}0:{ZW}#{ZW}123456{ZW}7")
+
+
+def test_a_mixed_case_gh_prefix_is_broken(tmp_path: Path) -> None:
+    assert _line(tmp_path, "Gh-1") == _wrapped(f"Gh{ZW}-1")
+
+
+def test_mailto_and_at_signs_are_broken(tmp_path: Path) -> None:
+    assert _line(tmp_path, "mailto:x@y") == _wrapped(f"mailto:{ZW}x@{ZW}y")
+
+
+def test_a_lone_angle_bracket_is_an_entity(tmp_path: Path) -> None:
+    assert _line(tmp_path, ">") == _wrapped("&gt;")
+
+
+def test_a_double_dot_after_www_keeps_the_second_dot(tmp_path: Path) -> None:
+    assert _line(tmp_path, "www..") == _wrapped("www\\..")
+
+
+def test_an_error_entry_escapes_its_row_id(tmp_path: Path) -> None:
+    row = dataclasses.replace(_rec(tmp_path).rows[0], row_id="D1_a*", raw={})
+    assert comment.row_comment(row, None) == (
+        "**D1\\_a\\*** error: malformed row; no comment rendered"
+    )
