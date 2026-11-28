@@ -6,7 +6,7 @@ assertion check accept only "assertion" as red; anything unreadable fails closed
 
 The adapter command runs PR code, so it is hardened: argv list (no shell), its own process
 group (killed whole on timeout), output sent to files and only a tail kept, and a child
-environment without CI credentials.
+environment built from an allowlist (no CI credentials or runner files).
 
 XML safety: defusedxml is not a dependency of the ci env, so the report is parsed with
 xml.etree under a size cap, and any DOCTYPE/ENTITY declaration is refused before parsing
@@ -37,16 +37,25 @@ _RANK = {"passed": 0, "assertion": 1, "skipped": 2, "missing_step": 3, "crash": 
 _TIMEOUT_SECONDS = 1800
 MAX_JUNIT_BYTES = 5_000_000
 MAX_OUTPUT_BYTES = 4000
-_SECRET_NAMES = frozenset(
+# Child environment allowlist: nothing else is inherited, so unknown CI variables (GITHUB_ENV,
+# GITHUB_PATH, ACTIONS_*, RUNNER_*, SSH_AUTH_SOCK, *_KEY, *_PAT, ...) never reach PR code.
+_ENV_NAMES = frozenset(
     {
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "ACTIONS_RUNTIME_TOKEN",
-        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "PATH",
+        "HOME",
+        "LANG",
+        "TMPDIR",
+        "CI",
+        # pixi locates its cache/config/data through the XDG dirs when they are set.
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        # pixi/rattler fetch packages over TLS; these only name CA bundle locations.
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
     }
 )
-_SECRET_SUFFIX = re.compile(r"(_TOKEN|_SECRET|_PASSWORD|_PASSWD|_API_KEY)$")
+_ENV_PREFIXES = ("LC_", "PIXI_")
 _DOCTYPE = re.compile(r"<!\s*(DOCTYPE|ENTITY)", re.IGNORECASE)
 
 
@@ -104,15 +113,17 @@ def classify(junit_xml: str | None, returncode: int) -> tuple[str, str]:
     )
     if kind in ("passed", "skipped") and returncode != 0:
         return "error", f"report says {kind} but the command exited {returncode}"
+    if kind in ("assertion", "missing_step", "crash") and returncode == 0:
+        return "error", f"report says {kind} but the command exited 0"
     return kind, detail
 
 
 def _child_env() -> dict[str, str]:
-    """The parent environment minus CI credentials (names and common secret suffixes)."""
+    """Only the allowlisted parent variables (see _ENV_NAMES / _ENV_PREFIXES)."""
     return {
         name: value
         for name, value in os.environ.items()
-        if name not in _SECRET_NAMES and not _SECRET_SUFFIX.search(name)
+        if name in _ENV_NAMES or name.startswith(_ENV_PREFIXES)
     }
 
 
@@ -182,7 +193,11 @@ def run_row(
 
 
 def _share_pixi_env(repo: Path, work: Path) -> None:
-    """Reuse the checkout's pixi env when the lock files match; otherwise pixi installs its own."""
+    """Opt-in: link the checkout's pixi env when the lock files match.
+
+    Off by default because the link gives PR code write access to the trusted env
+    (.pth / sitecustomize persistence).
+    """
     env, lock, work_lock = repo / ".pixi", repo / "pixi.lock", work / "pixi.lock"
     if not (env.is_dir() and lock.is_file() and work_lock.is_file()):
         return
@@ -203,7 +218,7 @@ def _remove_worktree(repo: Path, path: Path) -> None:
 
 
 @contextmanager
-def worktree(repo: Path, ref: str, scratch: Path) -> Iterator[Path]:
+def worktree(repo: Path, ref: str, scratch: Path, *, share_pixi: bool = False) -> Iterator[Path]:
     """A detached temp worktree at the exact commit *ref* names; always removed and pruned."""
     sha = gitutil.rev_parse(repo, ref)
     if not gitutil.commit_exists(repo, sha):
@@ -213,7 +228,8 @@ def worktree(repo: Path, ref: str, scratch: Path) -> Iterator[Path]:
     try:
         gitutil.git(repo, "worktree", "add", "--detach", str(path), sha)
         try:
-            _share_pixi_env(repo, path)
+            if share_pixi:
+                _share_pixi_env(repo, path)
             yield path
         finally:
             _remove_worktree(repo, path)

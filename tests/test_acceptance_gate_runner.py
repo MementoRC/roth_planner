@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import sys
 import time
@@ -150,34 +151,79 @@ def test_output_is_bounded_and_not_unbounded_in_memory(tmp_path: Path) -> None:
     assert not any(p.suffix == ".log" for p in scratch.iterdir())
 
 
-def test_the_child_does_not_inherit_ci_secrets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in ("GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "MY_API_SECRET"):
-        monkeypatch.setenv(name, "s3cret")
-    monkeypatch.setenv("KEEP_ME", "visible")
-    seen = tmp_path / "env.txt"
-    code = (
-        "import os\n"
-        f"open({str(seen)!r}, 'w').write(repr(sorted(k for k in os.environ if k in "
-        "('GITHUB_TOKEN','GH_TOKEN','ACTIONS_ID_TOKEN_REQUEST_TOKEN','MY_API_SECRET','KEEP_ME','PATH'))))\n"
-    )
+def test_the_output_tail_is_the_end_of_the_output_not_the_start(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    code = "import sys; sys.stderr.write('STARTMARK' + 'q' * 100_000 + 'ENDMARK')"
+    result = runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
+    assert result.output_tail.endswith("ENDMARK")
+    assert "STARTMARK" not in result.output_tail
+
+
+_SECRETISH = (
+    "GITHUB_ENV",
+    "GITHUB_PATH",
+    "GITHUB_OUTPUT",
+    "GITHUB_STATE",
+    "GITHUB_STEP_SUMMARY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_CACHE_URL",
+    "RUNNER_TEMP",
+    "SSH_AUTH_SOCK",
+    "FOO_KEY",
+    "FOO_PAT",
+    "FOO_CREDENTIALS",
+    "FOO_PASSPHRASE",
+    "MY_API_SECRET",
+)
+_KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "CI", "PIXI_HOME")
+
+
+def _child_env_names(tmp_path: Path) -> set[str]:
+    seen = tmp_path / "env.json"
+    code = f"import os, json\nopen({str(seen)!r}, 'w').write(json.dumps(sorted(os.environ)))\n"
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
-    assert seen.read_text() == "['KEEP_ME', 'PATH']"
+    return set(json.loads(seen.read_text()))
+
+
+def test_the_child_env_is_an_allowlist_not_a_denylist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in (*_SECRETISH, *_KEPT, "UNLISTED_VAR"):
+        monkeypatch.setenv(name, "value")
+    names = _child_env_names(tmp_path)
+    assert not names & set(_SECRETISH)
+    assert "UNLISTED_VAR" not in names
+    assert set(_KEPT) <= names
 
 
 def test_the_command_runs_without_a_shell(tmp_path: Path) -> None:
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     marker = tmp_path / "pwned"
+    # One argv element holding a shell command line: a shell would run `pass` and then
+    # `touch`; without a shell it is a single, nonexistent program name and nothing runs.
     base = h.demo_config().adapter
     adapter = dataclasses.replace(
-        base, run=(sys.executable, "-c", "pass", f"; touch {marker}"), run_extra=()
+        base, run=(f"{sys.executable} -c pass; touch {marker}",), run_extra=()
     )
-    runner.run_row(tmp_path, adapter, "D1a", scratch)
+    result = runner.run_row(tmp_path, adapter, "D1a", scratch)
+    assert result.kind == "error"
+    assert "could not start" in result.detail
     assert not marker.exists()
+
+
+def test_a_failure_report_with_exit_zero_is_an_error() -> None:
+    for body in (
+        '<failure message="assert 1 == 2">x</failure>',
+        '<failure message="AssertionError: no">x</failure>',
+        '<failure message="ZeroDivisionError: x">x</failure>',
+    ):
+        assert runner.classify(_case(body), 0)[0] == "error"
 
 
 # --- hardening: worktree ---------------------------------------------------
@@ -228,6 +274,51 @@ def test_worktree_rejects_a_bad_ref_and_leaves_nothing(tmp_path: Path, ref: str)
         pytest.fail("body must not run")
     assert list(scratch.iterdir()) == []
     assert len(_worktrees(repo)) == 1
+
+
+def _repo_with_pixi_env(tmp_path: Path) -> tuple[Path, Path, Path]:
+    repo = h.init_repo(tmp_path / "repo")
+    h.commit(repo, {**h.demo_files(), "pixi.lock": "lock-v1"}, "base")
+    env = repo / ".pixi"
+    (env / "envs").mkdir(parents=True)
+    (env / "envs" / "marker.txt").write_text("trusted")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    return repo, scratch, env
+
+
+def test_the_pixi_env_is_not_linked_by_default(tmp_path: Path) -> None:
+    repo, scratch, _env = _repo_with_pixi_env(tmp_path)
+    with runner.worktree(repo, "HEAD", scratch) as work:
+        assert not (work / ".pixi").exists()
+        assert not (work / ".pixi").is_symlink()
+
+
+def test_the_pixi_env_is_linked_only_on_opt_in(tmp_path: Path) -> None:
+    repo, scratch, env = _repo_with_pixi_env(tmp_path)
+    with runner.worktree(repo, "HEAD", scratch, share_pixi=True) as work:
+        assert (work / ".pixi").is_symlink()
+        assert (work / ".pixi").resolve() == env.resolve()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_the_shared_pixi_target_survives_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: bool
+) -> None:
+    repo, scratch, env = _repo_with_pixi_env(tmp_path)
+    if fallback:
+        real_git = gitutil.git
+
+        def flaky(repo_path: Path, *args: str) -> str:
+            if args[:2] == ("worktree", "remove"):
+                raise RuntimeError("forced failure")
+            return real_git(repo_path, *args)
+
+        monkeypatch.setattr(runner.gitutil, "git", flaky)
+    with runner.worktree(repo, "HEAD", scratch, share_pixi=True) as work:
+        kept = work
+    assert not kept.exists()
+    assert (env / "envs" / "marker.txt").read_text() == "trusted"
 
 
 def test_worktree_is_removed_after_a_timed_out_row(tmp_path: Path) -> None:
