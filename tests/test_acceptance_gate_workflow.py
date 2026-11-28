@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 import yaml
 
+from scripts.acceptance_gate import framing_lint
 from scripts.acceptance_gate.__main__ import build_parser
 
 REPO = Path(__file__).resolve().parent.parent
@@ -798,3 +799,25 @@ def test_no_job_uses_a_cache() -> None:
             assert "setup-pixi" not in str(step.get("uses", "")), job_id
             if step.get("uses") == "./gate/.github/actions/acceptance-setup":
                 assert step["with"]["cache"] == "false", job_id
+
+
+def test_issue_template_has_the_behaviour_labels_in_order() -> None:
+    text = (REPO / ".github/ISSUE_TEMPLATE/behaviour.md").read_text(encoding="utf-8")
+    section = framing_lint.extract_behaviour(text)
+    assert section is not None
+    labels = [
+        line.split(":", 1)[0] for _, line in section if ":" in line and not line.startswith(" ")
+    ]
+    assert labels == ["Owner intent", "Symptom", "Inputs", "Expected outcome", "Owner decision"]
+
+
+def test_pr_template_carries_the_acceptance_checklist() -> None:
+    text = (REPO / ".github/pull_request_template.md").read_text(encoding="utf-8")
+    assert "## Acceptance PR checklist" in text
+    for item in (
+        "Quote present",
+        "Arithmetic adds up",
+        "Assumptions listed",
+        "Glue asserts frozen values",
+    ):
+        assert item in text
