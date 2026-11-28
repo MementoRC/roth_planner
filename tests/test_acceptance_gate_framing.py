@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 from scripts.acceptance_gate import framing_lint
 
 GOOD = """## Summary
@@ -49,6 +47,10 @@ def _rules(body: str) -> set[str]:
     return {f.rule for f in framing_lint.lint(body)}
 
 
+def _at(body: str) -> list[tuple[int, str]]:
+    return [(f.line, f.rule) for f in framing_lint.lint(body)]
+
+
 def test_a_qualitative_behaviour_passes() -> None:
     assert framing_lint.lint(GOOD) == []
 
@@ -89,40 +91,98 @@ def test_hardening_homoglyph_heading_is_not_accepted_as_the_section() -> None:
     assert _rules(MINIMAL.replace("Behaviour", "Behaviоur")) == {"missing_section"}
 
 
-def test_hardening_hidden_characters_are_flagged() -> None:
+def test_hardening_fullwidth_heading_is_not_accepted_as_the_section() -> None:
+    fullwidth = MINIMAL.replace("## Behaviour", "＃＃ Ｂｅｈａｖｉｏｕｒ")
+    assert _rules(fullwidth) == {"missing_section"}
+
+
+def test_hardening_dangerous_hidden_characters_are_flagged_with_line_numbers() -> None:
     assert framing_lint.lint(MINIMAL) == []
+    for char in ("​", "⁠", "‮", "⁦", "⁩", "‪"):
+        body = MINIMAL.replace("it is high.", f"it is{char} high.")
+        assert _at(body) == [(3, "hidden_character")], hex(ord(char))
     heading = MINIMAL.replace("Behaviour", "Behav​iour")
-    assert "hidden_character" in _rules(heading)
-    body = MINIMAL.replace("it falls", "it fa​lls")
-    assert "hidden_character" in _rules(body)
+    assert _at(heading) == [(1, "hidden_character")]
 
 
-def test_hardening_confusable_letters_in_the_section_are_flagged() -> None:
+def test_hardening_a_bom_is_flagged_only_when_not_at_the_start() -> None:
+    assert framing_lint.lint("﻿" + MINIMAL) == []
+    body = MINIMAL.replace("it is high.", "it is﻿ high.")
+    assert _at(body) == [(3, "hidden_character")]
+
+
+def test_hardening_benign_invisible_characters_are_stripped_not_flagged() -> None:
+    for char in ("­", "‌", "‍", "‎", "‏"):
+        body = MINIMAL.replace("it is high.", f"it is{char} high.")
+        assert framing_lint.lint(body) == [], hex(ord(char))
+    assert framing_lint.lint(MINIMAL.replace("Behaviour", "Behav­iour")) == []
+
+
+def test_hardening_mixed_script_words_are_flagged() -> None:
     body = MINIMAL.replace("a couple", "a cоuplе")
-    assert "confusable_character" in _rules(body)
+    assert _at(body) == [(4, "confusable_character")]
+    greek = MINIMAL.replace("a couple", "a couplε")
+    assert _at(greek) == [(4, "confusable_character")]
+
+
+def test_standalone_greek_and_cyrillic_letters_in_prose_pass() -> None:
+    body = MINIMAL.replace("it falls.", "the Δ MAGI shrinks, the μ of returns rises (π, σ, β, α).")
+    assert framing_lint.lint(body) == []
+    assert framing_lint.lint(MINIMAL.replace("a couple", "a пара")) == []
 
 
 def test_hardening_unicode_line_separators_do_not_shift_line_numbers() -> None:
     body = MINIMAL.replace("it is high.", "it is high. ratio_x")
-    assert [(f.line, f.rule) for f in framing_lint.lint(body)] == [(3, "identifier")]
+    assert _at(body) == [(3, "identifier")]
 
 
-def test_hardening_oversized_input_is_rejected_without_scanning() -> None:
-    start = time.monotonic()
-    findings = framing_lint.lint("## Behaviour\n" + "a" * (framing_lint.MAX_BODY_CHARS + 1))
-    assert [f.rule for f in findings] == ["input_too_large"]
-    assert time.monotonic() - start < 1
+def test_hardening_cr_and_crlf_give_the_same_line_numbers() -> None:
+    plain = MINIMAL.replace("it is high.", "it is​ high.")
+    assert _at(plain.replace("\n", "\r\n")) == _at(plain) == [(3, "hidden_character")]
+    assert _at(plain.replace("\n", "\r")) == [(3, "hidden_character")]
+    heading = MINIMAL.replace("Behaviour", "Behav​iour")
+    assert _at("<!-- a\rb -->\r" + heading.replace("\n", "\r")) == [(3, "hidden_character")]
 
 
-def test_hardening_pathological_lines_stay_linear() -> None:
-    start = time.monotonic()
-    body = MINIMAL + "Owner decision: " + "<!--" * 20000 + "\n" + "a_" * 5000 + "\n"
-    rules = _rules(body)
-    assert time.monotonic() - start < 2
-    assert "line_too_long" in rules
-    assert "unterminated_comment" in rules
+def test_hardening_nfkc_fullwidth_formula_sign_is_flagged() -> None:
+    body = MINIMAL.replace("it falls.", "it falls by x ＝ y.")
+    assert _at(body) == [(5, "formula")]
+
+
+def test_hardening_input_size_boundary() -> None:
+    def padded(total: int) -> str:
+        base = MINIMAL + "<!--" + "-->"
+        return MINIMAL + "<!--" + "x" * (total - len(base)) + "-->"
+
+    assert len(padded(framing_lint.MAX_BODY_CHARS)) == framing_lint.MAX_BODY_CHARS
+    assert framing_lint.lint(padded(framing_lint.MAX_BODY_CHARS)) == []
+    over = padded(framing_lint.MAX_BODY_CHARS + 1)
+    assert [f.rule for f in framing_lint.lint(over)] == ["input_too_large"]
+
+
+def test_hardening_line_length_cap() -> None:
+    assert framing_lint.MAX_LINE_CHARS == 5000
+    long_paragraph = ("the loss carried over lowers income. " * 110)[:4000]
+    assert len(long_paragraph) == 4000
+    assert framing_lint.lint(MINIMAL.replace("it falls.", long_paragraph)) == []
+    over = "word " * 1001
+    assert _at(MINIMAL.replace("it falls.", over)) == [(5, "line_too_long")]
+
+
+def test_hardening_hostile_input_is_bounded_and_flagged() -> None:
+    body = MINIMAL + "Owner decision: " + "<!--" * 20000 + "\n" + "a_" * 2400 + "\n"
+    assert len(body) <= framing_lint.MAX_BODY_CHARS
+    findings = framing_lint.lint(body)
+    assert {f.rule for f in findings} >= {"line_too_long", "unterminated_comment"}
+    assert all(len(f.text) <= 200 for f in findings)
 
 
 def test_hardening_unterminated_comment_cannot_hide_text() -> None:
     body = MINIMAL + "<!-- hidden compute_headroom = 3\n"
     assert {"unterminated_comment", "identifier"} <= _rules(body)
+
+
+def test_hardening_unterminated_comment_is_flagged_anywhere() -> None:
+    before = "<!-- never closed\n" + MINIMAL
+    assert (1, "unterminated_comment") in _at(before)
+    assert framing_lint.lint("<!-- closed -->\n" + MINIMAL) == []

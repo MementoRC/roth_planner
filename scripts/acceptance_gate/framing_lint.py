@@ -17,7 +17,11 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 MAX_BODY_CHARS = 100_000
-MAX_LINE_CHARS = 2_000
+MAX_LINE_CHARS = 5_000
+_ASCII_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+# Bidi controls, zero-width space and word joiner: invisible and able to disguise text.
+_HARD_HIDDEN = frozenset("‪‫‬‭‮⁦⁧⁨⁩​⁠")
+_BOM = "﻿"
 _TEXT_CAP = 200
 
 _LABELS = ("Owner intent", "Symptom", "Inputs", "Expected outcome", "Owner decision")
@@ -77,7 +81,7 @@ def _blank_comments(body: str) -> tuple[str, int | None]:
         pos = end + 3
 
 
-def _is_hidden(ch: str) -> bool:
+def _is_invisible(ch: str) -> bool:
     return unicodedata.category(ch) == "Cf"
 
 
@@ -85,39 +89,73 @@ def _is_confusable(ch: str) -> bool:
     return ord(ch) > 127 and unicodedata.name(ch, "").startswith(_CONFUSABLE_SCRIPTS)
 
 
-def _normalise(line: str) -> tuple[str, list[str]]:
-    """Strip invisible characters, apply NFKC; also return the char-level rules that fired."""
-    rules: list[str] = []
-    if any(_is_hidden(ch) for ch in line):
-        rules.append("hidden_character")
-        line = "".join(ch for ch in line if not _is_hidden(ch))
-    if any(_is_confusable(ch) for ch in line):
+def _is_ascii_letter(ch: str) -> bool:
+    return ch in _ASCII_LETTERS
+
+
+def _mixed_script(line: str) -> bool:
+    """A Greek/Cyrillic letter directly next to an ASCII letter (a look-alike inside a word)."""
+    for i, ch in enumerate(line):
+        if not _is_confusable(ch):
+            continue
+        if (i > 0 and _is_ascii_letter(line[i - 1])) or (
+            i + 1 < len(line) and _is_ascii_letter(line[i + 1])
+        ):
+            return True
+    return False
+
+
+def _strip_invisible(line: str, *, first: bool) -> tuple[str, list[str]]:
+    """Drop invisible characters. Only the dangerous ones are reported."""
+    flagged = False
+    kept: list[str] = []
+    for i, ch in enumerate(line):
+        if not _is_invisible(ch):
+            kept.append(ch)
+        elif ch in _HARD_HIDDEN or (ch == _BOM and not (first and i == 0)):
+            flagged = True
+    return "".join(kept), ["hidden_character"] if flagged else []
+
+
+def _normalise(line: str, *, first: bool = False) -> tuple[str, str, list[str]]:
+    """(invisible-stripped text, its NFKC form, char-level rules that fired).
+
+    Headings are matched on the stripped text, content rules run on the NFKC form.
+    """
+    stripped, rules = _strip_invisible(line, first=first)
+    if _mixed_script(stripped):
         rules.append("confusable_character")
-    return unicodedata.normalize("NFKC", line), rules
+    return stripped, unicodedata.normalize("NFKC", stripped), rules
 
 
 def extract_behaviour(body: str) -> list[tuple[int, str]] | None:
     """(line number, text) pairs of the ## Behaviour section, comments blanked; None if absent."""
-    section = _section(body)
-    return None if section is None else [(n, text) for n, text, _ in section[0]]
+    parsed = _section(body)
+    return None if parsed is None else [(n, text) for n, text, _ in parsed[0]]
 
 
-def _section(body: str) -> tuple[list[tuple[int, str, list[str]]], int | None, int] | None:
-    blanked, open_line = _blank_comments(body[:MAX_BODY_CHARS])
-    lines = blanked.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    normalised = [_normalise(line[: MAX_LINE_CHARS + 1]) for line in lines]
-    start = next((i for i, (text, _) in enumerate(normalised) if _HEADING_RE.match(text)), None)
+def _section(
+    body: str,
+) -> tuple[list[tuple[int, str, list[str]]], int | None, list[str], int] | None:
+    """(section lines, unterminated-comment line, heading-line rules, heading line) or None."""
+    unified = body[:MAX_BODY_CHARS].replace("\r\n", "\n").replace("\r", "\n")
+    blanked, open_line = _blank_comments(unified)
+    lines = blanked.split("\n")
+    normalised = [
+        _normalise(line[: MAX_LINE_CHARS + 1], first=i == 0) for i, line in enumerate(lines)
+    ]
+    start = next((i for i, (raw, _, _) in enumerate(normalised) if _HEADING_RE.match(raw)), None)
     if start is None:
         return None
     section: list[tuple[int, str, list[str]]] = []
     for i in range(start + 1, len(lines)):
-        text, rules = normalised[i]
-        if _NEXT_HEADING_RE.match(text):
+        raw, text, rules = normalised[i]
+        if _NEXT_HEADING_RE.match(raw):
             break
         if len(lines[i]) > MAX_LINE_CHARS:
             rules = [*rules, "line_too_long"]
         section.append((i + 1, text, rules))
-    return section, open_line, start + 1
+    return section, open_line, normalised[start][2], start + 1
 
 
 def _line_findings(number: int, text: str, part: str | None, tagged: bool) -> list[Finding]:
@@ -137,25 +175,15 @@ def _structure(seen: list[str]) -> list[Finding]:
     return found
 
 
-def _heading_findings(body: str) -> list[Finding]:
-    """Hidden characters in the heading line itself (it is outside the section proper)."""
-    blanked, _ = _blank_comments(body[:MAX_BODY_CHARS])
-    for number, line in enumerate(blanked.replace("\r\n", "\n").split("\n"), start=1):
-        text, rules = _normalise(line[: MAX_LINE_CHARS + 1])
-        if _HEADING_RE.match(text):
-            return [Finding(number, rule, text.strip()[:_TEXT_CAP]) for rule in rules]
-    return []
-
-
 def lint(body: str) -> list[Finding]:
     if len(body) > MAX_BODY_CHARS:
         return [Finding(0, "input_too_large", f"more than {MAX_BODY_CHARS} characters")]
     parsed = _section(body)
     if parsed is None:
         return [Finding(0, "missing_section", "## Behaviour")]
-    section, open_line, heading_line = parsed
-    findings = _heading_findings(body)
-    if open_line is not None and open_line > heading_line:
+    section, open_line, heading_rules, heading_line = parsed
+    findings = [Finding(heading_line, rule, "## Behaviour") for rule in heading_rules]
+    if open_line is not None:
         findings.append(Finding(open_line, "unterminated_comment", "<!--"))
     seen: list[str] = []
     part: str | None = None
