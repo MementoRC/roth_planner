@@ -730,6 +730,89 @@ def test_a_row_edit_that_only_changes_a_scalar_type_counts_as_changed(
     assert _result(out)["rows"] == 1
 
 
+def test_a_row_whose_raw_form_cannot_be_dumped_counts_as_changed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    mixed = {"number": "21", "extra": {1: "a", "b": 2}}  # keys of two types
+    row = h.row_data(inputs=mixed)
+    files = {**h.demo_files(), "derivations/9001.yaml": h.record_yaml(h.record_data(rows=[row]))}
+    h.commit(repo, files, "base with a record")
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    gates = {"framing_lint": "pass", "findings": [], "intent_check": "ok", "note": "edited"}
+    data = h.record_data(rows=[row], gates=gates)
+    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(data)}, "touch the record")
+    out = tmp_path / "result.json"
+    real_dump = yaml.safe_dump
+
+    def refuse_sorting(data: object, *args: object, **kwargs: object) -> str:
+        if kwargs.get("sort_keys"):  # what a dumper that cannot order mixed keys does
+            raise TypeError("'<' not supported between instances of 'str' and 'int'")
+        return real_dump(data, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli.yaml, "safe_dump", refuse_sorting)
+    assert main(_args("assertion-check", repo, "--out", str(out))) == 0
+    capsys.readouterr()
+    assert _result(out)["rows"] == 1
+
+
+def _second_row() -> dict[str, object]:
+    return h.row_data(
+        id="D2a",
+        inputs={"number": "1"},
+        expected=["$2"],
+        codex={**h.row_data()["codex"], "expected": ["$2"]},
+    )
+
+
+def _two_spec_repo(tmp_path: Path) -> Path:
+    """One record (D1a in demo.feature, D2a in other.feature) on main; the PR edits it."""
+    repo = h.init_repo(tmp_path / "repo")
+    spec = {"format": "gherkin", "paths": ["demo.feature", "other.feature"]}
+    other = "Feature: Other\n\n  Scenario: D2a: Other\n    Given the number 1\n"
+    other += "    When it is doubled\n    Then the result is $2\n"
+    data = h.record_data(rows=[h.row_data(), _second_row()])
+    files = {
+        **h.demo_files(),
+        ".acceptance.yml": yaml.safe_dump(h.config_data(spec=spec), sort_keys=False),
+        "other.feature": other,
+        "derivations/9001.yaml": h.record_yaml(data),
+    }
+    h.commit(repo, files, "base")
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    return repo
+
+
+def test_only_rows_of_the_edited_spec_rerun_when_two_specs_exist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _two_spec_repo(tmp_path)
+    edited = h.DEMO_FEATURE.replace("Then the result is $42", "Then the result is $41")
+    gates = {"framing_lint": "pass", "findings": [], "intent_check": "ok", "note": "edited"}
+    data = h.record_data(rows=[h.row_data(), _second_row()], gates=gates)
+    files = {"demo.feature": edited, "derivations/9001.yaml": h.record_yaml(data)}
+    h.commit(repo, files, "edit one")
+    out = tmp_path / "result.json"
+    main(_args("assertion-check", repo, "--out", str(out)))
+    capsys.readouterr()
+    result = _result(out)
+    assert result["rows"] == 1
+    assert result["notes"] == ["D2a: unchanged since the base copy of its record; skipped"]
+
+
+def test_a_malformed_changed_spec_reruns_every_row(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    h.commit(repo, {"demo.feature": "this is not gherkin\n"}, "break the spec")
+    out = tmp_path / "result.json"
+    assert main(_args("assertion-check", repo, "--out", str(out))) == 1
+    capsys.readouterr()
+    result = _result(out)
+    assert result["rows"] == 1
+    assert result["errors"]
+
+
 def test_a_record_for_another_issue_is_all_new(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

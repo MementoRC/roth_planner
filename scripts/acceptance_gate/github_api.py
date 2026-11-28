@@ -17,6 +17,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -68,6 +69,12 @@ class OwnerIssue:
     body: str | None  # the live body; None unless the issue is verified
 
 
+def _shutdown_socket(response: Any) -> None:
+    """Best effort, never blocking: shut the response's socket so a blocked read returns."""
+    with contextlib.suppress(Exception):
+        response.fp.raw._sock.shutdown(socket.SHUT_RDWR)  # noqa: SLF001
+
+
 class UrllibClient:
     """GET-only client. *timeout* bounds each socket operation, *deadline* the whole call."""
 
@@ -101,7 +108,8 @@ class UrllibClient:
 
         The per-recv socket timeout cannot bound the whole call (a server dripping one byte
         every few seconds never trips it), so the deadline is enforced from outside: on expiry
-        the response is closed (to unblock the worker) and the call fails.
+        the socket is shut down (to unblock the worker) and the call fails at once. The
+        response is never closed here: ``close`` takes the reader lock the worker's read holds.
         """
         outcome: dict[str, Any] = {}
         opened: list[Any] = []
@@ -120,8 +128,7 @@ class UrllibClient:
         threading.Thread(target=work, daemon=True).start()
         if not done.wait(max(0.0, deadline_at - time.monotonic())):
             for response in opened:
-                with contextlib.suppress(Exception):
-                    response.close()
+                _shutdown_socket(response)
             raise GitHubError(f"GET {path} failed: the deadline of {self.deadline}s passed")
         if "error" in outcome:
             raise outcome["error"]
@@ -143,7 +150,14 @@ class UrllibClient:
             raw = self._fetch(request, path, deadline_at)
         except GitHubError:
             raise
-        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+        except (
+            urllib.error.URLError,
+            OSError,
+            ValueError,
+            http.client.HTTPException,
+            RuntimeError,  # a thread that cannot start
+            TypeError,
+        ) as exc:
             raise GitHubError(f"GET {path} failed: {type(exc).__name__}: {exc}") from exc
         try:
             return json.loads(raw)

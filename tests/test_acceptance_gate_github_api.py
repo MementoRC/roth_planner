@@ -312,7 +312,54 @@ def test_a_read_that_blocks_cannot_outlive_the_total_deadline(
         assert time.monotonic() - started < 1.3
     finally:
         release.set()
-    assert stalled.closed
+
+
+class _CloseBlocksWhileReading(_Stalled):
+    """close() takes the reader's lock, as BufferedReader.close does: it waits for read()."""
+
+    def __init__(self, release: threading.Event) -> None:
+        super().__init__(release)
+        self.read_returned = threading.Event()
+
+    def read(self, limit: int = -1) -> bytes:
+        try:
+            return super().read(limit)
+        finally:
+            self.read_returned.set()
+
+    def close(self) -> None:
+        self.read_returned.wait(5)
+        self.closed = True
+
+
+def test_aborting_on_the_deadline_never_waits_for_the_response_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    stalled = _CloseBlocksWhileReading(release)
+    monkeypatch.setattr(github_api.OPENER, "open", lambda *_a, **_k: stalled)
+    started = time.monotonic()
+    try:
+        with pytest.raises(github_api.GitHubError, match="deadline"):
+            github_api.UrllibClient("t", deadline=0.3).get_json("/repos/example/repo/issues/1")
+        assert time.monotonic() - started < 1.3
+    finally:
+        release.set()
+
+
+def test_a_failed_thread_start_is_a_github_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(_self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    with pytest.raises(github_api.GitHubError, match="RuntimeError"):
+        github_api.UrllibClient("t").get_json("/repos/example/repo/issues/1")
+
+
+def test_a_type_error_from_the_opener_is_a_github_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_open(monkeypatch, TypeError("bad header"))
+    with pytest.raises(github_api.GitHubError, match="TypeError"):
+        github_api.UrllibClient("t").get_json("/repos/example/repo/issues/1")
 
 
 def test_an_open_that_blocks_cannot_outlive_the_total_deadline(

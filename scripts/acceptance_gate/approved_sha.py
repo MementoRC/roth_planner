@@ -50,7 +50,7 @@ def should_record(
 
 
 def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Callable[[str], bool]:
-    allowed = {name.lower() for name in allowed_creators if name.isascii()}
+    allowed = tuple(allowed_creators)
 
     def has_status(sha: str) -> bool:
         _require_full_sha(sha)
@@ -77,8 +77,7 @@ def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Ca
             if (
                 status.get("context") != STATUS_CONTEXT
                 or not isinstance(login, str)
-                or not login.isascii()
-                or login.lower() not in allowed
+                or not any(same_login(login, name) for name in allowed)
             ):
                 continue
             return bool(status.get("state") == "success")

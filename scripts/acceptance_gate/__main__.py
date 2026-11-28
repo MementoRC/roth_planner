@@ -279,9 +279,16 @@ class Context:
         return [row for _issue, row in self.indexed_rows()]
 
 
-def _canonical(raw: object) -> str:
-    """Type-exact text form of a row: unlike ``==``, it keeps 1, true and 1.0 apart."""
-    return yaml.safe_dump(raw, sort_keys=True)
+def _canonical(raw: object) -> object:
+    """Type-exact text form of a row: unlike ``==``, it keeps 1, true and 1.0 apart.
+
+    A row that cannot be dumped yields a fresh sentinel that equals nothing, so it counts as
+    CHANGED (fail closed: it is re-checked rather than skipped).
+    """
+    try:
+        return yaml.safe_dump(raw, sort_keys=True)
+    except (TypeError, yaml.YAMLError):
+        return object()
 
 
 def _load_config(args: argparse.Namespace) -> config.Config:
