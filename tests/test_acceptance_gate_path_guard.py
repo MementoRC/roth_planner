@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from tests import acceptance_gate_helpers as h
 
 CFG = h.demo_config()
 SHA = "b" * 40
+SAME: dict[str, object] = {"head_is_same_repo": True, "base_ref": "main"}
 
 
 def _evaluate(
@@ -21,10 +23,15 @@ def _evaluate(
     sha: str | None = None,
     since: list[str] | None = None,
     ancestor: bool = True,
+    cfg: object = CFG,
+    same_repo: bool = True,
+    base_ref: str = "main",
 ) -> list[str]:
     return path_guard.evaluate(
         head_ref=head_ref,
-        cfg=CFG,
+        head_is_same_repo=same_repo,
+        base_ref=base_ref,
+        cfg=cfg,
         changed_vs_base=changed,
         approved_sha=sha,
         changed_since_approved=since or [],
@@ -45,7 +52,9 @@ def _fix_branch(tmp_path: Path) -> Path:
 
 
 def _guard(repo: Path, approved: str | None = None, head_ref: str = "fix/9001") -> list[str]:
-    return path_guard.check(repo, CFG, base="main", head_ref=head_ref, approved_sha=approved)
+    return path_guard.check(
+        repo, CFG, base="main", head_ref=head_ref, approved_sha=approved, **SAME
+    )
 
 
 def _commit_staged(repo: Path, message: str) -> None:
@@ -85,14 +94,9 @@ def test_check_against_a_real_history(tmp_path: Path) -> None:
     h.commit(repo, {"derivations/9001.yaml": h.record_yaml(h.record_data())}, "record")
     approved = h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "rows")
     h.commit(repo, {"engine_demo.py": h.ENGINE_RIGHT + "\n"}, "fix")
-    assert (
-        path_guard.check(repo, CFG, base="main", head_ref="accept/9001-demo", approved_sha=approved)
-        == []
-    )
+    assert _guard(repo, approved, head_ref="accept/9001-demo") == []
     h.commit(repo, {"test_demo.py": h.WEAK_STEPS}, "weaken glue")
-    errors = path_guard.check(
-        repo, CFG, base="main", head_ref="accept/9001-demo", approved_sha=approved
-    )
+    errors = _guard(repo, approved, head_ref="accept/9001-demo")
     assert "test_demo.py" in errors[0]
 
 
@@ -225,10 +229,11 @@ def test_the_guard_uses_the_integration_branch_config_not_the_prs(tmp_path: Path
         base="main",
         head_ref="fix/9001",
         approved_sha=None,
+        **SAME,
     )
     assert "demo.feature" not in " ".join(own)
     errors = path_guard.check_trusted(
-        repo, integration_ref="main", base="main", head_ref="fix/9001", approved_sha=None
+        repo, integration_ref="main", base="main", head_ref="fix/9001", approved_sha=None, **SAME
     )
     assert "demo.feature" in errors[0]
 
@@ -238,12 +243,12 @@ def test_the_trusted_config_decides_the_exempt_branch(tmp_path: Path) -> None:
     h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "edit spec")
     assert (
         path_guard.check_trusted(
-            repo, integration_ref="main", base="main", head_ref="main", approved_sha=None
+            repo, integration_ref="main", base="main", head_ref="main", approved_sha=None, **SAME
         )
         == []
     )
     assert path_guard.check_trusted(
-        repo, integration_ref="main", base="main", head_ref="fix/9001", approved_sha=None
+        repo, integration_ref="main", base="main", head_ref="fix/9001", approved_sha=None, **SAME
     )
 
 
@@ -251,7 +256,12 @@ def test_a_missing_integration_ref_fails_closed(tmp_path: Path) -> None:
     repo = _fix_branch(tmp_path)
     with pytest.raises(config.ConfigError):
         path_guard.check_trusted(
-            repo, integration_ref="origin/nope", base="main", head_ref="fix/9001", approved_sha=None
+            repo,
+            integration_ref="origin/nope",
+            base="main",
+            head_ref="fix/9001",
+            approved_sha=None,
+            **SAME,
         )
 
 
@@ -307,13 +317,22 @@ def test_deleting_a_guarded_path_after_the_approved_sha_is_caught(tmp_path: Path
 def test_git_errors_fail_closed(tmp_path: Path) -> None:
     repo = _fix_branch(tmp_path)
     with pytest.raises(RuntimeError):
-        path_guard.check(repo, CFG, base="no-such-base", head_ref="fix/9001", approved_sha=None)
+        path_guard.check(
+            repo, CFG, base="no-such-base", head_ref="fix/9001", approved_sha=None, **SAME
+        )
     with pytest.raises(RuntimeError):
         path_guard.check(
-            tmp_path / "not-a-repo", CFG, base="main", head_ref="fix/9001", approved_sha=None
+            tmp_path / "not-a-repo",
+            CFG,
+            base="main",
+            head_ref="fix/9001",
+            approved_sha=None,
+            **SAME,
         )
     with pytest.raises(ValueError, match="option"):
-        path_guard.check(repo, CFG, base="--output=x", head_ref="fix/9001", approved_sha=None)
+        path_guard.check(
+            repo, CFG, base="--output=x", head_ref="fix/9001", approved_sha=None, **SAME
+        )
 
 
 @pytest.mark.parametrize("bad", ["", "abc", "b" * 39, "../x", "b" * 40 + "/../x", "B" * 40])
@@ -333,7 +352,7 @@ def test_status_lookups_refuse_a_malformed_sha_without_calling_gh(
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(ghcli, "gh", lambda *a: calls.append(a) or "")
     with pytest.raises(ValueError, match="full 40"):
-        approved_sha.github_has_status("o/r")("../../x")
+        approved_sha.github_has_status("o/r", allowed_creators=BOT)("../../x")
     with pytest.raises(ValueError, match="full 40"):
         approved_sha.post_status("o/r", "main")
     assert calls == []
@@ -346,17 +365,114 @@ def test_status_lookup_reads_every_page_and_fails_closed_on_gh_errors(
 
     def fake(*args: str) -> str:
         calls.append(args)
-        return "ci\nacceptance-approved-sha\n"
+        return _statuses(("success", "ci-bot", approved_sha.STATUS_CONTEXT))
 
     monkeypatch.setattr(ghcli, "gh", fake)
-    assert approved_sha.github_has_status("o/r")(SHA) is True
+    assert _has_status(SHA) is True
     assert "--paginate" in calls[0]
-    monkeypatch.setattr(ghcli, "gh", lambda *a: "ci\nacceptance-approved-sha-x\n")
-    assert approved_sha.github_has_status("o/r")(SHA) is False
 
     def failing(*_: str) -> str:
         raise RuntimeError("gh api failed")
 
     monkeypatch.setattr(ghcli, "gh", failing)
     with pytest.raises(RuntimeError):
-        approved_sha.github_has_status("o/r")(SHA)
+        _has_status(SHA)
+
+
+BOT = frozenset({"ci-bot"})
+
+
+def _statuses(*rows: tuple[str, str, str]) -> str:
+    """gh --jq '.[]' output: one compact JSON status per line, newest first (GitHub's order)."""
+    return "\n".join(
+        json.dumps({"state": state, "context": ctx, "creator": {"login": login}})
+        for state, login, ctx in rows
+    )
+
+
+def _has_status(sha: str) -> bool:
+    return approved_sha.github_has_status("o/r", allowed_creators=BOT)(sha)
+
+
+C = approved_sha.STATUS_CONTEXT
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([("success", "ci-bot", C)], True),
+        ([("failure", "ci-bot", C)], False),
+        ([("pending", "ci-bot", C)], False),
+        ([("success", "someone-else", C)], False),
+        ([("success", "ci-bot", "other-context")], False),
+        ([("failure", "ci-bot", C), ("success", "ci-bot", C)], False),  # newest first: failure wins
+        ([("success", "ci-bot", C), ("failure", "ci-bot", C)], True),  # older failure superseded
+        ([("failure", "someone-else", C), ("success", "ci-bot", C)], True),  # outsider can't veto
+        ([("success", "someone-else", C), ("failure", "ci-bot", C)], False),
+        ([], False),
+    ],
+)
+def test_only_the_latest_allowed_success_status_counts(
+    rows: list[tuple[str, str, str]], expected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ghcli, "gh", lambda *a: _statuses(*rows))
+    assert _has_status(SHA) is expected
+
+
+def test_a_malformed_status_payload_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ghcli, "gh", lambda *a: "not json")
+    with pytest.raises(ValueError, match="Expecting value"):
+        _has_status(SHA)
+
+
+def test_a_creator_less_status_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    line = json.dumps({"state": "success", "context": C, "creator": None})
+    monkeypatch.setattr(ghcli, "gh", lambda *a: line)
+    assert _has_status(SHA) is False
+
+
+# --- review round 2: exemption and history shapes ---------------------------------------------
+
+DEV = h.demo_config(integration_branch="development")
+
+
+@pytest.mark.parametrize(
+    ("head_ref", "same_repo", "base_ref", "exempt"),
+    [
+        ("development", True, "main", True),
+        ("development", False, "main", False),  # fork branch named like the integration branch
+        ("development", True, "development", False),  # wrong base
+        ("development", True, "fix/other", False),
+        ("fix/1-x", True, "main", False),
+    ],
+)
+def test_the_promotion_exemption_needs_same_repo_and_the_release_base(
+    head_ref: str, same_repo: bool, base_ref: str, exempt: bool
+) -> None:
+    errors = _evaluate(head_ref, ["demo.feature"], cfg=DEV, same_repo=same_repo, base_ref=base_ref)
+    assert (errors == []) is exempt
+
+
+def test_a_guarded_change_in_a_middle_commit_is_caught(tmp_path: Path) -> None:
+    repo = _fix_branch(tmp_path)
+    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "middle: edit spec")
+    h.commit(repo, {"engine_demo.py": h.ENGINE_RIGHT + "\n"}, "innocuous head")
+    assert "demo.feature" in _guard(repo)[0]
+
+
+def test_a_merge_commit_bringing_a_guarded_change_is_caught(tmp_path: Path) -> None:
+    repo = _fix_branch(tmp_path)
+    h.git_run(repo, "checkout", "-q", "-b", "side", "main")
+    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "side edit")
+    h.git_run(repo, "checkout", "-q", "fix/9001")
+    h.commit(repo, {"engine_demo.py": h.ENGINE_RIGHT + "\n"}, "own work")
+    h.git_run(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    assert "demo.feature" in _guard(repo)[0]
+
+
+def test_a_guarded_file_changed_and_restored_after_approval_is_accepted(tmp_path: Path) -> None:
+    repo = _fix_branch(tmp_path)
+    approved = h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "rows")
+    h.commit(repo, {"test_demo.py": h.WEAK_STEPS}, "B")
+    h.commit(repo, {"test_demo.py": h.DEMO_STEPS}, "A again")
+    assert _guard(repo, approved, head_ref="accept/9001-demo") == []

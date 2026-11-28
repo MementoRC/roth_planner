@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterable
 
@@ -47,18 +48,32 @@ def should_record(
     return True, "first code-owner approval"
 
 
-def github_has_status(repo_slug: str) -> Callable[[str], bool]:
+def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Callable[[str], bool]:
     def has_status(sha: str) -> bool:
         _require_full_sha(sha)
         # --paginate: a status hidden beyond page one must not make the rule record a second SHA.
-        contexts = ghcli.gh(
+        out = ghcli.gh(
             "api",
             "--paginate",
             f"repos/{repo_slug}/commits/{sha}/statuses?per_page=100",
             "--jq",
-            ".[].context",
-        ).splitlines()
-        return STATUS_CONTEXT in contexts
+            ".[]",
+        )
+        # GitHub lists statuses newest first, so the first match per context is the current one.
+        # Statuses from creators outside the allowed set are ignored entirely: they can neither
+        # plant the marker nor supersede the real one.
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            status = json.loads(line)
+            creator = status.get("creator") or {}
+            if (
+                status.get("context") != STATUS_CONTEXT
+                or creator.get("login") not in allowed_creators
+            ):
+                continue
+            return bool(status.get("state") == "success")
+        return False
 
     return has_status
 

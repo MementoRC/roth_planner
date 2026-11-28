@@ -16,6 +16,9 @@ from scripts.acceptance_gate import approved_sha as approved
 from scripts.acceptance_gate import config, gitutil
 from scripts.acceptance_gate.config import Config
 
+# The promotion PR is integration branch -> release branch. The config has no key for it.
+RELEASE_BRANCH = "main"
+
 
 def _fold(path: str) -> str:
     """Case- and separator-insensitive form: a case-insensitive checkout must not dodge a rule."""
@@ -40,10 +43,15 @@ def evaluate(
     approved_sha: str | None,
     changed_since_approved: list[str],
     approved_is_ancestor: bool,
+    head_is_same_repo: bool,
+    base_ref: str,
 ) -> list[str]:
     errors = []
     guarded = sorted(p for p in changed_vs_base if _is_guarded(cfg, p))
-    may_change = head_ref.startswith(cfg.accept_prefix) or head_ref == cfg.integration_branch
+    is_promotion = (
+        head_ref == cfg.integration_branch and head_is_same_repo and base_ref == RELEASE_BRANCH
+    )
+    may_change = head_ref.startswith(cfg.accept_prefix) or is_promotion
     if guarded and not may_change:
         errors.append(
             f"acceptance paths may change only on {cfg.accept_prefix}* PRs; "
@@ -65,7 +73,14 @@ def evaluate(
 
 
 def check(
-    repo: Path, cfg: Config, *, base: str, head_ref: str, approved_sha: str | None
+    repo: Path,
+    cfg: Config,
+    *,
+    base: str,
+    head_ref: str,
+    head_is_same_repo: bool,
+    base_ref: str,
+    approved_sha: str | None,
 ) -> list[str]:
     """Run the guard on *repo* (HEAD is the PR head). Git failures raise; they never pass."""
     # Validate and confirm the commit exists before any ancestry test (the SHA is untrusted).
@@ -77,6 +92,8 @@ def check(
     ancestor = known and gitutil.is_ancestor(repo, approved_sha or "", "HEAD")
     return evaluate(
         head_ref=head_ref,
+        head_is_same_repo=head_is_same_repo,
+        base_ref=base_ref,
         cfg=cfg,
         changed_vs_base=gitutil.changed_paths(repo, base),
         approved_sha=approved_sha,
@@ -88,8 +105,23 @@ def check(
 
 
 def check_trusted(
-    repo: Path, *, integration_ref: str, base: str, head_ref: str, approved_sha: str | None
+    repo: Path,
+    *,
+    integration_ref: str,
+    base: str,
+    head_ref: str,
+    head_is_same_repo: bool,
+    base_ref: str,
+    approved_sha: str | None,
 ) -> list[str]:
     """Like check, but the rules come from .acceptance.yml at *integration_ref*, never the PR's."""
     cfg = config.load(repo, integration_ref)
-    return check(repo, cfg, base=base, head_ref=head_ref, approved_sha=approved_sha)
+    return check(
+        repo,
+        cfg,
+        base=base,
+        head_ref=head_ref,
+        head_is_same_repo=head_is_same_repo,
+        base_ref=base_ref,
+        approved_sha=approved_sha,
+    )
