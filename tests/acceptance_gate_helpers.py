@@ -220,6 +220,36 @@ def demo_files(*, engine: str = ENGINE_RIGHT, steps: str = DEMO_STEPS) -> dict[s
     }
 
 
+class FakeGitHub:
+    """An injectable GitHub client: canned JSON per API path; anything else is a lookup failure."""
+
+    def __init__(self, routes: dict[str, Any] | None = None) -> None:
+        self.routes = dict(routes or {})
+        self.calls: list[str] = []
+
+    def get_json(self, path: str) -> Any:
+        from scripts.acceptance_gate import github_api
+
+        self.calls.append(path)
+        if path not in self.routes:
+            raise github_api.GitHubError(f"GET {path} failed: 404")
+        value = self.routes[path]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def issue_comment(
+    comment_id: int, login: str, number: int, slug: str = "example/repo"
+) -> dict[str, Any]:
+    """One route: an issue comment by *login* that sits on issue or PR *number*."""
+    body = {
+        "user": {"login": login},
+        "issue_url": f"https://api.github.com/repos/{slug}/issues/{number}",
+    }
+    return {f"/repos/{slug}/issues/comments/{comment_id}": body}
+
+
 def write_files(root: Path, files: dict[str, str]) -> Path:
     for rel, text in files.items():
         target = root / rel

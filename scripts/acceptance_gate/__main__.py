@@ -13,7 +13,10 @@ is not a pass: the gate must re-run ``assertion-check`` after the fix merges. Th
 readable form is the ``deferred`` list in the ``--out`` JSON.
 
 Subcommands that run PR code (``assertion-check``, ``red-at-base``) refuse a token in their
-environment. All untrusted text is escaped by ``emit`` before it is printed.
+environment. Only ``gates``, ``approved-sha`` and ``path-guard --lookup`` read GitHub (and may
+hold a token); they never run PR code. ``gates`` asks GitHub for every input it cannot trust
+the record to state: the owner's override comment, each ruling comment (separately) and the
+live issue body's framing lint. All untrusted text is escaped by ``emit`` before printing.
 """
 
 from __future__ import annotations
@@ -31,11 +34,15 @@ from pathlib import Path
 from typing import Any
 
 from scripts.acceptance_gate import (
+    approved_sha,
     assertion_check,
     comment,
     config,
     emit,
     framing_lint,
+    gates,
+    ghcli,
+    github_api,
     gitutil,
     glue_lint,
     literals,
@@ -46,6 +53,7 @@ from scripts.acceptance_gate import (
     rows_match,
 )
 from scripts.acceptance_gate.gherkin_rows import SpecError, find_scenario
+from scripts.acceptance_gate.github_api import GitHubClient
 from scripts.acceptance_gate.runner import worktree
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_DEFERRED = 0, 1, 3, 4
@@ -189,9 +197,30 @@ def cmd_record_first(args: argparse.Namespace) -> int:
     return _report(errors, "derivation records were committed first and are unchanged")
 
 
+_SLUG = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
+
+
+def _slug(args: argparse.Namespace) -> str:
+    slug = args.repo_slug or ghcli.repo_slug()
+    if not _SLUG.fullmatch(slug):
+        raise ValueError(f"repository slug {slug!r} is not owner/name")
+    return slug
+
+
+def _has_status(args: argparse.Namespace) -> Callable[[str], bool]:
+    if not args.status_creator:
+        raise ValueError("at least one --status-creator is required")
+    return approved_sha.github_has_status(
+        _slug(args), allowed_creators=frozenset(args.status_creator)
+    )
+
+
 def cmd_path_guard(args: argparse.Namespace) -> int:
     ctx = _context(args)
     approved = args.approved_sha or None
+    if approved is None and args.lookup:
+        commits = gitutil.commits_since(ctx.repo, ctx.base)
+        approved = approved_sha.first_approved(commits, _has_status(args))
     emit.line(f"approved SHA: {approved or 'none yet'}")
     errors = path_guard.check(
         ctx.repo,
@@ -322,7 +351,102 @@ class Command:
     runs_pr_code: bool = False
 
 
+def cmd_approved_sha(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    has_status = _has_status(args)
+    existing = approved_sha.first_approved(
+        gitutil.commits_since(Path(args.repo).resolve(), args.base), has_status
+    )
+    if args.action == "find":
+        if existing:
+            emit.line(existing)
+        return EXIT_OK
+    if not (args.sha and args.state and args.reviewer and args.head_ref):
+        return _report(["record needs --sha, --state, --reviewer and --head-ref"], "")
+    decision, why = approved_sha.should_record(
+        state=args.state,
+        reviewer=args.reviewer,
+        owner=cfg.owner,
+        head_ref=args.head_ref,
+        accept_prefix=cfg.accept_prefix,
+        existing=existing,
+    )
+    emit.line(why)
+    if decision:
+        approved_sha.post_status(_slug(args), args.sha)
+    return EXIT_OK
+
+
+def _override_url(rec: record.Record) -> str | None:
+    override = rec.gates.get("override")
+    url = override.get("comment_url") if isinstance(override, dict) else None
+    return url if isinstance(url, str) else None
+
+
+def _live_lint(client: GitHubClient, slug: str, rec: record.Record) -> list[str] | None:
+    """The framing lint of the issue body as it is NOW; None when it could not be fetched."""
+    try:
+        body = github_api.fetch_issue_body(client, slug, rec.issue)
+    except github_api.GitHubError:
+        return None
+    return [f"{f.rule} (line {f.line}): {f.text}" for f in framing_lint.lint(body)]
+
+
+def _gate_errors(
+    ctx: Context,
+    client: GitHubClient,
+    rec: record.Record,
+    *,
+    slug: str,
+    integration_ref: str,
+    pr: int | None,
+) -> list[str]:
+    """Every gates.evaluate input is computed here on its own; none stands in for another."""
+    numbers = frozenset({rec.issue, *([pr] if pr else [])})
+
+    def verified(url: str, what: str) -> bool:
+        """One comment URL, looked up and judged on its own; a refusal is reported."""
+        verdict = github_api.verify_owner_comment(
+            client, url, owner_login=ctx.cfg.owner, repo_slug=slug, numbers=numbers
+        )
+        if not verdict.ok:
+            emit.warning(f"issue #{rec.issue}: {what} not verified: {verdict.reason}")
+        return verdict.ok
+
+    lint = _live_lint(client, slug, rec)
+    override_url = _override_url(rec)
+    override_ok = override_url is not None and verified(override_url, "override comment")
+    ruling_results = [
+        verified(row.raw["dispute"]["issue_comment_url"], f"ruling comment for {row.row_id}")
+        for row in rec.rows
+        if row.dispute_status == "ruled"
+    ]
+    return gates.evaluate(
+        rec,
+        config_sha_known=gates.config_sha_known(ctx.repo, rec.config_sha, integration_ref),
+        override_verified=override_ok,
+        dispute_ruling_verified=bool(ruling_results) and all(ruling_results),
+        live_lint_errors=lint,
+    )
+
+
+def cmd_gates(args: argparse.Namespace) -> int:
+    ctx = _context(args)
+    slug = _slug(args)
+    client = args.github or github_api.client_from_env()
+    integration_ref = args.integration_ref or f"refs/remotes/origin/{ctx.cfg.integration_branch}"
+    records = ctx.records()
+    errors: list[str] = []
+    for rec in records:
+        errors += _gate_errors(
+            ctx, client, rec, slug=slug, integration_ref=integration_ref, pr=args.pr
+        )
+    return _report(errors, f"record gates passed for {len(records)} record(s)")
+
+
 COMMANDS: dict[str, Command] = {
+    "gates": Command(cmd_gates),
+    "approved-sha": Command(cmd_approved_sha),
     "validate-record": Command(cmd_validate_record),
     "rows-match": Command(cmd_rows_match),
     "glue-lint": Command(cmd_glue_lint),
@@ -353,6 +477,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="use the work-tree .acceptance.yml when the base has none (the config PR only)",
     )
+    github = argparse.ArgumentParser(add_help=False)
+    github.add_argument("--repo-slug", default=None, help="owner/name (default: GITHUB_REPOSITORY)")
+    github.add_argument(
+        "--status-creator",
+        action="append",
+        default=[],
+        help="login allowed to have set the acceptance-approved-sha status (repeatable)",
+    )
     parser = argparse.ArgumentParser(prog="python -m scripts.acceptance_gate", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -362,13 +494,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--body", required=True, help="file holding the issue body")
     for name in ("rows-match", "glue-lint", "record-first"):
         sub.add_parser(name, parents=[diff])
-    p = sub.add_parser("path-guard", parents=[diff])
+    p = sub.add_parser("path-guard", parents=[diff, github])
     p.add_argument("--head-ref", required=True, help="the PR head branch name")
     p.add_argument("--base-branch", required=True, help="the PR base branch NAME, e.g. development")
     p.add_argument(
         "--head-is-same-repo", action="store_true", help="the PR head is in this repository"
     )
-    p.add_argument("--approved-sha", default=None, help="the first-approved commit (40-hex)")
+    sha = p.add_mutually_exclusive_group()
+    sha.add_argument("--approved-sha", default=None, help="the first-approved commit (40-hex)")
+    sha.add_argument(
+        "--lookup", action="store_true", help="find the approved commit through GitHub statuses"
+    )
+    p = sub.add_parser("gates", parents=[diff, github], help="record gates, verified via GitHub")
+    p.add_argument(
+        "--integration-ref", default=None, type=_full_ref, help="default: origin/<branch>"
+    )
+    p.add_argument("--pr", type=int, default=None, help="this PR's number (override/ruling home)")
+    p = sub.add_parser("approved-sha", parents=[diff, github])
+    p.add_argument("action", choices=["find", "record"])
+    for flag in ("--sha", "--state", "--reviewer", "--head-ref"):
+        p.add_argument(flag, default=None)
     p = sub.add_parser("comment", parents=[diff])
     p.add_argument("--red-at-base", default=None, help="the JSON written by red-at-base --out")
     p.add_argument("--out", required=True, help="write the comment body here")
@@ -379,8 +524,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, github: GitHubClient | None = None) -> int:
+    """Run one subcommand. *github* injects the GitHub client (tests); default: from the env."""
     args = build_parser().parse_args(argv)
+    args.github = github
     command = COMMANDS[args.command]
     try:
         if command.runs_pr_code:
