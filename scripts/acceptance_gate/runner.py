@@ -27,6 +27,7 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -46,10 +47,13 @@ _TIMEOUT_SECONDS = 1800
 _POLL_SECONDS = 0.02
 MAX_JUNIT_BYTES = 5_000_000
 MAX_OUTPUT_BYTES = 4000
-_FSIZE_LIMIT = 1 << 30  # largest single file the child may write (RLIMIT_FSIZE)
+# Largest single file the child may write (RLIMIT_FSIZE). It caps one file, not the total:
+# a cap on total disk use is a Task 17 (isolation) decision.
+_FSIZE_LIMIT = 256 * 1024 * 1024
 # RLIMIT_NPROC is deliberately not set: it is per-user, so it would also throttle the parent
 # and any parallel test workers.
-_ROW_ID = re.compile(r"[A-Za-z0-9_.-]+")
+_ID_CHARS = "A-Za-z0-9_.-"
+_ROW_ID = re.compile(rf"[{_ID_CHARS}]+")
 # Child environment allowlist: nothing else is inherited, so unknown CI variables (GITHUB_ENV,
 # GITHUB_PATH, ACTIONS_*, RUNNER_*, SSH_AUTH_SOCK, *_KEY, *_PAT, ...) never reach PR code.
 # HOME and TMPDIR are not passed through: each run gets fresh private ones.
@@ -111,14 +115,23 @@ def _parse(junit_xml: str) -> list[ElementTree.Element] | None:
         return None
 
 
-def _normalise(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", text.lower())
-
-
 def _names_row(case: ElementTree.Element, row_id: str) -> bool:
-    """True when the case name or classname holds the row id as a whole token (D1a, not D1ab)."""
-    token = re.compile(rf"(?<![a-z0-9]){re.escape(_normalise(row_id))}(?![a-z0-9])")
-    return any(token.search(_normalise(case.get(attr) or "")) for attr in ("name", "classname"))
+    """True when the testcase is named for the row. This guards against accidents (a report
+    for another row, a prefix such as D1 vs D1ab), not forgery: the child writes the junit.
+
+    Two accepted forms, both case-sensitive on the row id as given:
+    - the raw row id as a whole token of the name or classname (boundaries are any
+      character outside [A-Za-z0-9_.-], so D1 matches neither D1.2 nor test_D1_2);
+    - the pytest-bdd convention, which this repo's acceptance scenarios ("<ROWID>: ...")
+      follow: the function is named test_<row id lower-cased>_<slug> (plus an optional
+      _<n> de-duplication suffix), so the name is test_<lower id> or starts with it + "_".
+    """
+    name, classname = case.get("name") or "", case.get("classname") or ""
+    raw = re.compile(rf"(?<![{_ID_CHARS}]){re.escape(row_id)}(?![{_ID_CHARS}])")
+    if raw.search(name) or raw.search(classname):
+        return True
+    bdd = f"test_{row_id.lower()}"
+    return name == bdd or name.startswith(f"{bdd}_")
 
 
 def classify(junit_xml: str | None, returncode: int, row_id: str) -> tuple[str, str]:
@@ -169,14 +182,31 @@ def _kill_group(pgid: int) -> None:
 
 
 def _read_report(junit: Path) -> str | None:
-    if not junit.is_file():
+    """The report bytes, or None unless junit is a regular file (a symlink is never followed)."""
+    try:
+        fd = os.open(junit, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
         return None
-    with junit.open("rb") as handle:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as handle:
         return handle.read(MAX_JUNIT_BYTES + 1).decode("utf-8", errors="replace")
 
 
+def _discard(path: Path) -> None:
+    """Remove whatever the child left at path: a file, a symlink, or a real directory."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
 def _limit_child() -> None:
-    resource.setrlimit(resource.RLIMIT_FSIZE, (_FSIZE_LIMIT, _FSIZE_LIMIT))
+    _soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    limit = _FSIZE_LIMIT if hard == resource.RLIM_INFINITY else min(_FSIZE_LIMIT, hard)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 
 
 def _exited(proc: subprocess.Popen[bytes], timeout: float) -> bool:
@@ -210,11 +240,16 @@ def _execute(
             start_new_session=True,
             preexec_fn=_limit_child,  # noqa: PLW1509 - only setrlimit, no locks or threads
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return None, f"could not start the adapter command: {exc}"
-    exited = _exited(proc, timeout)
-    _kill_group(proc.pid)  # the leader is still a zombie here: reap any leftovers it spawned
-    code = proc.wait()
+    exited = False
+    try:
+        exited = _exited(proc, timeout)
+    finally:
+        # Any exit path (timeout, KeyboardInterrupt, a failing waitid): the leader is still
+        # unreaped here, so kill the group, then reap the leader.
+        _kill_group(proc.pid)
+        code = proc.wait()
     if not exited:
         return None, f"timed out after {timeout}s"
     return code, ""
@@ -251,7 +286,7 @@ def run_row(
         return RowRun(row_id, kind, detail, tail)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
-        junit.unlink(missing_ok=True)
+        _discard(junit)
 
 
 def _share_pixi_env(repo: Path, work: Path) -> None:
@@ -272,17 +307,19 @@ def _share_pixi_env(repo: Path, work: Path) -> None:
 
 def _remove_worktree(repo: Path, path: Path) -> None:
     link = path / ".pixi"
-    if link.is_symlink():
-        link.unlink()
     try:
-        gitutil.git(repo, "worktree", "remove", "--force", str(path))
-    except RuntimeError:
-        shutil.rmtree(path, ignore_errors=True)
-    with contextlib.suppress(RuntimeError):
-        gitutil.git(repo, "worktree", "prune")
-    if path.exists():
-        _LOG.error("leftover worktree could not be removed: %s", path)
-        raise RuntimeError(f"leftover worktree could not be removed: {path}")
+        if link.is_symlink():
+            link.unlink()
+    finally:  # even if the link cannot be removed, still remove and prune the worktree
+        try:
+            gitutil.git(repo, "worktree", "remove", "--force", str(path))
+        except RuntimeError:
+            shutil.rmtree(path, ignore_errors=True)
+        with contextlib.suppress(RuntimeError):
+            gitutil.git(repo, "worktree", "prune")
+        if path.exists():
+            _LOG.error("leftover worktree could not be removed: %s", path)
+            raise RuntimeError(f"leftover worktree could not be removed: {path}")
 
 
 @contextmanager

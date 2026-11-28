@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from scripts.acceptance_gate import gitutil, runner
+from scripts.acceptance_gate.config import Adapter
 from tests import acceptance_gate_helpers as h
 
 
@@ -46,6 +47,7 @@ def _classify(xml: str | None, code: int) -> tuple[str, str]:
         (_case('<failure message="ZeroDivisionError: division by zero">x</failure>'), 1, "crash"),
         (_case('<skipped message="skip"/>'), 0, "skipped"),
         ('<testsuites><testsuite tests="0"/></testsuites>', 5, "not_collected"),
+        ('<testsuites><testsuite tests="0"/></testsuites>', 1, "error"),
         (None, 2, "error"),
     ],
 )
@@ -108,7 +110,7 @@ def test_no_testcases_with_exit_zero_is_an_error() -> None:
 # --- hardening: process control --------------------------------------------
 
 
-def _adapter(*code: str) -> object:
+def _adapter(*code: str) -> Adapter:
     base = h.demo_config().adapter
     return dataclasses.replace(base, run=(sys.executable, "-c", *code), run_extra=())
 
@@ -149,7 +151,7 @@ def test_output_is_bounded_and_not_unbounded_in_memory(tmp_path: Path) -> None:
     result = runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
     assert result.kind == "error"
     assert len(result.output_tail) <= runner.MAX_OUTPUT_BYTES
-    assert not any(p.suffix == ".log" for p in scratch.iterdir())
+    assert list(scratch.iterdir()) == []  # nothing (logs, junit) is left behind
 
 
 def test_the_output_tail_is_the_end_of_the_output_not_the_start(tmp_path: Path) -> None:
@@ -315,10 +317,20 @@ def test_the_group_is_killed_before_the_leader_is_reaped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[str] = []
+    unreaped_at_kill: list[bool] = []
+    waitid_flags: list[int] = []
     real_killpg = os.killpg
+    real_waitid = os.waitid
+
+    def spy_waitid(idtype: int, ident: int, options: int) -> Any:
+        waitid_flags.append(options)
+        return real_waitid(idtype, ident, options)
 
     def spy_killpg(pgid: int, sig: int) -> None:
         events.append("killpg")
+        # still a zombie (reapable) at this point, so the pid cannot have been recycled
+        probe = real_waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        unreaped_at_kill.append(probe is not None)
         real_killpg(pgid, sig)
 
     class SpyPopen(subprocess.Popen):  # type: ignore[type-arg]
@@ -327,6 +339,7 @@ def test_the_group_is_killed_before_the_leader_is_reaped(
             return super().wait(timeout)
 
     monkeypatch.setattr(runner.os, "killpg", spy_killpg)
+    monkeypatch.setattr(runner.os, "waitid", spy_waitid)
     monkeypatch.setattr(runner.subprocess, "Popen", SpyPopen)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -334,9 +347,183 @@ def test_the_group_is_killed_before_the_leader_is_reaped(
     assert "killpg" in events
     assert "wait" in events
     assert events.index("killpg") < events.index("wait")
+    assert waitid_flags
+    assert all(flags & os.WNOWAIT for flags in waitid_flags)
+    assert unreaped_at_kill == [True]
 
 
-def _report_adapter(xml: str) -> Any:
+def _wait_for(path: Path) -> None:
+    for _ in range(100):
+        if path.exists() and path.read_text():
+            return
+        time.sleep(0.05)
+
+
+def _spy_run_dirs(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Record every private run dir run_row creates."""
+    made: list[Path] = []
+    real_mkdtemp = runner.tempfile.mkdtemp
+
+    def spy_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        made.append(Path(real_mkdtemp(*args, **kwargs)))
+        return str(made[-1])
+
+    monkeypatch.setattr(runner.tempfile, "mkdtemp", spy_mkdtemp)
+    return made
+
+
+def _sleeper(pid_file: Path) -> Adapter:
+    return _adapter(
+        f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+
+
+def _run_with_failing_waitid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[bool, list[Path]]:
+    """Run a row whose wait loop raises OSError; (child still alive afterwards, run dirs made)."""
+    pid_file = tmp_path / "child.pid"
+    made = _spy_run_dirs(monkeypatch)
+
+    def boom(*_args: object) -> None:
+        _wait_for(pid_file)  # let the child start, then fail
+        raise OSError("waitid failed")
+
+    monkeypatch.setattr(runner.os, "waitid", boom)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    pid = 0
+    try:
+        with pytest.raises(OSError, match="waitid failed"):
+            runner.run_row(tmp_path, _sleeper(pid_file), "D1a", scratch)
+        pid = int(pid_file.read_text())
+        return _alive(pid), made
+    finally:
+        if pid and _alive(pid):
+            os.kill(pid, 9)  # never leave the sleeper behind if the code under test failed
+
+
+def test_the_child_is_killed_and_reaped_when_the_wait_loop_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alive, _made = _run_with_failing_waitid(tmp_path, monkeypatch)
+    assert not alive
+
+
+def test_the_run_dir_is_removed_when_the_wait_loop_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _alive_after, made = _run_with_failing_waitid(tmp_path, monkeypatch)
+    assert made
+    assert not any(path.exists() for path in made)
+
+
+def test_the_run_dir_with_home_and_tmp_is_removed_after_a_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _spy_run_dirs(monkeypatch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = runner.run_row(
+        tmp_path, _adapter("import time; time.sleep(60)"), "D1a", scratch, timeout=1
+    )
+    assert "timed out" in result.detail
+    assert made
+    assert not any(path.exists() for path in made)
+    assert list(scratch.iterdir()) == []
+
+
+def test_the_fsize_limit_is_256_mib() -> None:
+    assert runner._FSIZE_LIMIT == 256 * 1024 * 1024
+
+
+def test_the_rlimit_is_clamped_to_a_lower_hard_limit() -> None:
+    code = (
+        "import resource\n"
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, 100_000))\n"
+        "from scripts.acceptance_gate import runner\n"
+        "runner._limit_child()\n"
+        "print(resource.getrlimit(resource.RLIMIT_FSIZE)[0])\n"
+    )
+    repo_root = Path(runner.__file__).resolve().parents[2]
+    done = subprocess.run(  # noqa: S603 - fixed argv, test-only
+        [sys.executable, "-c", code], cwd=repo_root, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr[-300:]
+    assert done.stdout.strip() == "100000"
+
+
+def test_a_failing_preexec_is_an_error_not_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object) -> None:
+        raise ValueError("no rlimit for you")
+
+    monkeypatch.setattr(runner.resource, "setrlimit", broken)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = runner.run_row(tmp_path, _adapter("pass"), "D1a", scratch)
+    assert result.kind == "error"
+    assert "could not start" in result.detail
+
+
+def test_a_junit_path_turned_into_a_directory_is_an_error_not_a_crash(tmp_path: Path) -> None:
+    code = "import os, sys; os.mkdir(sys.argv[1]); open(sys.argv[1] + '/f', 'w').write('x')"
+    base = h.demo_config().adapter
+    adapter = dataclasses.replace(base, run=(sys.executable, "-c", code), run_extra=("{junit}",))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = runner.run_row(tmp_path, adapter, "D1a", scratch)
+    assert result.kind == "error"
+    assert list(scratch.iterdir()) == []
+
+
+def test_a_junit_symlink_is_not_followed(tmp_path: Path) -> None:
+    good = '<testsuites><testsuite><testcase name="test_d1a_doubling"/></testsuite></testsuites>'
+    code = (
+        "import os, sys\n"
+        "real = sys.argv[1] + '.real'\n"
+        f"open(real, 'w').write({good!r})\n"
+        "os.symlink(real, sys.argv[1])\n"
+    )
+    base = h.demo_config().adapter
+    adapter = dataclasses.replace(base, run=(sys.executable, "-c", code), run_extra=("{junit}",))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    assert runner.run_row(tmp_path, adapter, "D1a", scratch).kind == "error"
+
+
+def _named_case(name: str, classname: str = "") -> str:
+    return (
+        "<testsuites><testsuite>"
+        f'<testcase name="{name}" classname="{classname}"/></testsuite></testsuites>'
+    )
+
+
+@pytest.mark.parametrize(
+    ("row_id", "name", "classname", "matches"),
+    [
+        ("D1a", "test_d1a_doubling", "", True),  # pytest-bdd: lower-cased test_<row>_<slug>
+        ("D1a", "test_d1a_doubling_1", "", True),  # pytest-bdd de-duplication suffix
+        ("D1a", "test_d1a", "", True),
+        ("D1a", "test_x[D1a]", "", True),  # raw id as a whole token
+        ("D1a", "step", "demo::D1a", True),  # classname-only match
+        ("D1", "test_D1_2", "", False),
+        ("D1", "D1.2", "", False),
+        ("D1", "test_d1ab_x", "", False),
+        ("D1-a", "D1_a", "", False),
+        ("D1_a", "D1.a", "", False),
+        ("D1.a", "D1-a", "", False),
+        ("D1A", "D1a", "", False),
+        ("D1a", "test_other", "", False),
+    ],
+)
+def test_the_row_token_match(row_id: str, name: str, classname: str, matches: bool) -> None:
+    kind = runner.classify(_named_case(name, classname), 0, row_id)[0]
+    assert (kind == "passed") is matches
+
+
+def _report_adapter(xml: str) -> Adapter:
     code = f"import sys; open(sys.argv[1], 'w').write({xml!r})"
     base = h.demo_config().adapter
     return dataclasses.replace(base, run=(sys.executable, "-c", code), run_extra=("{junit}",))
@@ -346,7 +533,7 @@ def _report_adapter(xml: str) -> Any:
     ("body", "kind"),
     [
         ('<testcase name="test_d1a_doubling"/>', "passed"),
-        ('<testcase classname="demo.test_d1a_group" name="step"/>', "passed"),
+        ('<testcase classname="demo::D1a" name="step"/>', "passed"),
         ('<testcase name="test_d2z_other"/>', "error"),
         ('<testcase name="test_d1ab_near_miss"/>', "error"),
         ('<testcase name="test_d1a_one"/><testcase name="test_d1a_two"/>', "error"),
@@ -551,6 +738,28 @@ def test_a_leftover_worktree_is_logged_and_raised(
     ):
         pass
     assert "leftover" in caplog.text
+
+
+def test_the_worktree_is_still_removed_when_unlinking_the_pixi_link_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, scratch, _env = _repo_with_pixi_env(tmp_path)
+    real_unlink = Path.unlink
+
+    def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == ".pixi":
+            raise PermissionError("cannot unlink")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    kept: list[Path] = []
+    with (
+        pytest.raises(PermissionError),
+        runner.worktree(repo, "HEAD", scratch, share_pixi=True) as work,
+    ):
+        kept.append(work)
+    assert not kept[0].exists()
+    assert len(_worktrees(repo)) == 1
 
 
 def test_worktree_is_removed_after_a_timed_out_row(tmp_path: Path) -> None:
