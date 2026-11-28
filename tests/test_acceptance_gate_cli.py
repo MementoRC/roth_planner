@@ -658,6 +658,78 @@ def test_a_changed_row_is_run_again(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert capsys.readouterr().out == "every expected value of 1 row(s) is asserted\n"
 
 
+def _result(out: Path) -> dict[str, object]:
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_a_spec_only_then_edit_is_caught_by_rows_match_and_assertion_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    edited = h.DEMO_FEATURE.replace("Then the result is $42", "Then the result is $41")
+    h.commit(repo, {"demo.feature": edited}, "edit only the Then value")
+    assert main(_args("rows-match", repo)) == 1
+    assert "::error::D1a: Then steps assert " in capsys.readouterr().out
+    out = tmp_path / "result.json"
+    main(_args("assertion-check", repo, "--out", str(out)))
+    capsys.readouterr()
+    result = _result(out)
+    assert result["rows"] == 1
+    assert _SKIPPED not in result["notes"]  # type: ignore[operator]
+
+
+def test_a_glue_only_edit_reruns_every_row(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    h.commit(repo, {"test_demo.py": h.WEAK_STEPS}, "weaken only the glue")
+    assert main(_args("assertion-check", repo)) == 1
+    assert capsys.readouterr().out == "::error::D1a: nudging $42 on line 6 left the row green\n"
+
+
+def test_a_deleted_scenario_with_an_unchanged_record_row_is_flagged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    gone = h.DEMO_FEATURE.replace(
+        "  Scenario: D1a: Doubling\n    Given the number 21\n"
+        "    When it is doubled\n    Then the result is $42\n\n",
+        "",
+    )
+    assert gone != h.DEMO_FEATURE
+    h.commit(repo, {"demo.feature": gone}, "delete the scenario")
+    assert main(_args("rows-match", repo)) == 1
+    assert "::error::row D1a: expected exactly one scenario named 'D1a: ...', found 0\n" in (
+        capsys.readouterr().out
+    )
+
+
+def test_red_at_base_still_skips_a_row_whose_record_is_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    h.commit(repo, {"test_demo.py": h.WEAK_STEPS}, "glue only")
+    assert main(_args("red-at-base", repo)) == 0
+    assert capsys.readouterr().out == "0 row(s) fail on their assertion at base\n"
+
+
+@pytest.mark.parametrize(("before", "after"), [(1, True), (5, 5.0)])
+def test_a_row_edit_that_only_changes_a_scalar_type_counts_as_changed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], before: object, after: object
+) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    old = h.row_data(inputs={"number": "21", "extra": before})
+    files = {**h.demo_files(), "derivations/9001.yaml": h.record_yaml(h.record_data(rows=[old]))}
+    h.commit(repo, files, "base with a record")
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    new = h.row_data(inputs={"number": "21", "extra": after})
+    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(h.record_data(rows=[new]))}, "retype")
+    out = tmp_path / "result.json"
+    assert main(_args("assertion-check", repo, "--out", str(out))) == 0
+    capsys.readouterr()
+    assert _result(out)["rows"] == 1
+
+
 def test_a_record_for_another_issue_is_all_new(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -238,6 +238,30 @@ def test_should_record_and_the_status_creator_compare_case_insensitively(
     assert has_status("a" * 40) is True
 
 
+def test_a_kelvin_sign_login_is_neither_the_owner_nor_an_allowed_creator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decision, _why = approved_sha.should_record(
+        state="approved",
+        reviewer="King",  # the Kelvin sign lowercases to "k"
+        owner="king",
+        head_ref="accept/1",
+        accept_prefix="accept/",
+        existing=None,
+    )
+    assert decision is False
+    line = json.dumps(
+        {
+            "context": "acceptance-approved-sha",
+            "state": "success",
+            "creator": {"login": "King"},
+        }
+    )
+    monkeypatch.setattr(approved_sha.ghcli, "gh", lambda *_a: line)
+    has_status = approved_sha.github_has_status("o/r", allowed_creators=frozenset({"king"}))
+    assert has_status("a" * 40) is False
+
+
 def test_live_lint_text_cannot_open_a_workflow_command(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

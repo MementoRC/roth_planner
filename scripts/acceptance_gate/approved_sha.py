@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Iterable
 
 from scripts.acceptance_gate import ghcli
+from scripts.acceptance_gate.github_api import same_login
 
 STATUS_CONTEXT = "acceptance-approved-sha"
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -39,7 +40,7 @@ def should_record(
 ) -> tuple[bool, str]:
     if state.lower() != "approved":
         return False, "the review is not an approval"
-    if reviewer.lower() != owner.lower():  # GitHub logins are case-insensitive
+    if not same_login(reviewer, owner):  # GitHub logins are ASCII and case-insensitive
         return False, f"reviewer {reviewer} is not the code owner"
     if not head_ref.startswith(accept_prefix):
         return False, "not an acceptance PR"
@@ -49,7 +50,7 @@ def should_record(
 
 
 def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Callable[[str], bool]:
-    allowed = {name.lower() for name in allowed_creators}
+    allowed = {name.lower() for name in allowed_creators if name.isascii()}
 
     def has_status(sha: str) -> bool:
         _require_full_sha(sha)
@@ -76,6 +77,7 @@ def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Ca
             if (
                 status.get("context") != STATUS_CONTEXT
                 or not isinstance(login, str)
+                or not login.isascii()
                 or login.lower() not in allowed
             ):
                 continue

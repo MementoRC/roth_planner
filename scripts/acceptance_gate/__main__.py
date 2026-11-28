@@ -36,6 +36,8 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, NoReturn
 
+import yaml
+
 from scripts.acceptance_gate import (
     approved_sha,
     assertion_check,
@@ -55,7 +57,7 @@ from scripts.acceptance_gate import (
     red_at_base,
     rows_match,
 )
-from scripts.acceptance_gate.gherkin_rows import SpecError, find_scenario
+from scripts.acceptance_gate.gherkin_rows import SpecError, find_scenario, scenarios_in
 from scripts.acceptance_gate.github_api import GitHubClient
 from scripts.acceptance_gate.runner import worktree
 
@@ -203,15 +205,24 @@ class Context:
                 return None
 
     def selected_rows(self) -> tuple[list[tuple[int, record.Row]], list[str]]:
-        """Rows that are NEW or CHANGED against the base copy of their record, plus skip notes."""
+        """Rows that are NEW or CHANGED against the base copy of their record, plus skip notes.
+
+        This is the red-at-base selection: an existing row was already red at an earlier base,
+        so only a new or edited row owes a fresh red-at-base proof. Rows are compared as
+        canonical YAML text, so 1, true and 1.0 are different values.
+        """
         chosen: list[tuple[int, record.Row]] = []
         skipped: list[str] = []
         for rec in self.records():
             base = self._base_record(rec.path.relative_to(self.repo).as_posix())
             same = base is not None and base.issue == rec.issue
-            known = {row.row_id: row.raw for row in base.rows} if base is not None and same else {}
+            known = (
+                {row.row_id: _canonical(row.raw) for row in base.rows}
+                if base is not None and same
+                else {}
+            )
             for row in rec.rows:
-                if known.get(row.row_id) == row.raw:
+                if known.get(row.row_id) == _canonical(row.raw):
                     skipped.append(
                         f"{row.row_id}: unchanged since the base copy of its record; skipped"
                     )
@@ -219,8 +230,58 @@ class Context:
                     chosen.append((rec.issue, row))
         return chosen, skipped
 
+    @property
+    def specs_changed(self) -> bool:
+        """Any spec file touched, deleted ones included."""
+        return any(self.cfg.is_spec(p) for p in self.changed)
+
+    @property
+    def glue_changed(self) -> bool:
+        return any(self.cfg.is_glue(p) for p in self.changed)
+
+    def _rows_in_changed_specs(self) -> set[str] | None:
+        """Row ids of the scenarios in the changed spec files that still exist; None if one of
+        them cannot be parsed (the caller then re-runs everything)."""
+        ids: set[str] = set()
+        for rel in self.changed:
+            path = self.repo / rel
+            if not (self.cfg.is_spec(rel) and path.is_file()) or path.is_symlink():
+                continue
+            try:
+                ids |= {s.row_id for s in scenarios_in(path, self.cfg.adapter.scenario_name)}
+            except SpecError:
+                return None
+        return ids
+
+    def assertion_rows(self) -> tuple[list[tuple[int, record.Row]], list[str]]:
+        """New or changed rows, plus rows an edit elsewhere could have broken.
+
+        An unchanged record row is re-run when its scenario sits in a changed spec file, and
+        every row is re-run when a glue file changed (which scenarios use which glue is not
+        mapped; all rows is the safe superset).
+        """
+        chosen, skipped = self.selected_rows()
+        if not (self.specs_changed or self.glue_changed):
+            return chosen, skipped
+        in_specs = None if self.glue_changed else self._rows_in_changed_specs()
+        have = {row.row_id for _issue, row in chosen}
+        extra = [
+            (rec.issue, row)
+            for rec in (*self.loaded[0], *self.loaded[1])
+            for row in rec.rows
+            if row.row_id not in have and (in_specs is None or row.row_id in in_specs)
+        ]
+        rerun = {row.row_id for _issue, row in extra}
+        notes = [n for n in skipped if n.split(":", 1)[0] not in rerun]
+        return [*chosen, *extra], notes
+
     def rows(self) -> list[record.Row]:
         return [row for _issue, row in self.indexed_rows()]
+
+
+def _canonical(raw: object) -> str:
+    """Type-exact text form of a row: unlike ``==``, it keeps 1, true and 1.0 apart."""
+    return yaml.safe_dump(raw, sort_keys=True)
 
 
 def _load_config(args: argparse.Namespace) -> config.Config:
@@ -275,7 +336,10 @@ def cmd_framing_lint(args: argparse.Namespace) -> int:
 
 def cmd_rows_match(args: argparse.Namespace) -> int:
     ctx = _context(args)
-    errors = rows_match.check(ctx.repo, ctx.cfg, ctx.records())
+    # A spec edit can break a row whose record did not change (a new Then value, a deleted or
+    # renamed scenario), so then every record row is checked, not only the changed records.
+    checked = [*ctx.loaded[0], *ctx.loaded[1]] if ctx.specs_changed else ctx.records()
+    errors = rows_match.check(ctx.repo, ctx.cfg, checked)
     specs = [p for p in ctx.changed if ctx.cfg.is_spec(p) and (ctx.repo / p).is_file()]
     known = {row.row_id for row in ctx.all_rows()}
     errors += rows_match.uncovered_scenarios(ctx.repo, ctx.cfg, specs, known)
@@ -398,7 +462,7 @@ def cmd_comment(args: argparse.Namespace) -> int:
 
 def cmd_assertion_check(args: argparse.Namespace) -> int:
     ctx = _context(args)
-    chosen, notes = ctx.selected_rows()
+    chosen, notes = ctx.assertion_rows()
     rows = [row for _issue, row in chosen]
     errors: list[str] = []
     deferred: list[str] = []

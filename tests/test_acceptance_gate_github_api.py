@@ -5,6 +5,8 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -176,6 +178,21 @@ def test_logins_compare_by_ascii_lower_not_unicode_casefold() -> None:
     assert verdict == github_api.Verdict(False, "the comment author is not the owner")
 
 
+def test_a_boolean_user_id_is_never_the_owner_id() -> None:
+    flagged = _issue(user=h.user("someone-else", user_id=True))  # type: ignore[arg-type]
+    assert _verify_issue(flagged, owner_id=1).verdict == github_api.Verdict(
+        False, "the issue author is not the owner"
+    )
+
+
+def test_a_kelvin_sign_login_is_not_the_ascii_owner_login() -> None:
+    client = h.FakeGitHub(h.issue_comment(1, "King", 9001))  # Kelvin sign lowers to "k"
+    verdict = github_api.verify_owner_comment(
+        client, URL, owner_login="king", repo_slug=SLUG, numbers=frozenset({9001})
+    )
+    assert verdict == github_api.Verdict(False, "the comment author is not the owner")
+
+
 class _Response:
     def __init__(self, payload: bytes) -> None:
         self._payload = payload
@@ -258,6 +275,63 @@ def test_a_slow_answer_hits_the_total_deadline(monkeypatch: pytest.MonkeyPatch) 
     _patch_open(monkeypatch, b"{}")
     with pytest.raises(github_api.GitHubError, match="deadline"):
         github_api.UrllibClient("t", deadline=-1.0).get_json("/repos/example/repo/issues/1")
+
+
+class _Stalled:
+    """A response whose read blocks (a server dripping bytes): released only by the test."""
+
+    def __init__(self, release: threading.Event) -> None:
+        self._release = release
+        self.closed = False
+
+    def __enter__(self) -> _Stalled:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def read(self, _limit: int = -1) -> bytes:
+        self._release.wait(5)
+        return b""
+
+    def close(self) -> None:
+        self.closed = True
+        self._release.set()
+
+
+def test_a_read_that_blocks_cannot_outlive_the_total_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    stalled = _Stalled(release)
+    monkeypatch.setattr(github_api.OPENER, "open", lambda *_a, **_k: stalled)
+    started = time.monotonic()
+    try:
+        with pytest.raises(github_api.GitHubError, match="deadline"):
+            github_api.UrllibClient("t", deadline=0.3).get_json("/repos/example/repo/issues/1")
+        assert time.monotonic() - started < 1.3
+    finally:
+        release.set()
+    assert stalled.closed
+
+
+def test_an_open_that_blocks_cannot_outlive_the_total_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+
+    def stalled_open(*_a: object, **_k: object) -> None:
+        release.wait(5)
+        raise OSError("released")
+
+    monkeypatch.setattr(github_api.OPENER, "open", stalled_open)
+    started = time.monotonic()
+    try:
+        with pytest.raises(github_api.GitHubError, match="deadline"):
+            github_api.UrllibClient("t", deadline=0.3).get_json("/repos/example/repo/issues/1")
+        assert time.monotonic() - started < 1.3
+    finally:
+        release.set()
 
 
 def test_the_socket_timeout_never_exceeds_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -12,10 +12,12 @@ host. This module runs only in the trusted job; PR code never runs next to a tok
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -94,6 +96,37 @@ class UrllibClient:
                 raise GitHubError(f"GET {path} failed: the answer is larger than the cap")
             chunks.append(chunk)
 
+    def _fetch(self, request: urllib.request.Request, path: str, deadline_at: float) -> bytes:
+        """Open and read in a daemon worker joined only until the deadline.
+
+        The per-recv socket timeout cannot bound the whole call (a server dripping one byte
+        every few seconds never trips it), so the deadline is enforced from outside: on expiry
+        the response is closed (to unblock the worker) and the call fails.
+        """
+        outcome: dict[str, Any] = {}
+        opened: list[Any] = []
+        done = threading.Event()
+
+        def work() -> None:
+            try:
+                with OPENER.open(request, timeout=min(self.timeout, self.deadline)) as response:
+                    opened.append(response)
+                    outcome["raw"] = self._read(response, path, deadline_at)
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller thread
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=work, daemon=True).start()
+        if not done.wait(max(0.0, deadline_at - time.monotonic())):
+            for response in opened:
+                with contextlib.suppress(Exception):
+                    response.close()
+            raise GitHubError(f"GET {path} failed: the deadline of {self.deadline}s passed")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["raw"]
+
     def get_json(self, path: str) -> Any:
         if not path.startswith("/repos/"):
             raise GitHubError(f"refusing {path!r}: only /repos/ paths are read")
@@ -107,8 +140,9 @@ class UrllibClient:
         request = urllib.request.Request(API + path, headers=headers, method="GET")  # noqa: S310
         deadline_at = time.monotonic() + self.deadline
         try:
-            with OPENER.open(request, timeout=min(self.timeout, self.deadline)) as response:
-                raw = self._read(response, path, deadline_at)
+            raw = self._fetch(request, path, deadline_at)
+        except GitHubError:
+            raise
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             raise GitHubError(f"GET {path} failed: {type(exc).__name__}: {exc}") from exc
         try:
@@ -121,6 +155,12 @@ def client_from_env(environ: Mapping[str, str] | None = None) -> UrllibClient:
     """The default client; the token comes from GH_TOKEN, else GITHUB_TOKEN, else none."""
     env = os.environ if environ is None else environ
     return UrllibClient(env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or None)
+
+
+def same_login(left: str, right: str) -> bool:
+    """GitHub logins are ASCII and case-insensitive. A non-ASCII login never matches: Unicode
+    lowercasing would fold e.g. the Kelvin sign U+212A into an ASCII "k"."""
+    return left.isascii() and right.isascii() and left.lower() == right.lower()
 
 
 def _author_is_owner(
@@ -136,7 +176,7 @@ def _author_is_owner(
         same = isinstance(found, int) and not isinstance(found, bool) and found == owner_id
     else:
         login = user.get("login")
-        same = isinstance(login, str) and login.lower() == owner_login.lower()
+        same = isinstance(login, str) and same_login(login, owner_login)
     return Verdict(True, "") if same else Verdict(False, f"the {what} author is not the owner")
 
 
