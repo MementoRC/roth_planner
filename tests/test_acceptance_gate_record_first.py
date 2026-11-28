@@ -110,22 +110,54 @@ def test_commit_order_ignores_forged_dates(tmp_path: Path, monkeypatch: pytest.M
     assert any("demo.feature" in e for e in errors)
 
 
-def test_a_merge_commit_in_the_range_fails_closed(tmp_path: Path) -> None:
+def test_a_branch_update_merge_that_misses_record_and_spec_passes(tmp_path: Path) -> None:
+    repo = _accept_branch(tmp_path)
+    h.commit(repo, {RECORD: h.record_yaml(h.record_data())}, "record")
+    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "rows")
+    h.git_run(repo, "checkout", "-q", "main")
+    h.commit(repo, {"unrelated.txt": "x\n"}, "development moves on")
+    h.git_run(repo, "checkout", "-q", "accept/9001-demo")
+    h.git_run(repo, "merge", "-q", "--no-ff", "-m", "Update branch", "main")
+    assert record_first.check(repo, CFG, base="main", record_paths=[RECORD]) == []
+
+
+def test_a_merge_whose_second_parent_edits_the_record_is_a_record_change(tmp_path: Path) -> None:
     repo = _accept_branch(tmp_path)
     h.commit(repo, {RECORD: h.record_yaml(h.record_data())}, "record")
     h.git_run(repo, "checkout", "-q", "-b", "side")
-    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "rows on a side branch")
+    h.commit(repo, {RECORD: h.record_yaml(h.record_data(issue=9002))}, "edit on a side branch")
     h.git_run(repo, "checkout", "-q", "accept/9001-demo")
-    h.commit(repo, {"derivations/notes.yaml": "x: 1\n"}, f"ruling: {h.COMMENT_URL}")
+    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "rows")
     h.git_run(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
     errors = record_first.check(repo, CFG, base="main", record_paths=[RECORD])
-    assert any("merge commit" in e for e in errors)
+    assert any("changed in" in e and "without a ruling comment URL" in e for e in errors)
+
+
+def test_a_merge_bringing_in_the_spec_before_the_record_fails(tmp_path: Path) -> None:
+    repo = _accept_branch(tmp_path)
+    h.git_run(repo, "checkout", "-q", "-b", "side")
+    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "rows on a side branch")
+    h.git_run(repo, "checkout", "-q", "accept/9001-demo")
+    h.git_run(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    h.commit(repo, {RECORD: h.record_yaml(h.record_data())}, "record")
+    errors = record_first.check(repo, CFG, base="main", record_paths=[RECORD])
+    assert any("demo.feature" in e and "must add derivation files only" in e for e in errors)
+    assert any("is not added by the first commit" in e for e in errors)
+
+
+def test_a_record_that_exists_at_base_and_is_edited_fails(tmp_path: Path) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    h.commit(repo, {**h.demo_files(), RECORD: h.record_yaml(h.record_data())}, "base with record")
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    h.commit(repo, {RECORD: h.record_yaml(h.record_data(issue=9002))}, "edit the old record")
+    errors = record_first.check(repo, CFG, base="main", record_paths=[RECORD])
+    assert any("already exists at the base" in e for e in errors)
 
 
 def test_record_paths_without_any_commit_fail_closed(tmp_path: Path) -> None:
     repo = _accept_branch(tmp_path)
     errors = record_first.check(repo, CFG, base="main", record_paths=[RECORD])
-    assert errors
+    assert any("no commits on the branch" in e for e in errors)
 
 
 def test_a_record_that_predates_the_branch_fails(tmp_path: Path) -> None:
