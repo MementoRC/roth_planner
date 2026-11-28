@@ -71,23 +71,26 @@ def merge_base(repo: Path, base_ref: str) -> tuple[str, str]:
 
 
 def _prefixes(cfg: Config) -> list[str]:
-    """Literal directory prefixes of the spec and glue globs, plus the derivations dir."""
+    """The derivations dir, plus the directory of each spec/glue glob whose ONLY wildcard is
+    in its final segment (``a/b/*.feature`` gives ``a/b``). A glob with ``**`` or a wildcard
+    in a directory segment gives no prefix: its directory part is not a fixed location."""
     out = [cfg.derivations_dir]
     for pattern in (*cfg.spec_paths, *cfg.glue_paths):
-        parts: list[str] = []
-        for part in pattern.split("/")[:-1]:
-            if any(c in part for c in _GLOB_CHARS):
-                break
-            parts.append(part)
-        if parts:
-            out.append("/".join(parts))
+        *dirs, final = pattern.split("/")
+        if (
+            dirs
+            and "**" not in pattern
+            and any(c in final for c in _GLOB_CHARS)
+            and not any(c in part for part in dirs for c in _GLOB_CHARS)
+        ):
+            out.append("/".join(dirs))
     return out
 
 
-def _is_acceptance_entry(cfg: Config, entry: str) -> bool:
-    if cfg.is_spec(entry) or cfg.is_glue(entry) or cfg.is_derivation(entry):
+def _is_acceptance_path(cfg: Config, path: str) -> bool:
+    if cfg.is_spec(path) or cfg.is_glue(path) or cfg.is_derivation(path):
         return True
-    return any(entry == p or entry.startswith(p + "/") for p in _prefixes(cfg))
+    return any(path == p or path.startswith(p + "/") for p in _prefixes(cfg))
 
 
 def _blobs_under(repo: Path, head_sha: str, entry: str) -> list[tuple[str, str]]:
@@ -106,12 +109,14 @@ def _expand_overlay(repo: Path, cfg: Config, head_sha: str) -> tuple[list[str], 
     files: list[str] = []
     for raw in cfg.overlay_paths:
         entry = normalize(raw)
-        if not _is_acceptance_entry(cfg, entry):
+        if not _is_acceptance_path(cfg, entry):
             return [], f"overlay entry {raw!r} is not an acceptance path"
         found = _blobs_under(repo, head_sha, entry)
         if not found:
             return [], f"overlay entry {raw!r} is missing at head {head_sha[:12]}"
         for mode, name in found:
+            if not _is_acceptance_path(cfg, name):
+                return [], f"overlay file {name!r} is not an acceptance path"
             if mode not in _REGULAR_MODES:
                 return [], f"overlay file {name!r} has mode {mode}; only regular files are copied"
             files.append(name)
@@ -121,8 +126,9 @@ def _expand_overlay(repo: Path, cfg: Config, head_sha: str) -> tuple[list[str], 
 def _run_one(work: Path, cfg: Config, row: Row, scratch: Path) -> RowRun:
     try:
         return run_row(work, cfg.adapter, row.row_id, scratch)
-    except (ValueError, OSError, KeyError, IndexError) as exc:
+    except Exception as exc:  # noqa: BLE001 - fail closed on any setup error
         # unsafe row id, id not matching the adapter pattern, a bad template in the adapter
+        # (KeyError, IndexError, AttributeError, ValueError, ...); BaseException still propagates
         return RowRun(row.row_id, "error", f"the row could not be run: {exc!r}")
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from scripts.acceptance_gate import gitutil, record, red_at_base
+from scripts.acceptance_gate import config, gitutil, record, red_at_base
 from tests import acceptance_gate_helpers as h
 
 ROW = record.Row("D1a", ("$42",), (), {"number": "21"}, "none", {})
@@ -190,6 +190,109 @@ def test_an_overlay_entry_outside_the_acceptance_paths_is_refused(tmp_path: Path
         errors, runs = _check(repo, tmp_path, cfg)
         assert runs == []
         assert "not an acceptance path" in errors[0]
+
+
+def test_a_glob_wildcard_in_a_directory_segment_gives_no_prefix(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, h.ENGINE_WRONG)
+    cfg = _config(
+        glue={"paths": ["tests/**/test_*.py"]},
+        red_at_base={"overlay": ["tests"]},
+    )
+    h.commit(repo, {"tests/helper.py": "x = 1\n"}, "a helper")
+    errors, runs = _check(repo, tmp_path, cfg)
+    assert runs == []
+    assert "not an acceptance path" in errors[0]
+
+
+def test_every_overlay_blob_must_itself_be_an_acceptance_path(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, h.ENGINE_WRONG)
+    h.commit(repo, {"test_dir.py/x.txt": "x"}, "a directory named like glue")
+    cfg = _config(
+        spec={"format": "gherkin", "paths": ["demo.feature"]},
+        glue={"paths": ["test_*.py"]},
+        red_at_base={"overlay": ["test_dir.py"]},
+    )
+    errors, runs = _check(repo, tmp_path, cfg)
+    assert runs == []
+    assert "not an acceptance path" in errors[0]
+
+
+def test_the_real_config_overlay_keeps_the_acceptance_helpers(tmp_path: Path) -> None:
+    real = Path(__file__).resolve().parents[1] / ".acceptance.yml"
+    cfg = config.parse_text(real.read_text(encoding="utf-8"))
+    files = {
+        f"tests/acceptance/{name}": "x\n"
+        for name in (
+            "__init__.py",
+            "conftest.py",
+            "driver.py",
+            "dsl.py",
+            "test_rows.py",
+            "features/a.feature",
+            "features/README.md",
+            "derivations/1.yaml",
+            "derivations/1/sources/doc.txt",
+        )
+    }
+    repo = h.init_repo(tmp_path / "repo")
+    head = h.commit(repo, files, "acceptance tree")
+    overlay, error = red_at_base._expand_overlay(repo, cfg, head)
+    assert error == ""
+    assert sorted(overlay) == sorted(files)
+
+
+def test_a_sibling_prefix_is_not_overlaid(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, h.ENGINE_WRONG)
+    head = h.commit(repo, {"acceptance_x/evil.py": "x = 1\n"}, "a sibling directory")
+    overlay, error = red_at_base._expand_overlay(repo, _config(), head)
+    assert error == ""
+    assert "acceptance_x/evil.py" not in overlay
+    assert "acceptance/demo.feature" in overlay
+
+
+def test_a_deeply_nested_symlink_is_refused(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, h.ENGINE_WRONG)
+    deep = repo / "acceptance" / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "link.txt").symlink_to("/etc/hostname")
+    h.git_run(repo, "add", "-A")
+    h.git_run(repo, "commit", "-q", "-m", "a nested symlink")
+    errors, runs = _check(repo, tmp_path)
+    assert runs == []
+    assert "120000" in errors[0]
+
+
+def test_a_submodule_entry_in_the_overlay_is_refused(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, h.ENGINE_WRONG)
+    sha = h.git_run(repo, "rev-parse", "HEAD").strip()
+    h.git_run(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},acceptance/sub")
+    h.git_run(repo, "commit", "-q", "-m", "a gitlink")
+    errors, runs = _check(repo, tmp_path)
+    assert runs == []
+    assert "160000" in errors[0]
+
+
+def test_a_merge_base_that_is_not_40_hex_is_an_error(tmp_path: Path, monkeypatch: Any) -> None:
+    repo = _repo(tmp_path, h.ENGINE_WRONG)
+    real_git = gitutil.git
+
+    def fake_git(repo_path: Path, *args: str) -> str:
+        return "not-a-sha\n" if args[0] == "merge-base" else real_git(repo_path, *args)
+
+    monkeypatch.setattr(gitutil, "git", fake_git)
+    errors, runs = _check(repo, tmp_path)
+    assert runs == []
+    assert "no merge base" in errors[0]
+
+
+def test_attribute_and_conversion_template_errors_fail_closed(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, h.ENGINE_WRONG)
+    for placeholder in ("{row_id.x}", "{row_id!x}"):
+        adapter = h.config_data()["adapter"]
+        adapter["run"] = [*adapter["run"], placeholder]
+        errors, runs = _check(repo, tmp_path, _config(adapter=adapter))
+        assert [r.kind for r in runs] == ["error"]
+        assert "must fail on its assertion" in errors[0]
 
 
 def test_no_base_worktree_is_left_after_a_failing_run_or_an_overlay_error(tmp_path: Path) -> None:
