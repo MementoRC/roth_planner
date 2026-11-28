@@ -413,6 +413,38 @@ def _record_args(repo: Path, sha: str, reviewer: str = "gate-owner") -> list[str
     return _sha_args(repo, "record", *flags, "--head-ref", "accept/9001-demo")
 
 
+def test_a_failing_status_post_is_an_expected_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    head = h.git_run(repo, "rev-parse", "HEAD").strip()
+
+    def refuse(_slug: str, _sha: str) -> None:
+        raise RuntimeError("gh api failed: HTTP 403")
+
+    monkeypatch.setattr(cli.approved_sha, "post_status", refuse)
+    _has_status_returning(monkeypatch, set())
+    assert main(_record_args(repo, head)) == 1
+    assert capsys.readouterr().out == (
+        "first code-owner approval\n::error::RuntimeError: gh api failed: HTTP 403\n"
+    )
+
+
+def test_gates_with_no_changed_records_needs_no_slug_and_no_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    h.git_run(repo, "checkout", "-q", "main")
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+
+    def no_client() -> None:
+        raise AssertionError("the client must not be built")
+
+    monkeypatch.setattr(cli.github_api, "client_from_env", no_client)
+    assert main(_args("gates", repo)) == 0
+    assert capsys.readouterr().out == "record gates passed for 0 record(s)\n"
+
+
 def test_approved_sha_record_posts_once_for_the_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

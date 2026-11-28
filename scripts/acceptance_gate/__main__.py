@@ -22,6 +22,7 @@ live issue body's framing lint. All untrusted text is escaped by ``emit`` before
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
@@ -31,6 +32,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -95,34 +97,127 @@ def refuse_tokens(environ: Mapping[str, str]) -> None:
         )
 
 
+_ROOTS: list[str] = []  # absolute roots stripped from every message (repo-relative output)
+_RECORD_SUFFIXES = (".yaml", ".yml")
+_REGULAR_MODES = frozenset({"100644", "100755"})
+
+
+def _hide(text: object) -> str:
+    """Make paths repo-relative: untrusted output never shows the runner's directory layout."""
+    out = str(text)
+    for root in sorted(_ROOTS, key=len, reverse=True):
+        out = out.replace(root + "/", "").replace(root, ".")
+    return out
+
+
+def _error(text: object) -> None:
+    emit.error(_hide(text))
+
+
+def _notice(text: object) -> None:
+    emit.notice(_hide(text))
+
+
+def _warning(text: object, *, file: str | None = None, line: int | None = None) -> None:
+    emit.warning(_hide(text), file=file, line=line)
+
+
+def _line(text: object) -> None:
+    emit.line(_hide(text))
+
+
 @dataclass(frozen=True)
 class Context:
     repo: Path
     cfg: config.Config
     base: str
     changed: list[str]
+    merge_base: str
 
     @property
     def record_paths(self) -> list[str]:
-        return sorted(
-            p for p in self.changed if self.cfg.is_record(p) and (self.repo / p).is_file()
+        """Changed record files that exist; a record anywhere else under derivations/ is refused."""
+        present = [p for p in self.changed if (self.repo / p).is_file()]
+        stray = sorted(
+            p
+            for p in present
+            if self.cfg.is_derivation(p)
+            and p.lower().endswith(_RECORD_SUFFIXES)
+            and not self.cfg.is_record(p)
         )
+        if stray:
+            raise ValueError(
+                f"{', '.join(stray)}: a record must be {self.cfg.derivations_dir}/<name>.yaml "
+                "(no subdirectory, no .yml)"
+            )
+        return sorted(p for p in present if self.cfg.is_record(p))
 
-    def records(self) -> list[record.Record]:
-        pattern = self.cfg.adapter.row_id_pattern
-        return [record.load_record(self.repo / p, pattern) for p in self.record_paths]
+    def _load(self, rel: str) -> record.Record:
+        return record.load_record(self.repo / rel, self.cfg.adapter.row_id_pattern)
 
-    def indexed_rows(self) -> list[tuple[int, record.Row]]:
-        """(issue, row) for every row, in path order; a row id may be declared only once."""
-        found: list[tuple[int, record.Row]] = []
+    def _unchanged_record_paths(self) -> list[str]:
+        out = gitutil.git(
+            self.repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", self.cfg.derivations_dir
+        )
+        changed = set(self.changed)
+        names = (n for n in out.split("\0") if n)
+        return sorted(p for p in names if self.cfg.is_record(p) and p not in changed)
+
+    @cached_property
+    def loaded(self) -> tuple[list[record.Record], list[record.Record]]:
+        """(changed records, unchanged base records); one row id belongs to one record only."""
+        changed = [self._load(p) for p in self.record_paths]
+        others = [self._load(p) for p in self._unchanged_record_paths()]
         seen: set[str] = set()
-        for rec in self.records():
+        for rec in (*changed, *others):
             for row in rec.rows:
                 if row.row_id in seen:
                     raise ValueError(f"row id {row.row_id} is declared by more than one record")
                 seen.add(row.row_id)
-                found.append((rec.issue, row))
-        return found
+        return changed, others
+
+    def records(self) -> list[record.Record]:
+        return list(self.loaded[0])
+
+    def all_rows(self) -> list[record.Row]:
+        """Every row of every record, changed or not."""
+        return [row for rec in (*self.loaded[0], *self.loaded[1]) for row in rec.rows]
+
+    def indexed_rows(self) -> list[tuple[int, record.Row]]:
+        """(issue, row) for every row of the changed records, in path order."""
+        return [(rec.issue, row) for rec in self.records() for row in rec.rows]
+
+    def _base_record(self, rel: str) -> record.Record | None:
+        """The record as it was at the merge-base; None when new or not a plain valid blob."""
+        if gitutil.blob_mode(self.repo, self.merge_base, rel) not in _REGULAR_MODES:
+            return None
+        text = gitutil.show(self.repo, self.merge_base, rel)
+        if text is None or len(text.encode("utf-8")) > record.MAX_BYTES:
+            return None
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "base.yaml"
+            path.write_text(text, encoding="utf-8")
+            try:
+                return record.load_record(path, self.cfg.adapter.row_id_pattern)
+            except record.RecordError:
+                return None
+
+    def selected_rows(self) -> tuple[list[tuple[int, record.Row]], list[str]]:
+        """Rows that are NEW or CHANGED against the base copy of their record, plus skip notes."""
+        chosen: list[tuple[int, record.Row]] = []
+        skipped: list[str] = []
+        for rec in self.records():
+            base = self._base_record(rec.path.relative_to(self.repo).as_posix())
+            same = base is not None and base.issue == rec.issue
+            known = {row.row_id: row.raw for row in base.rows} if base is not None and same else {}
+            for row in rec.rows:
+                if known.get(row.row_id) == row.raw:
+                    skipped.append(
+                        f"{row.row_id}: unchanged since the base copy of its record; skipped"
+                    )
+                else:
+                    chosen.append((rec.issue, row))
+        return chosen, skipped
 
     def rows(self) -> list[record.Row]:
         return [row for _issue, row in self.indexed_rows()]
@@ -136,14 +231,19 @@ def _load_config(args: argparse.Namespace) -> config.Config:
 
 def _context(args: argparse.Namespace) -> Context:
     repo = Path(args.repo).resolve()
-    return Context(repo, _load_config(args), args.base, gitutil.changed_paths(repo, args.base))
+    cfg = _load_config(args)
+    changed = gitutil.changed_paths(repo, args.base)
+    merge_base, problem = red_at_base.merge_base(repo, args.base)
+    if problem:
+        raise ValueError(problem)
+    return Context(repo, cfg, args.base, changed, merge_base)
 
 
 def _report(errors: list[str], ok: str) -> int:
     for error in errors:
-        emit.error(error)
+        _error(error)
     if not errors:
-        emit.line(ok)
+        _line(ok)
     return EXIT_FAILED if errors else EXIT_OK
 
 
@@ -153,14 +253,18 @@ def _write_json(out: str | None, payload: dict[str, Any]) -> None:
 
 
 def cmd_validate_record(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    if args.paths:
+        cfg, paths = _load_config(args), [Path(p) for p in args.paths]
+    else:  # no paths given: the records this PR changes
+        ctx = _context(args)
+        cfg, paths = ctx.cfg, [ctx.repo / p for p in ctx.record_paths]
     errors = []
-    for path in args.paths:
+    for path in paths:
         try:
-            record.load_record(Path(path), cfg.adapter.row_id_pattern)
+            record.load_record(path, cfg.adapter.row_id_pattern)
         except record.RecordError as exc:
             errors.append(str(exc))
-    return _report(errors, f"{len(args.paths)} record(s) valid")
+    return _report(errors, f"{len(paths)} record(s) valid")
 
 
 def cmd_framing_lint(args: argparse.Namespace) -> int:
@@ -171,9 +275,11 @@ def cmd_framing_lint(args: argparse.Namespace) -> int:
 
 def cmd_rows_match(args: argparse.Namespace) -> int:
     ctx = _context(args)
-    return _report(
-        rows_match.check(ctx.repo, ctx.cfg, ctx.records()), "rows match their derivation records"
-    )
+    errors = rows_match.check(ctx.repo, ctx.cfg, ctx.records())
+    specs = [p for p in ctx.changed if ctx.cfg.is_spec(p) and (ctx.repo / p).is_file()]
+    known = {row.row_id for row in ctx.all_rows()}
+    errors += rows_match.uncovered_scenarios(ctx.repo, ctx.cfg, specs, known)
+    return _report(errors, "rows match their derivation records")
 
 
 def _read_glue(repo: Path, rel: str) -> tuple[str, str]:
@@ -188,7 +294,8 @@ def _read_glue(repo: Path, rel: str) -> tuple[str, str]:
 
 def cmd_glue_lint(args: argparse.Namespace) -> int:
     ctx = _context(args)
-    expected = {literals.key_of(v) for row in ctx.rows() for v in row.expected}
+    # Every row's expected values, changed record or not: glue must not freeze any of them.
+    expected = {literals.key_of(v) for row in ctx.all_rows() for v in row.expected}
     glue = sorted(
         p
         for p in ctx.changed
@@ -205,7 +312,7 @@ def cmd_glue_lint(args: argparse.Namespace) -> int:
             for f in glue_lint.literal_findings(rel, source, expected)
         ]
         for warning in glue_lint.formula_warnings(rel, source):
-            emit.warning(
+            _warning(
                 f"advisory {warning.rule}: {warning.detail}", file=warning.path, line=warning.line
             )
     return _report(errors, f"glue lint passed on {len(glue)} file(s)")
@@ -241,7 +348,7 @@ def cmd_path_guard(args: argparse.Namespace) -> int:
     if approved is None and args.lookup:
         commits = gitutil.commits_since(ctx.repo, ctx.base)
         approved = approved_sha.first_approved(commits, _has_status(args))
-    emit.line(f"approved SHA: {approved or 'none yet'}")
+    _line(f"approved SHA: {approved or 'none yet'}")
     errors = path_guard.check(
         ctx.repo,
         ctx.cfg,
@@ -277,26 +384,27 @@ def _read_kinds(path: str | None) -> dict[tuple[int, str], str]:
 def cmd_comment(args: argparse.Namespace) -> int:
     ctx = _context(args)
     if not ctx.cfg.per_row_comment:
-        emit.line("per-row comment is off in .acceptance.yml")
+        _line("per-row comment is off in .acceptance.yml")
         return EXIT_OK
     kinds = _read_kinds(args.red_at_base)
     records = ctx.records()
     if not records:
-        emit.line("no derivation records changed; no comment")
+        _line("no derivation records changed; no comment")
         return EXIT_OK
     Path(args.out).write_text(comment.body(records, kinds), encoding="utf-8")
-    emit.line(f"comment body written for {len(records)} record(s)")
+    _line(f"comment body written for {len(records)} record(s)")
     return EXIT_OK
 
 
 def cmd_assertion_check(args: argparse.Namespace) -> int:
     ctx = _context(args)
-    rows = ctx.rows()
+    chosen, notes = ctx.selected_rows()
+    rows = [row for _issue, row in chosen]
     errors: list[str] = []
-    notes: list[str] = []
     deferred: list[str] = []
     if rows:
         with tempfile.TemporaryDirectory() as tmp, worktree(ctx.repo, "HEAD", Path(tmp)) as work:
+            _ROOTS.extend({str(work), str(work.resolve())})
             for row in rows:
                 try:
                     scenario = find_scenario(work, ctx.cfg, row.row_id)
@@ -320,45 +428,44 @@ def cmd_assertion_check(args: argparse.Namespace) -> int:
         },
     )
     for note in notes:
-        emit.notice(note)
+        _notice(note)
     for row_id in deferred:
-        emit.warning(
+        _warning(
             f"{row_id}: assertion check deferred; the gate must re-run it after the fix merges"
         )
     if errors or deferred:
         for error in errors:
-            emit.error(error)
+            _error(error)
         return EXIT_FAILED if errors else EXIT_DEFERRED
-    emit.line(f"every expected value of {len(rows)} row(s) is asserted")
+    _line(f"every expected value of {len(rows)} row(s) is asserted")
     return EXIT_OK
 
 
 def cmd_red_at_base(args: argparse.Namespace) -> int:
     ctx = _context(args)
-    indexed = ctx.indexed_rows()
-    merge_base, problem = red_at_base.merge_base(ctx.repo, ctx.base)
-    errors: list[str] = [problem] if problem else []
-    runs: list[Any] = []
-    if not problem:
-        with tempfile.TemporaryDirectory() as tmp:
-            errors, runs = red_at_base.check(
-                ctx.repo,
-                ctx.cfg,
-                base_ref=ctx.base,
-                rows=[r for _i, r in indexed],
-                scratch=Path(tmp),
-            )
+    chosen, notes = ctx.selected_rows()
+    with tempfile.TemporaryDirectory() as tmp:
+        errors, runs = red_at_base.check(
+            ctx.repo,
+            ctx.cfg,
+            base_ref=ctx.base,
+            rows=[row for _issue, row in chosen],
+            scratch=Path(tmp),
+        )
+    for note in notes:
+        _notice(note)
     for run in runs:
-        emit.line(f"{run.row_id}: {run.kind}")
+        _line(f"{run.row_id}: {run.kind}")
     code = _report(errors, f"{len(runs)} row(s) fail on their assertion at base")
     if args.out:
-        issue_of = {row.row_id: issue for issue, row in indexed}
+        issue_of = {row.row_id: issue for issue, row in chosen}
         _write_json(
             args.out,
             {
                 "errors": sorted(errors),
                 "kinds": {f"{issue_of[r.row_id]}:{r.row_id}": r.kind for r in runs},
-                "merge_base": merge_base,
+                "merge_base": ctx.merge_base,
+                "notes": sorted(notes),
                 "ok": not errors,
             },
         )
@@ -379,7 +486,7 @@ def cmd_approved_sha(args: argparse.Namespace) -> int:
     )
     if args.action == "find":
         if existing:
-            emit.line(existing)
+            _line(existing)
         return EXIT_OK
     if not (args.sha and args.state and args.reviewer and args.head_ref):
         return _report(["record needs --sha, --state, --reviewer and --head-ref"], "")
@@ -391,7 +498,7 @@ def cmd_approved_sha(args: argparse.Namespace) -> int:
         accept_prefix=cfg.accept_prefix,
         existing=existing,
     )
-    emit.line(why)
+    _line(why)
     if decision:
         approved_sha.post_status(_slug(args), args.sha)
     return EXIT_OK
@@ -423,7 +530,7 @@ def _gate_errors(
     issue = github_api.verify_owner_issue(client, slug, rec.issue, **owner)
     errors: list[str] = []
     if not issue.verdict.ok:
-        emit.warning(f"issue #{rec.issue}: issue not verified: {issue.verdict.reason}")
+        _warning(f"issue #{rec.issue}: issue not verified: {issue.verdict.reason}")
         errors.append(f"issue {rec.issue} not authored by the owner")
 
     def verified(url: str, what: str) -> bool:
@@ -434,7 +541,7 @@ def _gate_errors(
             client, url, repo_slug=slug, numbers=numbers, **owner
         )
         if not verdict.ok:
-            emit.warning(f"issue #{rec.issue}: {what} not verified: {verdict.reason}")
+            _warning(f"issue #{rec.issue}: {what} not verified: {verdict.reason}")
         return verdict.ok
 
     lint = (
@@ -460,11 +567,13 @@ def _gate_errors(
 
 def cmd_gates(args: argparse.Namespace) -> int:
     ctx = _context(args)
+    records = ctx.records()
+    errors: list[str] = []
+    if not records:  # nothing to verify: no slug, no client, no network
+        return _report(errors, "record gates passed for 0 record(s)")
     slug = _slug(args)
     client = args.github or github_api.client_from_env()
     integration_ref = args.integration_ref or f"refs/remotes/origin/{ctx.cfg.integration_branch}"
-    records = ctx.records()
-    errors: list[str] = []
     for rec in records:
         errors += _gate_errors(
             ctx, client, rec, slug=slug, integration_ref=integration_ref, pr=args.pr
@@ -529,7 +638,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("validate-record", parents=[diff], help="validate derivation records")
-    p.add_argument("paths", nargs="+")
+    p.add_argument("paths", nargs="*", help="default: the records this PR changes")
     p = sub.add_parser("framing-lint", help="lint an issue body's ## Behaviour section")
     p.add_argument("--body", required=True, help="file holding the issue body")
     for name in ("rows-match", "glue-lint", "record-first"):
@@ -569,16 +678,32 @@ def main(argv: list[str] | None = None, *, github: GitHubClient | None = None) -
     args = build_parser().parse_args(argv)
     args.github = github
     command = COMMANDS[args.command]
+    repo = getattr(args, "repo", None)
+    _ROOTS[:] = [str(Path(repo).resolve()), str(Path(repo))] if repo else []
+    out = getattr(args, "out", None)
     try:
+        if out:  # never leave a stale result from an earlier run where a gate could read it
+            Path(out).unlink(missing_ok=True)
         if command.runs_pr_code:
             refuse_tokens(os.environ)
         return command.run(args)
     except TokenRefusedError as exc:
-        emit.error(exc)
-        return EXIT_REFUSED
+        return _failed(args, str(exc), EXIT_REFUSED)
     except _EXPECTED_ERRORS as exc:
-        emit.error(f"{type(exc).__name__}: {exc}")
-        return EXIT_FAILED
+        return _failed(args, f"{type(exc).__name__}: {exc}", EXIT_FAILED)
+
+
+_JSON_OUT = frozenset({"assertion-check", "red-at-base"})
+
+
+def _failed(args: argparse.Namespace, message: str, code: int) -> int:
+    """Report one error line; where the command's --out is a result JSON, record the failure."""
+    _error(message)
+    if args.command in _JSON_OUT and args.out:
+        failure = {"command": args.command, "errors": [_hide(message)], "ok": False}
+        with contextlib.suppress(OSError):
+            _write_json(args.out, failure)
+    return code
 
 
 if __name__ == "__main__":

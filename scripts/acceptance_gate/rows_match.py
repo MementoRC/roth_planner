@@ -7,8 +7,31 @@ from pathlib import Path
 
 from scripts.acceptance_gate import literals
 from scripts.acceptance_gate.config import Config
-from scripts.acceptance_gate.gherkin_rows import Scenario, SpecError, find_scenario
+from scripts.acceptance_gate.gherkin_rows import Scenario, SpecError, find_scenario, scenarios_in
 from scripts.acceptance_gate.record import Record, Row
+
+
+def uncovered_scenarios(
+    repo: Path, cfg: Config, spec_paths: Iterable[str], known_ids: set[str]
+) -> list[str]:
+    """Scenarios in the changed spec files whose row id no record (changed or base) declares."""
+    errors: list[str] = []
+    for rel in sorted(spec_paths):
+        path = repo / rel
+        if path.is_symlink():
+            errors.append(f"{rel}: feature file is a symlink")
+            continue
+        try:
+            scenarios = scenarios_in(path, cfg.adapter.scenario_name)
+        except SpecError as exc:
+            errors.append(str(exc))
+            continue
+        errors += [
+            f"{s.row_id}: scenario in {rel} has no derivation record"
+            for s in scenarios
+            if s.row_id not in known_ids
+        ]
+    return errors
 
 
 def _input_keys(value: object) -> set[literals.Key]:

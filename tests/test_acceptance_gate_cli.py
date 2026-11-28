@@ -87,7 +87,9 @@ def test_validate_record_good_and_bad(tmp_path: Path, capsys: pytest.CaptureFixt
     assert main(_args("validate-record", repo, str(good))) == 0
     assert capsys.readouterr().out == "1 record(s) valid\n"
     assert main(_args("validate-record", repo, str(bad))) == 1
-    assert capsys.readouterr().out == (f"::error::{bad}: config_sha must be a 40-hex commit SHA\n")
+    assert capsys.readouterr().out == (
+        "::error::derivations/9002.yaml: config_sha must be a 40-hex commit SHA\n"
+    )
 
 
 def test_token_names_finds_only_credential_looking_variables() -> None:
@@ -206,7 +208,7 @@ def test_untrusted_record_keys_cannot_inject_a_command(
     rec.write_text(h.record_yaml({**h.record_data(), HOSTILE: 1}), encoding="utf-8")
     assert main(_args("validate-record", repo, str(rec))) == 1
     assert capsys.readouterr().out == (
-        f"::error::{rec}: record: unknown key(s) x%0A:%3Aset-output name=a:%3Ab\n"
+        "::error::derivations/9003.yaml: record: unknown key(s) x%0A:%3Aset-output name=a:%3Ab\n"
     )
 
 
@@ -335,7 +337,13 @@ def test_red_at_base_passes_when_the_row_fails_on_its_assertion_at_base(
     assert main(_args("red-at-base", repo, "--out", str(out))) == 0
     assert capsys.readouterr().out == "D1a: assertion\n1 row(s) fail on their assertion at base\n"
     assert out.read_text(encoding="utf-8") == _json_text(
-        {"errors": [], "kinds": {"9001:D1a": "assertion"}, "merge_base": merge_base, "ok": True}
+        {
+            "errors": [],
+            "kinds": {"9001:D1a": "assertion"},
+            "merge_base": merge_base,
+            "notes": [],
+            "ok": True,
+        }
     )
 
 
@@ -586,3 +594,267 @@ def test_a_hostile_record_quote_cannot_open_a_command_in_the_comment(
     body = out.read_text(encoding="utf-8")
     assert "::set-output" not in body
     assert not any(row.startswith("::") for row in body.splitlines())
+
+
+@pytest.mark.parametrize("rel", ["derivations/sub/9005.yaml", "derivations/9005.yml"])
+def test_a_record_outside_the_top_level_yaml_pattern_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], rel: str
+) -> None:
+    repo = _accept_repo(tmp_path)
+    h.commit(repo, {rel: h.record_yaml(h.record_data(issue=9005))}, "stray")
+    assert main(_args("rows-match", repo)) == 1
+    assert capsys.readouterr().out == (
+        f"::error::ValueError: {rel}: a record must be derivations/<name>.yaml "
+        "(no subdirectory, no .yml)\n"
+    )
+
+
+def test_a_source_file_under_derivations_is_not_mistaken_for_a_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    h.commit(repo, {"derivations/9001/sources/p1.html": "<p>x</p>"}, "source")
+    assert main(_args("rows-match", repo)) == 0
+    assert capsys.readouterr().out == "rows match their derivation records\n"
+
+
+def _repo_with_base_record(tmp_path: Path) -> Path:
+    """main already holds record 9001 (row D1a); the PR branch then edits it."""
+    repo = h.init_repo(tmp_path / "repo")
+    files = {**h.demo_files(), "derivations/9001.yaml": h.record_yaml(h.record_data())}
+    h.commit(repo, files, "base with a record")
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    return repo
+
+
+_SKIPPED = "D1a: unchanged since the base copy of its record; skipped"
+
+
+def test_rows_unchanged_since_the_base_are_skipped_and_listed_in_notes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    gates = {"framing_lint": "pass", "findings": [], "intent_check": "ok", "note": "edited"}
+    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(h.record_data(gates=gates))}, "note")
+    out = tmp_path / "result.json"
+    assert main(_args("assertion-check", repo, "--out", str(out))) == 0
+    assert capsys.readouterr().out == (
+        f"::notice::{_SKIPPED}\nevery expected value of 0 row(s) is asserted\n"
+    )
+    assert json.loads(out.read_text(encoding="utf-8"))["notes"] == [_SKIPPED]
+    assert json.loads(out.read_text(encoding="utf-8"))["rows"] == 0
+    assert main(_args("red-at-base", repo, "--out", str(out))) == 0
+    assert capsys.readouterr().out == (
+        f"::notice::{_SKIPPED}\n0 row(s) fail on their assertion at base\n"
+    )
+    assert json.loads(out.read_text(encoding="utf-8"))["notes"] == [_SKIPPED]
+
+
+def test_a_changed_row_is_run_again(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    row = h.row_data(arithmetic="21 doubled, written another way, is 42")
+    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(h.record_data(rows=[row]))}, "edit")
+    assert main(_args("assertion-check", repo)) == 0
+    assert capsys.readouterr().out == "every expected value of 1 row(s) is asserted\n"
+
+
+def test_a_record_for_another_issue_is_all_new(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    data = h.record_data(issue=9002)
+    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(data)}, "re-pointed")
+    assert main(_args("assertion-check", repo)) == 0
+    assert capsys.readouterr().out == "every expected value of 1 row(s) is asserted\n"
+
+
+def test_rows_match_fails_for_a_scenario_with_no_record_in_a_changed_spec(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    extra = "\n  Scenario: D2a: New\n    Given the number 1\n    When it is doubled\n    Then the result is $2\n"
+    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + extra}, "spec grows")
+    assert main(_args("rows-match", repo)) == 1
+    assert capsys.readouterr().out == "".join(
+        f"::error::{row}: scenario in demo.feature has no derivation record\n"
+        for row in ("D1b", "D1c", "D2a")
+    )
+
+
+def test_a_scenario_covered_by_an_unchanged_base_record_is_fine(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    h.commit(repo, {"demo.feature": h.DEMO_FEATURE + "\n"}, "touch the spec")
+    assert main(_args("rows-match", repo)) == 1
+    assert capsys.readouterr().out == "".join(
+        f"::error::{row}: scenario in demo.feature has no derivation record\n"
+        for row in ("D1b", "D1c")
+    )
+
+
+_DUPLICATE = "::error::ValueError: row id D1a is declared by more than one record\n"
+
+
+@pytest.mark.parametrize("command", ["rows-match", "glue-lint", "red-at-base", "assertion-check"])
+def test_a_repeated_row_id_is_refused_by_every_row_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    repo = _accept_repo(tmp_path)
+    h.commit(repo, {"derivations/9002.yaml": h.record_yaml(h.record_data(issue=9002))}, "dup")
+    assert main(_args(command, repo)) == 1
+    assert capsys.readouterr().out == _DUPLICATE
+
+
+def test_a_row_id_repeated_in_an_unchanged_base_record_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo_with_base_record(tmp_path)
+    h.commit(repo, {"derivations/9002.yaml": h.record_yaml(h.record_data(issue=9002))}, "dup")
+    assert main(_args("glue-lint", repo)) == 1
+    assert capsys.readouterr().out == _DUPLICATE
+
+
+def test_glue_lint_also_guards_the_expected_values_of_base_records(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    other = h.row_data(
+        id="D9a", expected=["$7"], codex={**h.row_data()["codex"], "expected": ["$7"]}
+    )
+    record9 = h.record_yaml(h.record_data(issue=9000, rows=[other]))
+    h.commit(repo, {**h.demo_files(), "derivations/9000.yaml": record9}, "base")
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    h.commit(repo, {"test_demo.py": h.DEMO_STEPS + 'FROZEN = "$7"\n'}, "glue only")
+    line = h.DEMO_STEPS.count("\n") + 1
+    assert main(_args("glue-lint", repo)) == 1
+    assert capsys.readouterr().out == (
+        f"::error::test_demo.py:{line}: frozen_literal: string holds expected $7\n"
+    )
+
+
+@pytest.mark.parametrize("command", ["assertion-check", "red-at-base"])
+def test_a_failure_replaces_a_stale_result_file_with_a_failure_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    repo = _accept_repo(tmp_path)
+    out = tmp_path / "result.json"
+    out.write_text('{"ok": true}', encoding="utf-8")
+    argv = [command, "--repo", str(repo), "--base", "refs/heads/nope", "--out", str(out)]
+    assert main(argv) == 1
+    message = (
+        "ConfigError: trusted ref 'refs/heads/nope' not found; fetch it before loading "
+        ".acceptance.yml"
+    )
+    assert capsys.readouterr().out == f"::error::{message}\n"
+    assert out.read_text(encoding="utf-8") == _json_text(
+        {"command": command, "errors": [message], "ok": False}
+    )
+
+
+def test_a_refused_run_also_writes_a_failure_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "t0ken")
+    out = tmp_path / "result.json"
+    out.write_text('{"ok": true}', encoding="utf-8")
+    assert main(_args("assertion-check", tmp_path, "--out", str(out))) == 3
+    expected = "refusing to run PR code: GH_TOKEN is set in the environment"
+    assert out.read_text(encoding="utf-8") == _json_text(
+        {"command": "assertion-check", "errors": [expected], "ok": False}
+    )
+
+
+def test_a_failing_comment_leaves_no_stale_body(tmp_path: Path) -> None:
+    repo = _accept_repo(tmp_path)
+    out = tmp_path / "comment.md"
+    out.write_text("stale", encoding="utf-8")
+    argv = ["comment", "--repo", str(repo), "--base", "refs/heads/nope", "--out", str(out)]
+    assert main(argv) == 1
+    assert not out.exists()
+
+
+def test_paths_in_messages_are_repo_relative() -> None:
+    cli._ROOTS[:] = ["/work/repo", "/work/other"]
+    try:
+        assert cli._hide("/work/repo/a/b.py:3 in /work/repo") == "a/b.py:3 in ."
+    finally:
+        cli._ROOTS[:] = []
+
+
+def test_deferred_and_an_error_together_exit_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path, base_engine=h.ENGINE_WRONG, head_engine=h.ENGINE_WRONG)
+    broken = h.row_data(
+        id="D1b", expected=["$63"], codex={**h.row_data()["codex"], "expected": ["$63"]}
+    )
+    data = h.record_data(rows=[h.row_data(), broken])
+    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(data)}, "two rows")
+    out = tmp_path / "result.json"
+    assert main(_args("assertion-check", repo, "--out", str(out))) == 1
+    printed = capsys.readouterr().out
+    assert "::warning::D1a: assertion check deferred" in printed
+    assert "::error::D1b: at head the row is missing_step" in printed
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["deferred"] == ["D1a"]
+    assert result["ok"] is False
+    assert len(result["errors"]) == 1
+
+
+def test_a_missing_merge_base_is_an_error_not_a_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    h.git_run(repo, "checkout", "-q", "--orphan", "lone")
+    h.git_run(repo, "rm", "-rf", "-q", ".")
+    h.commit(repo, {"x.txt": "1"}, "unrelated history")
+    out = tmp_path / "red.json"
+    assert main(_args("red-at-base", repo, "--out", str(out))) == 1
+    printed = capsys.readouterr().out
+    assert printed.startswith("::error::RuntimeError: git diff ")
+    assert printed.count("\n") == 1
+    assert json.loads(out.read_text(encoding="utf-8"))["ok"] is False
+
+
+def test_config_ref_picks_the_config_independently_of_the_base(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    record_path = str(repo / "derivations" / "9001.yaml")
+    h.git_run(repo, "checkout", "-q", "-b", "trusted", "main")
+    strict = h.config_data()
+    strict["adapter"]["row_id_pattern"] = "X[0-9]+"
+    h.commit(repo, {".acceptance.yml": yaml.safe_dump(strict)}, "stricter config")
+    h.git_run(repo, "checkout", "-q", "accept/9001-demo")
+    assert main(_args("validate-record", repo, record_path)) == 0
+    capsys.readouterr()
+    argv = _args("validate-record", repo, "--config-ref", "refs/heads/trusted", record_path)
+    assert main(argv) == 1
+    assert capsys.readouterr().out.startswith(
+        "::error::derivations/9001.yaml: rows[0]: id must match X[0-9]+"
+    )
+
+
+def test_a_missing_red_at_base_file_is_an_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    out = tmp_path / "comment.md"
+    argv = _args("comment", repo, "--red-at-base", str(tmp_path / "gone.json"), "--out", str(out))
+    assert main(argv) == 1
+    assert capsys.readouterr().out.startswith("::error::FileNotFoundError: ")
+    assert not out.exists()
+
+
+def test_validate_record_without_paths_checks_the_records_the_pr_changes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    assert main(_args("validate-record", repo)) == 0
+    assert capsys.readouterr().out == "1 record(s) valid\n"
+    h.commit(repo, {"derivations/9002.yaml": h.record_yaml(h.record_data(config_sha="abc"))}, "bad")
+    assert main(_args("validate-record", repo)) == 1
+    assert capsys.readouterr().out == (
+        "::error::derivations/9002.yaml: config_sha must be a 40-hex commit SHA\n"
+    )
