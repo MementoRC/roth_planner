@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,7 +19,14 @@ from tests import acceptance_gate_helpers as h
 
 
 def _case(body: str) -> str:
-    return f'<testsuites><testsuite tests="1"><testcase name="t">{body}</testcase></testsuite></testsuites>'
+    return (
+        '<testsuites><testsuite tests="1">'
+        f'<testcase name="test_d1a_doubling">{body}</testcase></testsuite></testsuites>'
+    )
+
+
+def _classify(xml: str | None, code: int) -> tuple[str, str]:
+    return runner.classify(xml, code, "D1a")
 
 
 @pytest.mark.parametrize(
@@ -40,16 +50,7 @@ def _case(body: str) -> str:
     ],
 )
 def test_classify(xml: str | None, code: int, kind: str) -> None:
-    assert runner.classify(xml, code)[0] == kind
-
-
-def test_the_worst_case_wins() -> None:
-    xml = (
-        "<testsuites><testsuite>"
-        '<testcase name="a"/><testcase name="b"><failure message="assert 1 == 2">x</failure></testcase>'
-        "</testsuite></testsuites>"
-    )
-    assert runner.classify(xml, 1)[0] == "assertion"
+    assert _classify(xml, code)[0] == kind
 
 
 def test_run_row_on_the_demo_project(tmp_path: Path) -> None:
@@ -87,21 +88,21 @@ def test_worktree_is_created_and_removed(tmp_path: Path) -> None:
     ],
 )
 def test_malformed_or_hostile_junit_is_an_error_not_a_pass(xml: str) -> None:
-    assert runner.classify(xml, 0)[0] == "error"
+    assert _classify(xml, 0)[0] == "error"
 
 
 def test_an_oversized_junit_report_is_an_error() -> None:
     padding = "x" * (runner.MAX_JUNIT_BYTES + 1)
-    assert runner.classify(_case(f"<system-out>{padding}</system-out>"), 0)[0] == "error"
+    assert _classify(_case(f"<system-out>{padding}</system-out>"), 0)[0] == "error"
 
 
 @pytest.mark.parametrize("kind_xml", [_case(""), _case('<skipped message="s"/>')])
 def test_a_green_report_with_a_nonzero_exit_is_an_error(kind_xml: str) -> None:
-    assert runner.classify(kind_xml, 3)[0] == "error"
+    assert _classify(kind_xml, 3)[0] == "error"
 
 
 def test_no_testcases_with_exit_zero_is_an_error() -> None:
-    assert runner.classify("<testsuites><testsuite tests='0'/></testsuites>", 0)[0] == "error"
+    assert _classify("<testsuites><testsuite tests='0'/></testsuites>", 0)[0] == "error"
 
 
 # --- hardening: process control --------------------------------------------
@@ -161,6 +162,8 @@ def test_the_output_tail_is_the_end_of_the_output_not_the_start(tmp_path: Path) 
 
 
 _SECRETISH = (
+    "XDG_CONFIG_HOME",
+    "PIXI_UNLISTED",
     "GITHUB_ENV",
     "GITHUB_PATH",
     "GITHUB_OUTPUT",
@@ -178,7 +181,17 @@ _SECRETISH = (
     "FOO_PASSPHRASE",
     "MY_API_SECRET",
 )
-_KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "CI", "PIXI_HOME")
+_KEPT = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "CI",
+    "PIXI_HOME",
+    "PIXI_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "SSL_CERT_FILE",
+)
 
 
 def _child_env_names(tmp_path: Path) -> set[str]:
@@ -198,7 +211,181 @@ def test_the_child_env_is_an_allowlist_not_a_denylist(
     names = _child_env_names(tmp_path)
     assert not names & set(_SECRETISH)
     assert "UNLISTED_VAR" not in names
-    assert set(_KEPT) <= names
+    assert set(_KEPT) | {"HOME", "TMPDIR"} <= names
+
+
+def test_the_child_gets_a_private_home_and_tmpdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_tmp = tmp_path / "realtmp"
+    real_tmp.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "realhome"))
+    monkeypatch.setenv("TMPDIR", str(real_tmp))
+    seen = tmp_path / "seen.json"
+    code = (
+        "import os, json\n"
+        "h, t = os.environ['HOME'], os.environ['TMPDIR']\n"
+        f"open({str(seen)!r}, 'w').write(json.dumps([h, t, os.path.isdir(h), os.path.isdir(t)]))\n"
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
+    home, tmpdir, home_ok, tmp_ok = json.loads(seen.read_text())
+    assert home != str(tmp_path / "realhome")
+    assert tmpdir != str(real_tmp)
+    assert home != tmpdir
+    assert home_ok
+    assert tmp_ok
+    assert not Path(home).exists()  # the private per-run dir is removed afterwards
+    assert not Path(home).is_relative_to(scratch)
+
+
+def test_the_child_cannot_redirect_the_log_read_to_a_secret_file(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOPSECRET-VALUE", encoding="utf-8")
+    code = (
+        "import os, sys\n"
+        "for fd in (1, 2):\n"
+        # no braces here: the adapter formats every argv element with str.format
+        "    p = os.readlink('/proc/self/fd/' + str(fd)).removesuffix(' (deleted)')\n"
+        f"    for action in (lambda: os.unlink(p), lambda: os.symlink({str(secret)!r}, p)):\n"
+        "        try:\n"
+        "            action()\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "sys.stdout.write('visible-output')\n"
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
+    assert "TOPSECRET-VALUE" not in result.output_tail
+    assert "visible-output" in result.output_tail
+
+
+class _RecordingFile:
+    """A file proxy that records the size argument of every read()."""
+
+    def __init__(self, real: Any, reads: list[int | None]) -> None:
+        self._real = real
+        self._reads = reads
+
+    def __enter__(self) -> _RecordingFile:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._real.close()
+
+    def read(self, size: int | None = -1) -> bytes:
+        self._reads.append(size)
+        return self._real.read(size)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def test_the_tail_read_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: list[int | None] = []
+    real = runner.tempfile.TemporaryFile
+    monkeypatch.setattr(
+        runner.tempfile,
+        "TemporaryFile",
+        lambda *a, **k: _RecordingFile(real(*a, **k), reads),
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    code = "import sys; sys.stdout.write('y' * 300_000); sys.stderr.write('z' * 300_000)"
+    runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
+    assert reads
+    assert all(size is not None and 0 < size <= runner.MAX_OUTPUT_BYTES for size in reads), reads
+
+
+def test_the_child_has_a_file_size_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "_FSIZE_LIMIT", 1_000_000, raising=False)
+    big = tmp_path / "big.bin"
+    code = (
+        f"try:\n    open({str(big)!r}, 'wb').write(b'x' * 5_000_000)\nexcept OSError:\n    pass\n"
+    )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    runner.run_row(tmp_path, _adapter(code), "D1a", scratch)
+    assert big.stat().st_size <= 1_000_000
+
+
+def test_the_group_is_killed_before_the_leader_is_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    real_killpg = os.killpg
+
+    def spy_killpg(pgid: int, sig: int) -> None:
+        events.append("killpg")
+        real_killpg(pgid, sig)
+
+    class SpyPopen(subprocess.Popen):  # type: ignore[type-arg]
+        def wait(self, timeout: float | None = None) -> int:
+            events.append("wait")
+            return super().wait(timeout)
+
+    monkeypatch.setattr(runner.os, "killpg", spy_killpg)
+    monkeypatch.setattr(runner.subprocess, "Popen", SpyPopen)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    runner.run_row(tmp_path, _adapter("pass"), "D1a", scratch)
+    assert "killpg" in events
+    assert "wait" in events
+    assert events.index("killpg") < events.index("wait")
+
+
+def _report_adapter(xml: str) -> Any:
+    code = f"import sys; open(sys.argv[1], 'w').write({xml!r})"
+    base = h.demo_config().adapter
+    return dataclasses.replace(base, run=(sys.executable, "-c", code), run_extra=("{junit}",))
+
+
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    [
+        ('<testcase name="test_d1a_doubling"/>', "passed"),
+        ('<testcase classname="demo.test_d1a_group" name="step"/>', "passed"),
+        ('<testcase name="test_d2z_other"/>', "error"),
+        ('<testcase name="test_d1ab_near_miss"/>', "error"),
+        ('<testcase name="test_d1a_one"/><testcase name="test_d1a_two"/>', "error"),
+        ("", "error"),
+    ],
+)
+def test_the_junit_must_hold_exactly_the_rows_own_testcase(
+    tmp_path: Path, body: str, kind: str
+) -> None:
+    xml = f"<testsuites><testsuite>{body}</testsuite></testsuites>"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    assert runner.run_row(tmp_path, _report_adapter(xml), "D1a", scratch).kind == kind
+
+
+@pytest.mark.parametrize("row_id", ["../x", ".", "..", "a/b", "", "x y", "x\n"])
+def test_a_bad_row_id_is_rejected_before_touching_the_filesystem(
+    tmp_path: Path, row_id: str
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    adapter = dataclasses.replace(
+        h.demo_config().adapter,
+        row_id_pattern=".*",
+        run=(sys.executable, "-c", "pass"),
+        run_extra=(),
+    )
+    before = set(tmp_path.rglob("*"))
+    with pytest.raises(ValueError, match="row id"):
+        runner.run_row(tmp_path, adapter, row_id, scratch)
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_a_nul_byte_in_argv_is_an_error_not_a_crash(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = runner.run_row(tmp_path, _adapter("pass\0x"), "D1a", scratch)
+    assert result.kind == "error"
+    assert "could not start" in result.detail
 
 
 def test_the_command_runs_without_a_shell(tmp_path: Path) -> None:
@@ -222,8 +409,9 @@ def test_a_failure_report_with_exit_zero_is_an_error() -> None:
         '<failure message="assert 1 == 2">x</failure>',
         '<failure message="AssertionError: no">x</failure>',
         '<failure message="ZeroDivisionError: x">x</failure>',
+        '<failure message="pytest_bdd.exceptions.StepDefinitionNotFoundError: nope">x</failure>',
     ):
-        assert runner.classify(_case(body), 0)[0] == "error"
+        assert _classify(_case(body), 0)[0] == "error"
 
 
 # --- hardening: worktree ---------------------------------------------------
@@ -316,9 +504,53 @@ def test_the_shared_pixi_target_survives_cleanup(
 
         monkeypatch.setattr(runner.gitutil, "git", flaky)
     with runner.worktree(repo, "HEAD", scratch, share_pixi=True) as work:
+        assert (work / ".pixi").is_symlink()
         kept = work
     assert not kept.exists()
     assert (env / "envs" / "marker.txt").read_text() == "trusted"
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_share_pixi_refuses_a_worktree_that_already_has_a_dot_pixi(
+    tmp_path: Path, kind: str
+) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    files = {**h.demo_files(), "pixi.lock": "lock-v1"}
+    if kind == "directory":
+        files[".pixi/tracked.txt"] = "pr content"
+    else:
+        (repo / ".pixi").symlink_to("elsewhere")
+    h.commit(repo, files, "base")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    with (
+        pytest.raises(RuntimeError, match="already contains"),
+        runner.worktree(repo, "HEAD", scratch, share_pixi=True),
+    ):
+        pytest.fail("body must not run")
+    assert list(scratch.iterdir()) == []
+
+
+def test_a_leftover_worktree_is_logged_and_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    repo, scratch = _repo(tmp_path)
+    real_git = gitutil.git
+
+    def flaky(repo_path: Path, *args: str) -> str:
+        if args[:2] == ("worktree", "remove"):
+            raise RuntimeError("forced failure")
+        return real_git(repo_path, *args)
+
+    monkeypatch.setattr(runner.gitutil, "git", flaky)
+    monkeypatch.setattr(runner.shutil, "rmtree", lambda *a, **k: None)
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(RuntimeError, match="leftover"),
+        runner.worktree(repo, "HEAD", scratch),
+    ):
+        pass
+    assert "leftover" in caplog.text
 
 
 def test_worktree_is_removed_after_a_timed_out_row(tmp_path: Path) -> None:
