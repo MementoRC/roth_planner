@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import http.client
+import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +12,7 @@ import pytest
 import yaml
 
 from scripts.acceptance_gate import __main__ as cli
-from scripts.acceptance_gate import framing_lint
+from scripts.acceptance_gate import approved_sha, framing_lint
 from scripts.acceptance_gate.__main__ import main
 from tests import acceptance_gate_helpers as h
 from tests.test_acceptance_gate_cli import GOOD_BODY, _accept_repo, _args, _guard_args
@@ -33,12 +36,13 @@ BOT = "github-actions[bot]"
 
 @pytest.fixture(autouse=True)
 def _no_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GH_TOKEN", raising=False)
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    for name in cli.token_names(os.environ):
+        monkeypatch.delenv(name, raising=False)
 
 
-def _issue(body: str = GOOD_BODY) -> dict[str, Any]:
-    return {ISSUE_ROUTE: {"number": 9001, "body": body}}
+def _issue(body: str = GOOD_BODY, **fields: Any) -> dict[str, Any]:
+    data = {"number": 9001, "body": body, "user": h.user("gate-owner"), **fields}
+    return {ISSUE_ROUTE: data}
 
 
 def _ruled(row_id: str, url: str) -> dict[str, Any]:
@@ -144,7 +148,94 @@ def test_a_failed_issue_lookup_means_the_lint_did_not_run(
 ) -> None:
     repo, _sha = _gates_repo(tmp_path)
     assert _gates(repo, h.FakeGitHub()) == 1
-    assert capsys.readouterr().out == "::error::issue #9001: live lint not run\n"
+    assert capsys.readouterr().out == (
+        f"::warning::issue #9001: issue not verified: GitHub lookup failed: "
+        f"GET {ISSUE_ROUTE} failed: 404\n"
+        "::error::issue 9001 not authored by the owner\n"
+        "::error::issue #9001: live lint not run\n"
+    )
+
+
+def test_an_issue_not_authored_by_the_owner_binds_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = [_ruled("D1a", URL_2)]
+    repo, _sha = _gates_repo(tmp_path, gates=FAILED_LINT, rows=rows)
+    routes = {**_issue(user=h.user("intruder")), **h.issue_comment(1, "gate-owner", 9001)}
+    routes.update(h.issue_comment(2, "gate-owner", 9001))
+    client = h.FakeGitHub(routes)
+    assert _gates(repo, client) == 1
+    assert capsys.readouterr().out == (
+        "::warning::issue #9001: issue not verified: the issue author is not the owner\n"
+        "::error::issue 9001 not authored by the owner\n"
+        "::error::issue #9001: live lint not run\n" + NO_OVERRIDE + ""
+        "::error::D1a: ruling not verified against the owner's comment\n"
+    )
+    assert client.calls == [ISSUE_ROUTE]
+
+
+def test_a_pull_request_number_is_not_an_issue(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _sha = _gates_repo(tmp_path)
+    client = h.FakeGitHub(_issue(pull_request={"url": "x"}))
+    assert _gates(repo, client) == 1
+    assert capsys.readouterr().out == (
+        "::warning::issue #9001: issue not verified: it is a pull request, not an issue\n"
+        "::error::issue 9001 not authored by the owner\n"
+        "::error::issue #9001: live lint not run\n"
+    )
+
+
+def test_the_owner_is_matched_by_id_when_the_config_has_owner_id(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    files = h.demo_files()
+    files[".acceptance.yml"] = yaml.safe_dump(h.config_data(owner_id=7))
+    sha = h.commit(repo, files, "base")
+    h.git_run(repo, "update-ref", "refs/remotes/origin/main", sha)
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    data = h.record_data(config_sha=sha)
+    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(data)}, "record")
+    renamed = _issue(user=h.user("renamed-owner", user_id=7))
+    assert _gates(repo, h.FakeGitHub(renamed)) == 0
+    capsys.readouterr()
+    taken = _issue(user=h.user("gate-owner", user_id=8))
+    assert _gates(repo, h.FakeGitHub(taken)) == 1
+
+
+def test_a_truncated_github_answer_is_an_expected_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, _sha = _gates_repo(tmp_path)
+    client = h.FakeGitHub({ISSUE_ROUTE: http.client.IncompleteRead(b"par")})
+    assert _gates(repo, client) == 1
+    assert capsys.readouterr().out == "::error::IncompleteRead: IncompleteRead(3 bytes read)\n"
+
+
+def test_should_record_and_the_status_creator_compare_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decision = approved_sha.should_record(
+        state="approved",
+        reviewer="Gate-Owner",
+        owner="gate-owner",
+        head_ref="accept/1",
+        accept_prefix="accept/",
+        existing=None,
+    )
+    assert decision == (True, "first code-owner approval")
+    line = json.dumps(
+        {
+            "context": "acceptance-approved-sha",
+            "state": "success",
+            "creator": {"login": "GitHub-Actions[bot]"},
+        }
+    )
+    monkeypatch.setattr(approved_sha.ghcli, "gh", lambda *_a: line)
+    has_status = approved_sha.github_has_status("o/r", allowed_creators=frozenset({BOT}))
+    assert has_status("a" * 40) is True
 
 
 def test_live_lint_text_cannot_open_a_workflow_command(

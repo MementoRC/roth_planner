@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import urllib.error
@@ -73,7 +74,7 @@ def test_a_pr_review_comment_verifies_on_the_pr() -> None:
     url = "https://github.com/example/repo/pull/55#discussion_r7"
     route = {
         "/repos/example/repo/pulls/comments/7": {
-            "user": {"login": OWNER},
+            "user": h.user(OWNER),
             "pull_request_url": "https://api.github.com/repos/example/repo/pulls/55",
         }
     }
@@ -85,12 +86,12 @@ def test_a_pr_review_verifies_through_its_own_endpoint() -> None:
     url = "https://github.com/example/repo/pull/55#pullrequestreview-9"
     route = {
         "/repos/example/repo/pulls/55/reviews/9": {
-            "user": {"login": OWNER},
+            "user": h.user(OWNER),
             "pull_request_url": "https://api.github.com/repos/example/repo/pulls/55",
         }
     }
     assert _verify(h.FakeGitHub(route), url, frozenset({55})).ok
-    route["/repos/example/repo/pulls/55/reviews/9"]["user"]["login"] = "intruder"
+    route["/repos/example/repo/pulls/55/reviews/9"]["user"] = h.user("intruder")
     assert not _verify(h.FakeGitHub(route), url, frozenset({55})).ok
 
 
@@ -107,14 +108,72 @@ def test_a_url_that_is_not_a_comment_url_is_refused() -> None:
     )
 
 
-def test_the_live_issue_body_is_fetched_for_the_right_issue() -> None:
-    client = h.FakeGitHub({"/repos/example/repo/issues/9001": {"number": 9001, "body": "text"}})
-    assert github_api.fetch_issue_body(client, SLUG, 9001) == "text"
-    client = h.FakeGitHub({"/repos/example/repo/issues/9001": {"number": 9001, "body": None}})
-    assert github_api.fetch_issue_body(client, SLUG, 9001) == ""
-    client = h.FakeGitHub({"/repos/example/repo/issues/9001": {"number": 7, "body": "x"}})
-    with pytest.raises(github_api.GitHubError, match="not issue 9001"):
-        github_api.fetch_issue_body(client, SLUG, 9001)
+ISSUE = "/repos/example/repo/issues/9001"
+
+
+def _issue(**fields: Any) -> h.FakeGitHub:
+    data = {"number": 9001, "body": "text", "user": h.user(OWNER), **fields}
+    return h.FakeGitHub({ISSUE: data})
+
+
+def _verify_issue(client: h.FakeGitHub, owner_id: int | None = None) -> github_api.OwnerIssue:
+    return github_api.verify_owner_issue(client, SLUG, 9001, owner_login=OWNER, owner_id=owner_id)
+
+
+def test_an_owner_authored_issue_gives_its_live_body() -> None:
+    assert _verify_issue(_issue()) == github_api.OwnerIssue(github_api.Verdict(True, ""), "text")
+    assert _verify_issue(_issue(body=None)).body == ""
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"user": h.user("intruder")}, "the issue author is not the owner"),
+        ({"pull_request": {"url": "x"}}, "it is a pull request, not an issue"),
+        ({"number": 7}, "GitHub returned something that is not issue 9001"),
+        ({"body": 5}, "the issue body is not text"),
+    ],
+    ids=["other-author", "pull-request", "other-number", "bad-body"],
+)
+def test_an_issue_that_is_not_the_owners_gives_no_body(fields: dict[str, Any], reason: str) -> None:
+    assert _verify_issue(_issue(**fields)) == github_api.OwnerIssue(
+        github_api.Verdict(False, reason), None
+    )
+
+
+def test_a_failed_issue_lookup_gives_no_body() -> None:
+    result = _verify_issue(h.FakeGitHub())
+    assert result.body is None
+    assert result.verdict == github_api.Verdict(
+        False, f"GitHub lookup failed: GET {ISSUE} failed: 404"
+    )
+
+
+def test_the_owner_is_matched_by_numeric_id_when_the_config_has_one() -> None:
+    renamed = _issue(user=h.user("someone-else", user_id=7))
+    assert _verify_issue(renamed, owner_id=7).verdict.ok
+    taken_over = _issue(user=h.user(OWNER, user_id=8))
+    assert _verify_issue(taken_over, owner_id=7).verdict == github_api.Verdict(
+        False, "the issue author is not the owner"
+    )
+    assert _verify_issue(taken_over).verdict.ok
+
+
+def test_a_bot_or_organisation_is_never_the_owner() -> None:
+    bot = _issue(user=h.user(OWNER, user_type="Bot"))
+    assert _verify_issue(bot).verdict == github_api.Verdict(
+        False, "the issue author is not a user account"
+    )
+    comment = h.FakeGitHub(h.issue_comment(1, OWNER, 9001, user_type="Organization"))
+    assert _verify(comment) == github_api.Verdict(False, "the comment author is not a user account")
+
+
+def test_logins_compare_by_ascii_lower_not_unicode_casefold() -> None:
+    client = h.FakeGitHub(h.issue_comment(1, "ſam", 9001))
+    verdict = github_api.verify_owner_comment(
+        client, URL, owner_login="sam", repo_slug=SLUG, numbers=frozenset({9001})
+    )
+    assert verdict == github_api.Verdict(False, "the comment author is not the owner")
 
 
 class _Response:
@@ -128,7 +187,8 @@ class _Response:
         return None
 
     def read(self, limit: int = -1) -> bytes:
-        return self._payload if limit < 0 else self._payload[:limit]
+        head, self._payload = self._payload[:limit], self._payload[limit:]
+        return head
 
 
 def _patch_open(monkeypatch: pytest.MonkeyPatch, result: Any) -> list[Any]:
@@ -181,6 +241,29 @@ def test_the_urllib_client_turns_every_failure_into_github_error(
     _patch_open(monkeypatch, result)
     with pytest.raises(github_api.GitHubError):
         github_api.UrllibClient("t").get_json("/repos/example/repo/issues/1")
+
+
+def test_a_truncated_body_or_runaway_nesting_is_a_github_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_open(monkeypatch, http.client.IncompleteRead(b"par"))
+    with pytest.raises(github_api.GitHubError, match="IncompleteRead"):
+        github_api.UrllibClient("t").get_json("/repos/example/repo/issues/1")
+    _patch_open(monkeypatch, b"[" * 400_000)
+    with pytest.raises(github_api.GitHubError, match="not JSON"):
+        github_api.UrllibClient("t").get_json("/repos/example/repo/issues/1")
+
+
+def test_a_slow_answer_hits_the_total_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_open(monkeypatch, b"{}")
+    with pytest.raises(github_api.GitHubError, match="deadline"):
+        github_api.UrllibClient("t", deadline=-1.0).get_json("/repos/example/repo/issues/1")
+
+
+def test_the_socket_timeout_never_exceeds_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _patch_open(monkeypatch, b"{}")
+    github_api.UrllibClient("t", timeout=30.0, deadline=5.0).get_json("/repos/example/repo/x")
+    assert seen[0][1] == 5.0
 
 
 def test_the_urllib_client_only_reads_repo_paths() -> None:

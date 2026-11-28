@@ -23,7 +23,7 @@ def test_glob_semantics() -> None:
 
 
 def test_repo_config_parses_and_classifies_paths() -> None:
-    cfg = config.load(REPO)
+    cfg = config.load(REPO, bootstrap=True)
     assert cfg.owner == "MementoRC"
     assert cfg.integration_branch == "development"
     assert cfg.accept_prefix == "accept/"
@@ -46,7 +46,7 @@ def test_repo_config_parses_and_classifies_paths() -> None:
 
 
 def test_adapter_command_substitutes_row_and_junit(tmp_path: Path) -> None:
-    cmd = config.load(REPO).adapter.command("I9001a", tmp_path / "r.xml")
+    cmd = config.load(REPO, bootstrap=True).adapter.command("I9001a", tmp_path / "r.xml")
     assert cmd[:7] == ["pixi", "run", "-e", "ci", "test", "-k", "I9001a"]
     assert f"--junitxml={tmp_path / 'r.xml'}" in cmd
     assert "--no-cov" in cmd
@@ -55,7 +55,7 @@ def test_adapter_command_substitutes_row_and_junit(tmp_path: Path) -> None:
 @pytest.mark.parametrize("bad", ["I9001a; rm -rf /", "I9001a\n", "I9001a -k x", "", "i9001a"])
 def test_adapter_command_rejects_row_ids_outside_the_pattern(tmp_path: Path, bad: str) -> None:
     with pytest.raises(config.ConfigError, match="does not match"):
-        config.load(REPO).adapter.command(bad, tmp_path / "r.xml")
+        config.load(REPO, bootstrap=True).adapter.command(bad, tmp_path / "r.xml")
 
 
 def test_missing_key_is_reported() -> None:
@@ -115,7 +115,27 @@ def test_symlinked_work_tree_config_is_rejected(tmp_path: Path) -> None:
     real.write_text(yaml.safe_dump(h.config_data()))
     (repo / ".acceptance.yml").symlink_to(real)
     with pytest.raises(config.ConfigError, match="symlink"):
-        config.load(repo)
+        config.load(repo, bootstrap=True)
+
+
+@pytest.mark.parametrize("ref", [None, ""])
+def test_load_requires_a_ref_unless_bootstrap(tmp_path: Path, ref: str | None) -> None:
+    repo = h.init_repo(tmp_path / "repo")
+    (repo / ".acceptance.yml").write_text(yaml.safe_dump(h.config_data()))
+    with pytest.raises(config.ConfigError) as caught:
+        config.load(repo, ref=ref)
+    assert str(caught.value) == (
+        ".acceptance.yml: no trusted ref given; the work tree copy is read only with --bootstrap"
+    )
+    assert config.load(repo, ref=ref, bootstrap=True).owner == "gate-owner"
+
+
+def test_owner_id_is_optional_and_must_be_a_positive_integer() -> None:
+    assert config.parse(h.config_data()).owner_id is None
+    assert config.parse(h.config_data(owner_id=7)).owner_id == 7
+    for bad in (0, -1, "7", True, 1.5):
+        with pytest.raises(config.ConfigError, match="owner_id"):
+            config.parse(h.config_data(owner_id=bad))
 
 
 def test_symlinked_config_at_the_ref_is_rejected(tmp_path: Path) -> None:

@@ -78,6 +78,7 @@ class Config:
     overlay_paths: tuple[str, ...]
     adapter: Adapter
     per_row_comment: bool
+    owner_id: int | None = None
 
     def is_spec(self, path: str) -> bool:
         return matches(path, self.spec_paths)
@@ -140,6 +141,7 @@ _KEYS: dict[str, set[str]] = {
     "": {
         "schema",
         "owner",
+        "owner_id",
         "integration_branch",
         "accept_branch_prefix",
         "spec",
@@ -194,6 +196,11 @@ def parse(data: object) -> Config:
     flag = (data.get("checks") or {}).get("per_row_comment", False)
     if not isinstance(flag, bool):
         raise ConfigError(f"{CONFIG_NAME}: 'checks.per_row_comment' must be a boolean")
+    owner_id = data.get("owner_id")
+    if owner_id is not None and (
+        not isinstance(owner_id, int) or isinstance(owner_id, bool) or owner_id <= 0
+    ):
+        raise ConfigError(f"{CONFIG_NAME}: 'owner_id' must be a positive integer")
     return Config(
         owner=_string(data, "owner"),
         integration_branch=_string(data, "integration_branch"),
@@ -205,6 +212,7 @@ def parse(data: object) -> Config:
         overlay_paths=_paths(data, "red_at_base.overlay"),
         adapter=_adapter(data),
         per_row_comment=flag,
+        owner_id=owner_id,
     )
 
 
@@ -251,6 +259,10 @@ def load(repo: Path, ref: str | None = None, bootstrap: bool = False) -> Config:
     A *ref* that lacks the config is an error unless *bootstrap* is set: a PR must never
     be able to supply the config that judges it.
     """
+    if not ref and not bootstrap:
+        raise ConfigError(
+            f"{CONFIG_NAME}: no trusted ref given; the work tree copy is read only with --bootstrap"
+        )
     if ref:
         if not gitutil.commit_exists(repo, ref):
             raise ConfigError(

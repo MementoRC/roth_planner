@@ -239,12 +239,21 @@ class FakeGitHub:
         return value
 
 
+def user(login: str, *, user_id: int = 1, user_type: str = "User") -> dict[str, Any]:
+    return {"login": login, "id": user_id, "type": user_type}
+
+
 def issue_comment(
-    comment_id: int, login: str, number: int, slug: str = "example/repo"
+    comment_id: int,
+    login: str,
+    number: int,
+    slug: str = "example/repo",
+    *,
+    user_type: str = "User",
 ) -> dict[str, Any]:
     """One route: an issue comment by *login* that sits on issue or PR *number*."""
     body = {
-        "user": {"login": login},
+        "user": user(login, user_type=user_type),
         "issue_url": f"https://api.github.com/repos/{slug}/issues/{number}",
     }
     return {f"/repos/{slug}/issues/comments/{comment_id}": body}

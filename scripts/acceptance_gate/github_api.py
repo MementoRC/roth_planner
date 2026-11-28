@@ -12,9 +12,11 @@ host. This module runs only in the trusted job; PR code never runs next to a tok
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Collection, Mapping
@@ -24,6 +26,8 @@ from typing import Any, Protocol
 API = "https://api.github.com"
 MAX_RESPONSE_BYTES = 2_000_000
 _TIMEOUT_SECONDS = 30.0
+_DEADLINE_SECONDS = 60.0
+_CHUNK = 65536
 _COMMENT_URL = re.compile(
     r"https://github\.com/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)/(?P<kind>issues|pull)/(?P<number>\d+)"
     r"#(?P<fragment>issuecomment-|discussion_r|pullrequestreview-)(?P<id>\d+)",
@@ -56,10 +60,39 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)
 
 
+@dataclass(frozen=True)
+class OwnerIssue:
+    verdict: Verdict
+    body: str | None  # the live body; None unless the issue is verified
+
+
 class UrllibClient:
-    def __init__(self, token: str | None, *, timeout: float = _TIMEOUT_SECONDS) -> None:
+    """GET-only client. *timeout* bounds each socket operation, *deadline* the whole call."""
+
+    def __init__(
+        self,
+        token: str | None,
+        *,
+        timeout: float = _TIMEOUT_SECONDS,
+        deadline: float = _DEADLINE_SECONDS,
+    ) -> None:
         self.token = token
         self.timeout = timeout
+        self.deadline = deadline
+
+    def _read(self, response: Any, path: str, deadline_at: float) -> bytes:
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            if time.monotonic() > deadline_at:
+                raise GitHubError(f"GET {path} failed: the deadline of {self.deadline}s passed")
+            chunk = response.read(_CHUNK)
+            if not chunk:
+                return b"".join(chunks)
+            size += len(chunk)
+            if size > MAX_RESPONSE_BYTES:
+                raise GitHubError(f"GET {path} failed: the answer is larger than the cap")
+            chunks.append(chunk)
 
     def get_json(self, path: str) -> Any:
         if not path.startswith("/repos/"):
@@ -72,16 +105,15 @@ class UrllibClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(API + path, headers=headers, method="GET")  # noqa: S310
+        deadline_at = time.monotonic() + self.deadline
         try:
-            with OPENER.open(request, timeout=self.timeout) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise GitHubError(f"GET {path} failed: {exc}") from exc
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise GitHubError(f"GET {path} failed: the answer is larger than the cap")
+            with OPENER.open(request, timeout=min(self.timeout, self.deadline)) as response:
+                raw = self._read(response, path, deadline_at)
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            raise GitHubError(f"GET {path} failed: {type(exc).__name__}: {exc}") from exc
         try:
             return json.loads(raw)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise GitHubError(f"GET {path} failed: the answer is not JSON") from exc
 
 
@@ -91,10 +123,21 @@ def client_from_env(environ: Mapping[str, str] | None = None) -> UrllibClient:
     return UrllibClient(env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or None)
 
 
-def _login(data: object) -> str | None:
-    user = data.get("user") if isinstance(data, dict) else None
-    login = user.get("login") if isinstance(user, dict) else None
-    return login if isinstance(login, str) else None
+def _author_is_owner(
+    data: dict[str, Any], what: str, *, owner_login: str, owner_id: int | None
+) -> Verdict:
+    """The author is a real user account and the owner: by numeric id when the config has
+    one (logins can be renamed and re-registered), else by ASCII-lowercase login."""
+    user = data.get("user")
+    if not (isinstance(user, dict) and user.get("type") == "User"):
+        return Verdict(False, f"the {what} author is not a user account")
+    if owner_id is not None:
+        found = user.get("id")
+        same = isinstance(found, int) and not isinstance(found, bool) and found == owner_id
+    else:
+        login = user.get("login")
+        same = isinstance(login, str) and login.lower() == owner_login.lower()
+    return Verdict(True, "") if same else Verdict(False, f"the {what} author is not the owner")
 
 
 def _endpoint(match: re.Match[str], slug: str) -> tuple[str, str, str] | str:
@@ -116,7 +159,13 @@ def _endpoint(match: re.Match[str], slug: str) -> tuple[str, str, str] | str:
 
 
 def verify_owner_comment(
-    client: GitHubClient, url: str, *, owner_login: str, repo_slug: str, numbers: Collection[int]
+    client: GitHubClient,
+    url: str,
+    *,
+    owner_login: str,
+    repo_slug: str,
+    numbers: Collection[int],
+    owner_id: int | None = None,
 ) -> Verdict:
     """Verify one comment URL on its own: right repo, right issue/PR, written by the owner.
 
@@ -144,20 +193,44 @@ def verify_owner_comment(
     home = data.get(home_field)
     if not (isinstance(home, str) and home.casefold().endswith(suffix.casefold())):
         return Verdict(False, f"GitHub says the comment is not on #{number}")
-    login = _login(data)
-    if login is None or login.casefold() != owner_login.casefold():
-        return Verdict(False, "the comment author is not the owner")
-    return Verdict(True, "")
+    return _author_is_owner(data, "comment", owner_login=owner_login, owner_id=owner_id)
 
 
-def fetch_issue_body(client: GitHubClient, repo_slug: str, number: int) -> str:
-    """The live body of issue *number* (``""`` when empty); GitHubError when it is not that issue."""
-    data = client.get_json(f"/repos/{repo_slug}/issues/{number}")
+def verify_owner_issue(
+    client: GitHubClient,
+    repo_slug: str,
+    number: int,
+    *,
+    owner_login: str,
+    owner_id: int | None = None,
+) -> OwnerIssue:
+    """Issue *number* must be a real issue (not a PR) written by the owner.
+
+    ``rec.issue`` is PR-editable, so it binds nothing until the issue it names is shown to be
+    the owner's; only then is its live body returned for the framing lint. Residual risk: a PR
+    can still point at a DIFFERENT owner-authored issue, so owner review of the record's issue
+    number is the remaining control.
+    """
+
+    def refused(reason: str) -> OwnerIssue:
+        return OwnerIssue(Verdict(False, reason), None)
+
+    try:
+        data = client.get_json(f"/repos/{repo_slug}/issues/{number}")
+    except GitHubError as exc:
+        return refused(f"GitHub lookup failed: {exc}")
     if not isinstance(data, dict) or data.get("number") != number:
-        raise GitHubError(f"GitHub returned something that is not issue {number}")
+        return refused(f"GitHub returned something that is not issue {number}")
+    if "pull_request" in data:
+        return refused("it is a pull request, not an issue")
+    verdict = _author_is_owner(data, "issue", owner_login=owner_login, owner_id=owner_id)
+    if not verdict.ok:
+        return OwnerIssue(verdict, None)
     body = data.get("body")
     if body is None:
-        return ""
-    if not isinstance(body, str):
-        raise GitHubError(f"issue {number} has a body that is not text")
-    return body
+        return OwnerIssue(verdict, "")
+    return (
+        OwnerIssue(verdict, body)
+        if isinstance(body, str)
+        else refused("the issue body is not text")
+    )

@@ -39,7 +39,7 @@ def should_record(
 ) -> tuple[bool, str]:
     if state.lower() != "approved":
         return False, "the review is not an approval"
-    if reviewer != owner:
+    if reviewer.lower() != owner.lower():  # GitHub logins are case-insensitive
         return False, f"reviewer {reviewer} is not the code owner"
     if not head_ref.startswith(accept_prefix):
         return False, "not an acceptance PR"
@@ -49,6 +49,8 @@ def should_record(
 
 
 def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Callable[[str], bool]:
+    allowed = {name.lower() for name in allowed_creators}
+
     def has_status(sha: str) -> bool:
         _require_full_sha(sha)
         # --paginate: a status hidden beyond page one must not make the rule record a second SHA.
@@ -70,9 +72,11 @@ def github_has_status(repo_slug: str, *, allowed_creators: frozenset[str]) -> Ca
                 raise ValueError(f"status line is not a JSON object: {line[:60]!r}")
             creator = status.get("creator")
             creator = creator if isinstance(creator, dict) else {}
+            login = creator.get("login")
             if (
                 status.get("context") != STATUS_CONTEXT
-                or creator.get("login") not in allowed_creators
+                or not isinstance(login, str)
+                or login.lower() not in allowed
             ):
                 continue
             return bool(status.get("state") == "success")

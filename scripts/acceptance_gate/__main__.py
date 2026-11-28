@@ -22,6 +22,7 @@ live issue body's framing lint. All untrusted text is escaped by ``emit`` before
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -31,7 +32,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from scripts.acceptance_gate import (
     approved_sha,
@@ -57,17 +58,36 @@ from scripts.acceptance_gate.github_api import GitHubClient
 from scripts.acceptance_gate.runner import worktree
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_DEFERRED = 0, 1, 3, 4
-TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN")
+# Anything with TOKEN in its name (GH_TOKEN, GITHUB_TOKEN, *_ENTERPRISE_TOKEN,
+# ACTIONS_ID_TOKEN_REQUEST_TOKEN, ACTIONS_RUNTIME_TOKEN ...) plus these name prefixes, which also
+# carry the runner's OIDC and cache endpoints.
+_CREDENTIAL_PREFIXES = ("ACTIONS_ID_TOKEN_REQUEST_", "ACTIONS_RUNTIME_")
 _MAX_GLUE_BYTES = 4 * glue_lint.MAX_SOURCE_CHARS
-_EXPECTED_ERRORS = (RuntimeError, ValueError, OSError, LookupError, subprocess.SubprocessError)
+_EXPECTED_ERRORS = (
+    RuntimeError,
+    ValueError,
+    OSError,
+    LookupError,
+    subprocess.SubprocessError,
+    http.client.HTTPException,
+)
+
+
+def token_names(environ: Mapping[str, str]) -> list[str]:
+    """Names of environment variables that look like credentials (sorted, values never read)."""
+    return sorted(
+        name
+        for name in environ
+        if "TOKEN" in name.upper() or name.upper().startswith(_CREDENTIAL_PREFIXES)
+    )
 
 
 class TokenRefusedError(RuntimeError):
-    """A command that runs PR code was started with a GitHub token in its environment."""
+    """A command that runs PR code was started with a credential in its environment."""
 
 
 def refuse_tokens(environ: Mapping[str, str]) -> None:
-    present = [name for name in TOKEN_VARS if name in environ]
+    present = token_names(environ)
     if present:
         verb = "is" if len(present) == 1 else "are"
         raise TokenRefusedError(
@@ -348,7 +368,7 @@ def cmd_red_at_base(args: argparse.Namespace) -> int:
 @dataclass(frozen=True)
 class Command:
     run: Callable[[argparse.Namespace], int]
-    runs_pr_code: bool = False
+    runs_pr_code: bool  # required: a new command must say whether it runs PR code
 
 
 def cmd_approved_sha(args: argparse.Namespace) -> int:
@@ -383,15 +403,6 @@ def _override_url(rec: record.Record) -> str | None:
     return url if isinstance(url, str) else None
 
 
-def _live_lint(client: GitHubClient, slug: str, rec: record.Record) -> list[str] | None:
-    """The framing lint of the issue body as it is NOW; None when it could not be fetched."""
-    try:
-        body = github_api.fetch_issue_body(client, slug, rec.issue)
-    except github_api.GitHubError:
-        return None
-    return [f"{f.rule} (line {f.line}): {f.text}" for f in framing_lint.lint(body)]
-
-
 def _gate_errors(
     ctx: Context,
     client: GitHubClient,
@@ -401,19 +412,36 @@ def _gate_errors(
     integration_ref: str,
     pr: int | None,
 ) -> list[str]:
-    """Every gates.evaluate input is computed here on its own; none stands in for another."""
+    """Every gates.evaluate input is computed here on its own; none stands in for another.
+
+    ``rec.issue`` is PR-editable, so it is trusted only once the issue it names is a real issue
+    written by the owner. Until then the override, the rulings and the live lint all fail closed.
+    A comment must sit on this PR (``--pr``) or on ``rec.issue``.
+    """
     numbers = frozenset({rec.issue, *([pr] if pr else [])})
+    owner = {"owner_login": ctx.cfg.owner, "owner_id": ctx.cfg.owner_id}
+    issue = github_api.verify_owner_issue(client, slug, rec.issue, **owner)
+    errors: list[str] = []
+    if not issue.verdict.ok:
+        emit.warning(f"issue #{rec.issue}: issue not verified: {issue.verdict.reason}")
+        errors.append(f"issue {rec.issue} not authored by the owner")
 
     def verified(url: str, what: str) -> bool:
         """One comment URL, looked up and judged on its own; a refusal is reported."""
+        if not issue.verdict.ok:
+            return False
         verdict = github_api.verify_owner_comment(
-            client, url, owner_login=ctx.cfg.owner, repo_slug=slug, numbers=numbers
+            client, url, repo_slug=slug, numbers=numbers, **owner
         )
         if not verdict.ok:
             emit.warning(f"issue #{rec.issue}: {what} not verified: {verdict.reason}")
         return verdict.ok
 
-    lint = _live_lint(client, slug, rec)
+    lint = (
+        [f"{f.rule} (line {f.line}): {f.text}" for f in framing_lint.lint(issue.body)]
+        if issue.body is not None
+        else None
+    )
     override_url = _override_url(rec)
     override_ok = override_url is not None and verified(override_url, "override comment")
     ruling_results = [
@@ -421,7 +449,7 @@ def _gate_errors(
         for row in rec.rows
         if row.dispute_status == "ruled"
     ]
-    return gates.evaluate(
+    return errors + gates.evaluate(
         rec,
         config_sha_known=gates.config_sha_known(ctx.repo, rec.config_sha, integration_ref),
         override_verified=override_ok,
@@ -445,26 +473,38 @@ def cmd_gates(args: argparse.Namespace) -> int:
 
 
 COMMANDS: dict[str, Command] = {
-    "gates": Command(cmd_gates),
-    "approved-sha": Command(cmd_approved_sha),
-    "validate-record": Command(cmd_validate_record),
-    "rows-match": Command(cmd_rows_match),
-    "glue-lint": Command(cmd_glue_lint),
-    "record-first": Command(cmd_record_first),
-    "path-guard": Command(cmd_path_guard),
-    "comment": Command(cmd_comment),
-    "framing-lint": Command(cmd_framing_lint),
+    "gates": Command(cmd_gates, runs_pr_code=False),
+    "approved-sha": Command(cmd_approved_sha, runs_pr_code=False),
+    "validate-record": Command(cmd_validate_record, runs_pr_code=False),
+    "rows-match": Command(cmd_rows_match, runs_pr_code=False),
+    "glue-lint": Command(cmd_glue_lint, runs_pr_code=False),
+    "record-first": Command(cmd_record_first, runs_pr_code=False),
+    "path-guard": Command(cmd_path_guard, runs_pr_code=False),
+    "comment": Command(cmd_comment, runs_pr_code=False),
+    "framing-lint": Command(cmd_framing_lint, runs_pr_code=False),
     "assertion-check": Command(cmd_assertion_check, runs_pr_code=True),
     "red-at-base": Command(cmd_red_at_base, runs_pr_code=True),
 }
 
+_REF_PREFIXES = ("refs/remotes/", "refs/heads/")
+
 
 def _full_ref(value: str) -> str:
-    if not value.startswith("refs/"):
+    """A branch ref only: refs/pull/* and refs/tags/* are PR- or tag-controlled."""
+    if not any(value.startswith(p) and len(value) > len(p) for p in _REF_PREFIXES):
         raise argparse.ArgumentTypeError(
-            f"{value!r} is not a full ref (use e.g. refs/remotes/origin/development)"
+            f"{value!r} is not a branch ref (use refs/remotes/... or refs/heads/..., "
+            "e.g. refs/remotes/origin/development)"
         )
     return value
+
+
+class _Parser(argparse.ArgumentParser):
+    """Usage errors print through emit, so an argument value cannot open a workflow command."""
+
+    def error(self, message: str) -> NoReturn:
+        emit.error(f"{self.prog}: {message}")
+        raise SystemExit(2)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -485,7 +525,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="login allowed to have set the acceptance-approved-sha status (repeatable)",
     )
-    parser = argparse.ArgumentParser(prog="python -m scripts.acceptance_gate", description=__doc__)
+    parser = _Parser(prog="python -m scripts.acceptance_gate", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("validate-record", parents=[diff], help="validate derivation records")

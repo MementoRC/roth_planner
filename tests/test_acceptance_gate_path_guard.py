@@ -225,7 +225,7 @@ def test_the_guard_uses_the_integration_branch_config_not_the_prs(tmp_path: Path
     assert _guard(repo) != []
     own = path_guard.check(
         repo,
-        config.load(repo),
+        config.load(repo, bootstrap=True),
         base="main",
         head_ref="fix/9001",
         approved_sha=None,

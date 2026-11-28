@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -24,8 +25,8 @@ GOOD_BODY = (
 
 @pytest.fixture(autouse=True)
 def _no_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GH_TOKEN", raising=False)
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    for name in cli.token_names(os.environ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _accept_repo(
@@ -87,6 +88,38 @@ def test_validate_record_good_and_bad(tmp_path: Path, capsys: pytest.CaptureFixt
     assert capsys.readouterr().out == "1 record(s) valid\n"
     assert main(_args("validate-record", repo, str(bad))) == 1
     assert capsys.readouterr().out == (f"::error::{bad}: config_sha must be a 40-hex commit SHA\n")
+
+
+def test_token_names_finds_only_credential_looking_variables() -> None:
+    env = {"PATH": "/x", "HOME": "/h", "A_TOKEN_B": "1", "ACTIONS_RUNTIME_URL": "2", "LANG": "C"}
+    assert cli.token_names(env) == ["ACTIONS_RUNTIME_URL", "A_TOKEN_B"]
+
+
+def test_a_command_must_declare_whether_it_runs_pr_code() -> None:
+    with pytest.raises(TypeError):
+        cli.Command(lambda _args: 0)  # type: ignore[call-arg]
+    assert all(isinstance(c.runs_pr_code, bool) for c in cli.COMMANDS.values())
+
+
+def test_usage_errors_print_through_emit_and_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["approved-sha", "--base", BASE, "::stop-commands::x"])
+    assert caught.value.code == 2
+    out = capsys.readouterr().out
+    assert out.startswith("::error::")
+    assert "::stop-commands" not in out
+    assert out.count("\n") == 1
+
+
+@pytest.mark.parametrize("ref", ["refs/pull/1/head", "refs/tags/v1", "refs/notes/x", "refs/"])
+@pytest.mark.parametrize("flag", ["--base", "--config-ref"])
+def test_only_branch_refs_are_accepted(tmp_path: Path, flag: str, ref: str) -> None:
+    argv = ["validate-record", "--repo", str(tmp_path), "--base", BASE, flag, ref, "x.yaml"]
+    with pytest.raises(SystemExit) as caught:
+        main(argv)
+    assert caught.value.code == 2
 
 
 def test_base_must_be_a_full_ref(tmp_path: Path) -> None:
@@ -198,7 +231,19 @@ def test_the_token_is_not_needed_by_commands_that_run_no_pr_code(
     assert main(_args("validate-record", repo, str(repo / "derivations" / "9001.yaml"))) == 0
 
 
-@pytest.mark.parametrize("var", ["GH_TOKEN", "GITHUB_TOKEN"])
+@pytest.mark.parametrize(
+    "var",
+    [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "MY_SERVICE_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_RUNTIME_URL",
+        "ACTIONS_RUNTIME_TOKEN",
+    ],
+)
 @pytest.mark.parametrize("command", ["assertion-check", "red-at-base"])
 def test_pr_code_commands_refuse_a_token_in_the_environment(
     command: str,
