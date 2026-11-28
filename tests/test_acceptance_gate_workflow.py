@@ -145,21 +145,76 @@ def test_pr_code_job_holds_no_credential_and_no_write_permission(job_id: str) ->
     assert job["permissions"] == {"contents": "read"}
     assert not CREDENTIAL.search(yaml.safe_dump(job))
     assert "secrets." not in yaml.safe_dump(job)
-    checkouts = [s for s in _steps(job) if str(s.get("uses", "")).startswith("actions/checkout")]
-    assert len(checkouts) == 2
-    for step in checkouts:
-        assert step["with"]["persist-credentials"] is False
-    setup = [s for s in _steps(job) if s.get("uses") == "./gate/.github/actions/acceptance-setup"]
-    assert [s["with"]["cache"] for s in setup] == ["false"]
+    fetch = _fetch_step(job)
+    assert "extraheader" not in fetch["run"]
+    assert "credential" not in fetch["run"].lower()
+
+
+def _fetch_step(job: dict[str, Any]) -> dict[str, Any]:
+    return next(s for s in _steps(job) if "git init -q head" in s.get("run", ""))
+
+
+PIXI_URL = (
+    "https://github.com/prefix-dev/pixi/releases/download/v0.85.0/"
+    "pixi-x86_64-unknown-linux-musl.tar.gz"
+)
+PIXI_SHA256 = "e3c34f16cb634d5f20ffd4aa60a2844b3cacbdb16b0566c2dfe1d89619f13cab"
 
 
 @pytest.mark.parametrize("job_id", PR_CODE_JOBS)
-def test_no_action_runs_after_the_pr_code(job_id: str) -> None:
+def test_pr_code_job_is_action_free(job_id: str) -> None:
     steps = _steps(_jobs()[job_id])
+    assert all("uses" not in step for step in steps)
     first = next(i for i, step in enumerate(steps) if _runs_pr_code(step))
     assert first > 0
-    assert all("uses" not in step for step in steps[first:])
     assert not any(_runs_pr_code(step) for step in steps[:first])
+
+
+@pytest.mark.parametrize("job_id", PR_CODE_JOBS)
+def test_pr_code_job_takes_sha_and_refs_from_env_with_hooks_off(job_id: str) -> None:
+    fetch = _fetch_step(_jobs()[job_id])
+    assert fetch["env"] == {"HEAD_SHA": HEAD_SHA, "GATE_SHA": GATE_SHA}
+    run = fetch["run"]
+    assert "${{" not in run
+    assert "fetch --no-tags origin" in run
+    assert "+refs/heads/development:refs/remotes/origin/development" in run
+    assert "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" in run
+    assert 'checkout -q --detach "$HEAD_SHA"' in run
+    assert "--depth=1" in run
+    for line in run.splitlines():
+        if re.search(r"\bgit\b.*\b(fetch|checkout)\b", line):
+            assert "core.hooksPath=/dev/null" in line, line
+
+
+@pytest.mark.parametrize("job_id", PR_CODE_JOBS)
+def test_pr_code_job_pins_pixi_by_sha256_before_extraction(job_id: str) -> None:
+    steps = _steps(_jobs()[job_id])
+    index, install = next((i, s) for i, s in enumerate(steps) if PIXI_URL in s.get("run", ""))
+    run = install["run"]
+    assert "curl --proto '=https' --tlsv1.2 -fsSL" in run
+    assert f'echo "{PIXI_SHA256}  $dl/pixi.tar.gz" | sha256sum -c -' in run
+    assert "set -euo pipefail" in run
+    assert run.index("sha256sum -c -") < run.index("tar -xzf")
+    assert index < next(i for i, s in enumerate(steps) if _runs_pr_code(s))
+
+
+@pytest.mark.parametrize("job_id", PR_CODE_JOBS)
+def test_pr_code_job_invokes_pixi_by_absolute_path(job_id: str) -> None:
+    job = _jobs()[job_id]
+    for step in _steps(job):
+        run = step.get("run", "")
+        assert "GITHUB_PATH" not in run
+        for line in run.splitlines():
+            if re.search(r"(?<![\w/\"-])pixi\s+(run|install)\b", line):
+                raise AssertionError(line)
+    pixi_lines = [ln for s in _steps(job) for ln in s.get("run", "").splitlines() if "pixi" in ln]
+    assert any('"$RUNNER_TEMP/pixi-bin/pixi" install --locked -e ci' in ln for ln in pixi_lines)
+    assert any('GATE="$RUNNER_TEMP/pixi-bin/pixi run -e ci' in ln for ln in pixi_lines)
+
+
+def test_the_setup_action_pins_the_same_pixi_version() -> None:
+    setup = next(s for s in _yaml(ACTION)["runs"]["steps"] if "setup-pixi" in str(s.get("uses")))
+    assert setup["with"]["pixi-version"] == "v0.85.0"
 
 
 def test_pr_code_results_leave_as_data_not_as_artifacts() -> None:
@@ -197,10 +252,14 @@ def test_every_checkout_drops_credentials() -> None:
 @pytest.mark.parametrize("job_id", PR_JOBS_WITH_GATE)
 def test_gate_code_runs_from_the_development_sha(job_id: str) -> None:
     job = _jobs()[job_id]
-    assert _checkouts(job)["gate"] == GATE_SHA
-    assert _checkouts(job).get("head") == HEAD_SHA
+    if job_id in PR_CODE_JOBS:
+        assert _fetch_step(job)["env"]["GATE_SHA"] == GATE_SHA
+        assert _fetch_step(job)["env"]["HEAD_SHA"] == HEAD_SHA
+    else:
+        assert _checkouts(job)["gate"] == GATE_SHA
+        assert _checkouts(job).get("head") == HEAD_SHA
     for step in _steps(job):
-        if "$GATE" in step.get("run", ""):
+        if re.search(r"\$GATE(?!\w)", step.get("run", "")):
             assert step["working-directory"] == "gate", job_id
             assert "--repo ../head" in step["run"], job_id
 
@@ -703,5 +762,6 @@ def test_no_job_uses_a_cache() -> None:
     for job_id, job in _jobs().items():
         for step in _steps(job):
             assert "cache" not in str(step.get("uses", "")), job_id
+            assert "setup-pixi" not in str(step.get("uses", "")), job_id
             if step.get("uses") == "./gate/.github/actions/acceptance-setup":
                 assert step["with"]["cache"] == "false", job_id

@@ -11,20 +11,21 @@
 #    SHA the detect job resolved. It is never the PR base and never the PR head. The PR head is
 #    data in head/.
 #  * assertion-check and red-at-base execute the PR's rows and glue (PR code). Those two jobs hold
-#    no token: permissions are contents: read, every checkout drops its credentials, and the CLI
-#    exits 3 when any *TOKEN*, ACTIONS_RUNTIME_* or ACTIONS_ID_TOKEN_REQUEST_* variable is set.
-#    No `uses:` step runs after the PR code. The result of red-at-base leaves its job as DATA, a
+#    no token: permissions are contents: read, git fetches are anonymous (no credentials), and the
+#    CLI exits 3 when any *TOKEN*, ACTIONS_RUNTIME_* or ACTIONS_ID_TOKEN_REQUEST_* variable is set.
+#    These two jobs are ACTION-FREE: no `uses:` step at all, so no action and no action post-step
+#    runs after the PR code and no ACTIONS_RUNTIME_TOKEN is ever handed to an action there. Trees
+#    come from plain git; pixi v0.85.0 is downloaded from its release URL, checked against a
+#    pinned sha256 BEFORE extraction, and invoked by absolute path (never via $GITHUB_PATH). The
+#    result of red-at-base leaves its job as DATA, a
 #    size-bounded base64 job output written by a plain run step, never as an artifact (an
 #    upload-artifact step after PR code could be hijacked through $GITHUB_ENV / $GITHUB_PATH, e.g.
 #    LD_PRELOAD or NODE_OPTIONS, to steal ACTIONS_RUNTIME_TOKEN). The trusted job treats it as
 #    untrusted: the CLI parses it strictly and escapes every field it renders.
-#  * Post-steps of the actions used BEFORE the PR code (checkout, setup-pixi) still run at the end
-#    of those two jobs and a poisoned environment could reach them. Mitigations: the checkouts
-#    use persist-credentials: false and no job in this workflow restores or saves a cache
-#    (cache: "false" everywhere), so trusted and write-token jobs can never read a cache a PR
-#    job could have poisoned. Nothing is uploaded; the job token is read-only on a public
-#    repository. Removing the remaining `uses:` steps from those two jobs needs a pinned pixi
-#    binary with a verified sha256 and is NOT done yet.
+#  * No job in this workflow restores or saves a cache (cache: "false" everywhere), so trusted
+#    and write-token jobs can never read a cache a PR job could have poisoned. Nothing is
+#    uploaded; the job token is read-only on a public repository. The other jobs pin the same
+#    pixi version (v0.85.0) through the setup action.
 # Exit code 4 of assertion-check means DEFERRED (red at head, nothing checked). It is NOT a pass.
 # --bootstrap is deliberately never passed. The one PR that introduces the gate has no trusted gate
 # code on development yet; detect reports that from the development checkout (never from the PR),
@@ -280,24 +281,49 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: head
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          ref: ${{ needs.detect.outputs.gate_sha }}
-          path: gate
-          persist-credentials: false
-      - uses: ./gate/.github/actions/acceptance-setup
-        with:
-          base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "false"
+      - name: Fetch the PR head, its base refs and the gate code (plain git, anonymous)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GATE_SHA: ${{ needs.detect.outputs.gate_sha }}
+        run: |
+          set -euo pipefail
+          for sha in "$HEAD_SHA" "$GATE_SHA"; do
+            case "$sha" in
+              *[!0-9a-f]*|"") echo "::error::not a commit SHA"; exit 1 ;;
+            esac
+            [ "${#sha}" -eq 40 ] || { echo "::error::not a commit SHA"; exit 1; }
+          done
+          case "$BASE_REF" in
+            main|development|accept/*) ;;
+            *) echo "::error::PR base is not main, development or an accept/ branch"; exit 1 ;;
+          esac
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          git init -q head
+          git -C head remote add origin "$url"
+          git -C head -c core.hooksPath=/dev/null fetch --no-tags origin \
+            "+${HEAD_SHA}:refs/remotes/pr/head" \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+            "+refs/heads/development:refs/remotes/origin/development"
+          git -C head -c core.hooksPath=/dev/null checkout -q --detach "$HEAD_SHA"
+          git init -q gate
+          git -C gate -c core.hooksPath=/dev/null fetch --no-tags --depth=1 "$url" "$GATE_SHA"
+          git -C gate -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+      - name: Install pixi v0.85.0 (sha256-verified before extraction)
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/pixi-dl"
+          mkdir -p "$dl" "$RUNNER_TEMP/pixi-bin"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$dl/pixi.tar.gz" \
+            https://github.com/prefix-dev/pixi/releases/download/v0.85.0/pixi-x86_64-unknown-linux-musl.tar.gz
+          echo "e3c34f16cb634d5f20ffd4aa60a2844b3cacbdb16b0566c2dfe1d89619f13cab  $dl/pixi.tar.gz" | sha256sum -c -
+          tar -xzf "$dl/pixi.tar.gz" -C "$RUNNER_TEMP/pixi-bin"
+      - name: Install the ci environment from the gate manifest
+        run: |
+          "$RUNNER_TEMP/pixi-bin/pixi" install --locked -e ci --manifest-path gate/pixi.toml
       - name: assertion-check (exit 4 = deferred = not a pass)
         working-directory: gate
         run: |
+          GATE="$RUNNER_TEMP/pixi-bin/pixi run -e ci python -m scripts.acceptance_gate"
           set +e
           $GATE assertion-check --repo ../head --base "refs/remotes/origin/$BASE_REF" \
             --config-ref refs/remotes/origin/development
@@ -320,24 +346,49 @@ jobs:
     outputs:
       result_b64: ${{ steps.collect.outputs.result_b64 }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: head
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-        with:
-          ref: ${{ needs.detect.outputs.gate_sha }}
-          path: gate
-          persist-credentials: false
-      - uses: ./gate/.github/actions/acceptance-setup
-        with:
-          base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "false"
+      - name: Fetch the PR head, its base refs and the gate code (plain git, anonymous)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GATE_SHA: ${{ needs.detect.outputs.gate_sha }}
+        run: |
+          set -euo pipefail
+          for sha in "$HEAD_SHA" "$GATE_SHA"; do
+            case "$sha" in
+              *[!0-9a-f]*|"") echo "::error::not a commit SHA"; exit 1 ;;
+            esac
+            [ "${#sha}" -eq 40 ] || { echo "::error::not a commit SHA"; exit 1; }
+          done
+          case "$BASE_REF" in
+            main|development|accept/*) ;;
+            *) echo "::error::PR base is not main, development or an accept/ branch"; exit 1 ;;
+          esac
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          git init -q head
+          git -C head remote add origin "$url"
+          git -C head -c core.hooksPath=/dev/null fetch --no-tags origin \
+            "+${HEAD_SHA}:refs/remotes/pr/head" \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+            "+refs/heads/development:refs/remotes/origin/development"
+          git -C head -c core.hooksPath=/dev/null checkout -q --detach "$HEAD_SHA"
+          git init -q gate
+          git -C gate -c core.hooksPath=/dev/null fetch --no-tags --depth=1 "$url" "$GATE_SHA"
+          git -C gate -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+      - name: Install pixi v0.85.0 (sha256-verified before extraction)
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/pixi-dl"
+          mkdir -p "$dl" "$RUNNER_TEMP/pixi-bin"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$dl/pixi.tar.gz" \
+            https://github.com/prefix-dev/pixi/releases/download/v0.85.0/pixi-x86_64-unknown-linux-musl.tar.gz
+          echo "e3c34f16cb634d5f20ffd4aa60a2844b3cacbdb16b0566c2dfe1d89619f13cab  $dl/pixi.tar.gz" | sha256sum -c -
+          tar -xzf "$dl/pixi.tar.gz" -C "$RUNNER_TEMP/pixi-bin"
+      - name: Install the ci environment from the gate manifest
+        run: |
+          "$RUNNER_TEMP/pixi-bin/pixi" install --locked -e ci --manifest-path gate/pixi.toml
       - name: red-at-base
         working-directory: gate
         run: |
+          GATE="$RUNNER_TEMP/pixi-bin/pixi run -e ci python -m scripts.acceptance_gate"
           $GATE red-at-base --repo ../head --base "refs/remotes/origin/$BASE_REF" \
             --config-ref refs/remotes/origin/development --out ../red-at-base.json
       # A run step, not an action: nothing here can receive a runtime token. The value is
