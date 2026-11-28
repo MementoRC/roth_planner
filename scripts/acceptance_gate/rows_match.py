@@ -31,7 +31,10 @@ def _fmt(keys: Iterable[literals.Key]) -> str:
 def check_row(row: Row, scenario: Scenario) -> list[str]:
     errors = []
     asserted = scenario.keys("then")
-    recorded = sorted(literals.key_of(v) for v in (*row.expected, *row.probes))
+    try:
+        recorded = sorted(literals.key_of(v) for v in (*row.expected, *row.probes))
+    except ValueError as exc:
+        return [f"{row.row_id}: record value is not a literal: {exc}"]
     if asserted != recorded:
         errors.append(
             f"{row.row_id}: Then steps assert {_fmt(asserted)} but the record has {_fmt(recorded)}"

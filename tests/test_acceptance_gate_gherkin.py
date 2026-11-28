@@ -68,6 +68,12 @@ def test_symlinked_feature_files_are_rejected(tmp_path: Path) -> None:
         gherkin_rows.find_scenario(tmp_path, h.demo_config(), "D7a")
 
 
+def test_dangling_feature_symlinks_are_rejected(tmp_path: Path) -> None:
+    (tmp_path / "demo.feature").symlink_to(tmp_path / "nowhere.txt")
+    with pytest.raises(gherkin_rows.SpecError, match="symlink"):
+        gherkin_rows.find_scenario(tmp_path, h.demo_config(), "D7a")
+
+
 def test_unparsable_and_oversized_feature_files_raise_spec_error(tmp_path: Path) -> None:
     _write(tmp_path, "Scenario: D7a: A\n  Given x\n")
     with pytest.raises(gherkin_rows.SpecError, match="demo.feature"):
