@@ -1,18 +1,32 @@
-# Acceptance gate for bdd-acceptor PRs. Owner-protected (CODEOWNERS).
-# Required check: "Acceptance Gate" (the aggregator job at the bottom).
+# Acceptance gate for bdd-acceptor PRs (spec 2026-11-27, Sec 5). Owner-protected (CODEOWNERS).
+# Required checks: "Acceptance Gate" and "Acceptance files unchanged since approved SHA".
 #
-# Trust split. Gate code ALWAYS runs from gate/, a checkout of the PR BASE commit; the PR head
-# is data in head/. Two kinds of job:
-#   pr-code  runs assertion-check and red-at-base, which execute the PR's rows and glue. It has
-#            no token: the checkout persists no credentials, permissions are contents: read, and
-#            the CLI itself exits 3 if any *TOKEN*, ACTIONS_RUNTIME_* or ACTIONS_ID_TOKEN_REQUEST_*
-#            variable is visible.
-#   trusted  runs the checks that never execute PR code (and may hold a read token): rows-match,
-#            glue-lint, record-first, gates, path-guard --lookup and the per-row comment.
-# Exit code 4 of assertion-check means DEFERRED (red at head, nothing checked). It is NOT a pass:
-# the step, the job and the aggregator all fail.
-# --bootstrap is deliberately never passed. It exists only for the one PR that introduces
-# .acceptance.yml; that PR is reviewed by the owner and the detect job skips the gate jobs for it.
+# KNOWN LIMIT (review finding 4): a pull_request run reads this workflow file from the PR merge
+# ref, so a same-repo PR can rewrite it. The control is CODEOWNERS plus owner review of any PR
+# that touches .github/workflows/acceptance-gate.yml or .github/actions/acceptance-setup/.
+# This file does not try to defend against its own rewrite.
+#
+# Trust split.
+#  * Gate code ALWAYS runs from gate/, a checkout of the integration branch (development) at the
+#    SHA the detect job resolved. It is never the PR base and never the PR head. The PR head is
+#    data in head/.
+#  * assertion-check and red-at-base execute the PR's rows and glue (PR code). Those two jobs hold
+#    no token: permissions are contents: read, every checkout drops its credentials, and the CLI
+#    exits 3 when any *TOKEN*, ACTIONS_RUNTIME_* or ACTIONS_ID_TOKEN_REQUEST_* variable is set.
+#    No `uses:` step runs after the PR code. The result of red-at-base leaves its job as DATA, a
+#    size-bounded base64 job output written by a plain run step, never as an artifact (an
+#    upload-artifact step after PR code could be hijacked through $GITHUB_ENV / $GITHUB_PATH, e.g.
+#    LD_PRELOAD or NODE_OPTIONS, to steal ACTIONS_RUNTIME_TOKEN). The trusted job treats it as
+#    untrusted: the CLI parses it strictly and escapes every field it renders.
+#  * Post-steps of the actions used BEFORE the PR code (checkout, setup-pixi) still run at the end
+#    of those two jobs and a poisoned environment could reach them. That is accepted: the checkouts
+#    use persist-credentials: false, setup-pixi runs with cache: false, nothing is uploaded or
+#    cached, the job token is read-only on a public repository, and the runtime token only reaches
+#    this one run's own artifact and cache scope (a PR merge ref, never the integration branch).
+# Exit code 4 of assertion-check means DEFERRED (red at head, nothing checked). It is NOT a pass.
+# --bootstrap is deliberately never passed. The one PR that introduces the gate has no trusted gate
+# code on development yet; detect reports that from the development checkout (never from the PR),
+# the gate jobs skip, and owner review is the gate for that PR.
 name: Acceptance Gate
 
 on:
@@ -20,6 +34,8 @@ on:
     branches: [main, development, "accept/**"]
   pull_request_review:
     types: [submitted]
+  push:
+    branches: [development]
 
 permissions:
   contents: read
@@ -27,7 +43,7 @@ permissions:
 # Review runs get one group per review and are never cancelled, so the first-approval
 # recorder cannot be lost; only superseded pull_request runs are cancelled.
 concurrency:
-  group: acceptance-gate-${{ github.event_name }}-${{ github.event.review.id || github.event.pull_request.number }}
+  group: acceptance-gate-${{ github.event_name }}-${{ github.event.review.id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -35,53 +51,238 @@ env:
   GIT_CONFIG_COUNT: "1"
   GIT_CONFIG_KEY_0: core.hooksPath
   GIT_CONFIG_VALUE_0: /dev/null
+  BASE_REF: ${{ github.event.pull_request.base.ref }}
+  HEAD_REF: ${{ github.event.pull_request.head.ref }}
   GATE: pixi run -e ci python -m scripts.acceptance_gate
 
 jobs:
-  # Reads only the PR BASE commit; no PR code is checked out or run here.
+  # Git only; no PR code runs here. Resolves the trusted gate SHA from development.
   detect:
-    name: "Acceptance gate code present on base"
+    name: "Acceptance paths changed"
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      run: ${{ steps.base.outputs.run }}
+      changed: ${{ steps.paths.outputs.changed }}
+      same_repo: ${{ steps.paths.outputs.same_repo }}
+      bootstrap: ${{ steps.paths.outputs.bootstrap }}
+      run: ${{ steps.paths.outputs.run }}
+      gate_sha: ${{ steps.paths.outputs.gate_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - id: base
+      - id: paths
+        env:
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
-          if [ -f scripts/acceptance_gate/__main__.py ] && [ -f .acceptance.yml ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Bootstrap: the base has no trusted gate code or .acceptance.yml yet; gate jobs skipped (owner review is the gate)."
+          # Fail, do not skip, on a base that is not main, development or an accept/ branch.
+          case "$BASE_REF" in
+            main|development|accept/*) ;;
+            *) echo "::error::PR base is not main, development or an accept/ branch"; exit 1 ;;
+          esac
+          git fetch --no-tags origin \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+            "+refs/heads/development:refs/remotes/origin/development"
+          # Mirrors the guarded and gate paths of .acceptance.yml (both owner-protected).
+          pattern='^(tests/acceptance/|tests/acceptance\.sha256$|\.acceptance\.yml$|scripts/acceptance_gate/|\.github/workflows/acceptance-gate\.yml$|\.github/actions/acceptance-setup/)'
+          changed=false
+          if [ "$HEAD_REF" = "development" ] && [ "$SAME_REPO" = true ]; then
+            echo "Promotion PR from the integration branch: every gate job skips."
+          elif git diff --name-only "refs/remotes/origin/${BASE_REF}...HEAD" | grep -Eq "$pattern"; then
+            changed=true
           fi
+          # Bootstrap is decided from the development checkout, never from the PR or its base.
+          bootstrap=false
+          for gate_file in scripts/acceptance_gate/__main__.py .acceptance.yml; do
+            git cat-file -e "refs/remotes/origin/development:${gate_file}" 2>/dev/null || bootstrap=true
+          done
+          run=false
+          if [ "$changed" = true ] && [ "$SAME_REPO" = true ] && [ "$bootstrap" = false ]; then
+            run=true
+          fi
+          {
+            echo "changed=$changed"
+            echo "same_repo=$SAME_REPO"
+            echo "bootstrap=$bootstrap"
+            echo "run=$run"
+            echo "gate_sha=$(git rev-parse refs/remotes/origin/development)"
+          } >> "$GITHUB_OUTPUT"
 
-  pr-code:
-    name: "Acceptance PR-code checks"
+  # The trusted copy of the checksum script is copied over the head's, so a PR cannot edit
+  # both the script and the manifest it is checked against.
+  checksum:
+    name: "Acceptance checksum"
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.detect.outputs.gate_sha }}
+          path: gate
+          persist-credentials: false
+      # The trusted script hashes the directory tree it sits in. python3 -I keeps head/scripts
+      # off sys.path, so a head file named like a stdlib module cannot be imported.
+      - run: |
+          [ ! -L head/scripts ] || { echo "::error::head/scripts must not be a symlink"; exit 1; }
+          rm -f head/scripts/acceptance_checksum.py
+          cp gate/scripts/acceptance_checksum.py head/scripts/acceptance_checksum.py
+          python3 -I head/scripts/acceptance_checksum.py verify
+
+  rows-match:
+    name: "Acceptance rows match record"
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.detect.outputs.gate_sha }}
+          path: gate
+          persist-credentials: false
+      - uses: ./gate/.github/actions/acceptance-setup
+        with:
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          cache: "true"
+      - working-directory: gate
+        run: |
+          $GATE rows-match --repo ../head --base "refs/remotes/origin/$BASE_REF" \
+            --config-ref refs/remotes/origin/development
+
+  glue-lint:
+    name: "Acceptance glue literal lint"
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.detect.outputs.gate_sha }}
+          path: gate
+          persist-credentials: false
+      - uses: ./gate/.github/actions/acceptance-setup
+        with:
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          cache: "true"
+      - working-directory: gate
+        run: |
+          $GATE glue-lint --repo ../head --base "refs/remotes/origin/$BASE_REF" \
+            --config-ref refs/remotes/origin/development
+
+  record-first:
+    name: "Acceptance record first and immutable"
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.detect.outputs.gate_sha }}
+          path: gate
+          persist-credentials: false
+      - uses: ./gate/.github/actions/acceptance-setup
+        with:
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          cache: "true"
+      - working-directory: gate
+        run: |
+          $GATE record-first --repo ../head --base "refs/remotes/origin/$BASE_REF" \
+            --config-ref refs/remotes/origin/development
+
+  gates:
+    name: "Acceptance record gates"
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.detect.outputs.gate_sha }}
+          path: gate
+          persist-credentials: false
+      - uses: ./gate/.github/actions/acceptance-setup
+        with:
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          cache: "true"
+      - working-directory: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          $GATE gates --repo ../head --base "refs/remotes/origin/$BASE_REF" \
+            --config-ref refs/remotes/origin/development \
+            --integration-ref refs/remotes/origin/development \
+            --repo-slug "$GITHUB_REPOSITORY" --pr "$PR_NUMBER"
+
+  # PR code job: runs the PR's rows and glue. No token, no secrets, no `uses:` after the PR code.
+  assertion-check:
+    name: "Acceptance assertion check"
     needs: detect
     if: needs.detect.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
-    env:
-      BASE_REF: ${{ github.event.pull_request.base.ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: head
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ needs.detect.outputs.gate_sha }}
           path: gate
           persist-credentials: false
       - uses: ./gate/.github/actions/acceptance-setup
@@ -93,117 +294,148 @@ jobs:
         run: |
           set +e
           $GATE assertion-check --repo ../head --base "refs/remotes/origin/$BASE_REF" \
-            --config-ref refs/remotes/origin/development --out ../assertion-check.json
+            --config-ref refs/remotes/origin/development
           rc=$?
           set -e
           if [ "$rc" -eq 4 ]; then
             echo "::error::assertion-check DEFERRED: a row is red at head; this is not a pass. Re-run after the fix merges."
           fi
           exit "$rc"
-      - name: red-at-base
-        working-directory: gate
-        run: |
-          $GATE red-at-base --repo ../head --base "refs/remotes/origin/$BASE_REF" \
-            --config-ref refs/remotes/origin/development --out ../red-at-base.json
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: acceptance-pr-code-results
-          path: |
-            red-at-base.json
-            assertion-check.json
-          if-no-files-found: ignore
 
-  trusted:
-    name: "Acceptance trusted checks"
-    needs: [detect, pr-code]
-    # Run even when pr-code failed so the owner sees every finding; the aggregator still fails.
-    if: always() && needs.detect.outputs.run == 'true'
+  # PR code job (see assertion-check). Its result leaves as a size-bounded job output.
+  red-at-base:
+    name: "Acceptance red at base"
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
-      issues: read
-      pull-requests: write
-      statuses: read
-    env:
-      BASE_REF: ${{ github.event.pull_request.base.ref }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    outputs:
+      result_b64: ${{ steps.collect.outputs.result_b64 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: head
           fetch-depth: 0
           persist-credentials: false
-      # The CLI runs from the BASE commit; head/ is only read.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ needs.detect.outputs.gate_sha }}
+          path: gate
+          persist-credentials: false
+      - uses: ./gate/.github/actions/acceptance-setup
+        with:
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          cache: "false"
+      - name: red-at-base
+        working-directory: gate
+        run: |
+          $GATE red-at-base --repo ../head --base "refs/remotes/origin/$BASE_REF" \
+            --config-ref refs/remotes/origin/development --out ../red-at-base.json
+      # A run step, not an action: nothing here can receive a runtime token. The value is
+      # untrusted data; it is bounded to 32 KiB and base64-encoded so it is one safe line.
+      - id: collect
+        if: always()
+        run: |
+          file=red-at-base.json
+          if [ -f "$file" ] && [ ! -L "$file" ] && [ "$(wc -c < "$file")" -le 32768 ]; then
+            echo "result_b64=$(base64 -w0 "$file")" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The required check name belongs to this job only.
+  path-guard:
+    name: "Acceptance files unchanged since approved SHA"
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.detect.outputs.gate_sha }}
           path: gate
           persist-credentials: false
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
           cache: "true"
-      - name: rows-match, glue-lint, record-first
-        working-directory: gate
-        run: |
-          for check in rows-match glue-lint record-first; do
-            $GATE "$check" --repo ../head --base "refs/remotes/origin/$BASE_REF" \
-              --config-ref refs/remotes/origin/development
-          done
-      - name: gates (verified against GitHub)
-        working-directory: gate
+      - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          $GATE gates --repo ../head --base "refs/remotes/origin/$BASE_REF" \
-            --config-ref refs/remotes/origin/development \
-            --integration-ref refs/remotes/origin/development \
-            --repo-slug ${{ github.repository }} --pr "$PR_NUMBER"
-      - name: path-guard
-        working-directory: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           same_repo=()
           if [ "$SAME_REPO" = "true" ]; then same_repo=(--head-is-same-repo); fi
           $GATE path-guard --repo ../head --base "refs/remotes/origin/$BASE_REF" \
             --config-ref refs/remotes/origin/development \
             --head-ref "$HEAD_REF" --base-branch "$BASE_REF" "${same_repo[@]}" \
-            --lookup --repo-slug ${{ github.repository }} \
+            --lookup --repo-slug "$GITHUB_REPOSITORY" \
             --status-creator "github-actions[bot]"
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
+
+  # Opt-in comment. Never runs PR code; red-at-base's result is read as untrusted data.
+  per-row-comment:
+    name: "Acceptance per-row comment (opt-in)"
+    needs: [detect, red-at-base]
+    if: always() && needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          name: acceptance-pr-code-results
-          path: results
-      - name: Build the per-row comment body
-        working-directory: gate
-        run: |
-          red=()
-          if [ -f ../results/red-at-base.json ]; then red=(--red-at-base ../results/red-at-base.json); fi
-          $GATE comment --repo ../head --base "refs/remotes/origin/$BASE_REF" \
-            --config-ref refs/remotes/origin/development "${red[@]}" --out ../comment.md
-      # The CLI only writes the body file; posting is the workflow's job. A fork's token is
-      # read-only, so only same-repo PRs get a comment.
-      - name: Post the per-row comment
-        if: env.SAME_REPO == 'true'
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ needs.detect.outputs.gate_sha }}
+          path: gate
+          persist-credentials: false
+      - uses: ./gate/.github/actions/acceptance-setup
+        with:
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          cache: "true"
+      - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RED_RESULT: ${{ needs.red-at-base.result }}
+          RED_B64: ${{ needs.red-at-base.outputs.result_b64 }}
         run: |
-          if [ ! -s comment.md ]; then
+          if [ "$RED_RESULT" != "success" ]; then
+            echo "::warning::red-at-base ended '$RED_RESULT'; no per-row comment is posted (the gate fails)."
+            exit 0
+          fi
+          if [ -z "$RED_B64" ]; then
+            echo "::error::red-at-base succeeded but returned no result data; refusing to post a comment without it."
+            exit 1
+          fi
+          printf '%s' "$RED_B64" | base64 -d > ../red-at-base.json
+          $GATE comment --repo ../head --base "refs/remotes/origin/$BASE_REF" \
+            --config-ref refs/remotes/origin/development \
+            --red-at-base ../red-at-base.json --out ../comment.md
+          if [ ! -s ../comment.md ]; then
             echo "No comment body was written (per-row comment off or no records changed)."
             exit 0
           fi
-          gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file comment.md --edit-last \
-            || gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file comment.md
+          gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file ../comment.md --edit-last \
+            || gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file ../comment.md
 
-  # Records the first owner-approved commit as a commit status. Separate job so statuses: write
-  # exists nowhere else. Never runs for forks.
+  # Records the first owner-approved commit as a commit status. Never runs PR code, never for forks.
   record-approved-sha:
     name: "Record acceptance-approved-sha"
     if: >-
@@ -216,21 +448,16 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    env:
-      BASE_REF: ${{ github.event.pull_request.base.ref }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
-      REVIEW_SHA: ${{ github.event.review.commit_id }}
-      REVIEWER: ${{ github.event.review.user.login }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: head
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: development
           path: gate
           persist-credentials: false
       - uses: ./gate/.github/actions/acceptance-setup
@@ -240,26 +467,129 @@ jobs:
       - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_SHA: ${{ github.event.review.commit_id }}
+          REVIEWER: ${{ github.event.review.user.login }}
         run: |
           $GATE approved-sha record --repo ../head --base "refs/remotes/origin/$BASE_REF" \
             --config-ref refs/remotes/origin/development \
-            --repo-slug ${{ github.repository }} --status-creator "github-actions[bot]" \
+            --repo-slug "$GITHUB_REPOSITORY" --status-creator "github-actions[bot]" \
             --sha "$REVIEW_SHA" --state approved --reviewer "$REVIEWER" --head-ref "$HEAD_REF"
 
+  # Not a required check and not named like one: the result goes to a commit status on the head
+  # SHA ("acceptance-path-guard-on-approval"), so no check name is duplicated. It writes only that
+  # status, never runs PR code, and never runs for forks.
+  path-guard-approval:
+    name: "Acceptance path guard on approval (status)"
+    needs: record-approved-sha
+    if: >-
+      always()
+      && github.event_name == 'pull_request_review'
+      && github.event.review.state == 'approved'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && startsWith(github.event.pull_request.head.ref, 'accept/')
+      && needs.record-approved-sha.result != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: development
+          path: gate
+          persist-credentials: false
+      - uses: ./gate/.github/actions/acceptance-setup
+        with:
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          cache: "true"
+      - working-directory: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          $GATE path-guard --repo ../head --base "refs/remotes/origin/$BASE_REF" \
+            --config-ref refs/remotes/origin/development \
+            --head-ref "$HEAD_REF" --base-branch "$BASE_REF" --head-is-same-repo \
+            --lookup --repo-slug "$GITHUB_REPOSITORY" \
+            --status-creator "github-actions[bot]"
+          rc=$?
+          set -e
+          state=success
+          if [ "$rc" -ne 0 ]; then state=failure; fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" \
+            -f context=acceptance-path-guard-on-approval \
+            -f description="Path guard re-run on owner approval (exit $rc)"
+          exit "$rc"
+
+  # When development moves, open acceptance PRs are re-evaluated against the new base.
+  rerun-on-base-move:
+    name: "Re-run acceptance PRs on the new base"
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr list -R "$GITHUB_REPOSITORY" --base development --state open --json headRefName \
+            -q '.[] | select(.headRefName | startswith("accept/")) | .headRefName' |
+          while read -r branch; do
+            run_id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow acceptance-gate.yml --branch "$branch" \
+              --event pull_request --limit 1 --json databaseId -q '.[0].databaseId')
+            if [ -n "$run_id" ]; then
+              gh run rerun "$run_id" -R "$GITHUB_REPOSITORY" || echo "could not re-run $run_id (still running?)"
+            fi
+          done
+
+  # Skipped counts as a pass only where detect (a trusted, git-only job) says the gate jobs
+  # legitimately did not run: no acceptance path changed, or the bootstrap case (no gate code on
+  # development). When detect says run, every job must be exactly 'success'.
   gate:
     name: "Acceptance Gate"
-    needs: [detect, pr-code, trusted]
+    needs: [detect, checksum, rows-match, glue-lint, record-first, gates, assertion-check, red-at-base, path-guard]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
+          DETECT_RESULT: ${{ needs.detect.result }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          RUN: ${{ needs.detect.outputs.run }}
+          CHANGED: ${{ needs.detect.outputs.changed }}
+          SAME_REPO: ${{ needs.detect.outputs.same_repo }}
+          BOOTSTRAP: ${{ needs.detect.outputs.bootstrap }}
         run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$DETECT_RESULT" = "success" ] || fail "detect ended '$DETECT_RESULT'"
+          if [ "$SAME_REPO" != "true" ] && [ "$CHANGED" = "true" ]; then
+            fail "Acceptance changes must come from a same-repo accept/* branch, not a fork."
+          fi
+          allowed="success"
+          if [ "$RUN" = "true" ]; then
+            :
+          elif [ "$BOOTSTRAP" = "true" ]; then
+            echo "::notice::Bootstrap: development has no trusted gate code yet; gate jobs skipped (owner review is the gate)."
+            allowed="success skipped"
+          elif [ "$CHANGED" = "false" ]; then
+            allowed="success skipped"
+          else
+            fail "gate jobs did not run although acceptance paths changed"
+          fi
           for result in $RESULTS; do
-            case "$result" in
-              success|skipped) ;;
-              *) echo "::error::A gate job ended '$result'"; exit 1 ;;
+            case " $allowed " in
+              *" $result "*) ;;
+              *) fail "A gate job ended '$result'" ;;
             esac
           done
           echo "Acceptance gate passed"

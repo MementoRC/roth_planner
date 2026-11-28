@@ -1,40 +1,89 @@
-"""Structure of the acceptance-gate workflow, its setup action and the CI trigger."""
+"""Security properties of the acceptance-gate workflow, its setup action and the CI checksum job.
+
+These tests parse the YAML and assert what the design protects (see the header of the workflow),
+not what the file happens to look like.
+"""
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
+
+from scripts.acceptance_gate.__main__ import build_parser
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/acceptance-gate.yml"
 ACTION = ".github/actions/acceptance-setup/action.yml"
-CREDENTIAL = re.compile(r"TOKEN|ACTIONS_RUNTIME_|ACTIONS_ID_TOKEN_REQUEST_", re.IGNORECASE)
-UNTRUSTED = re.compile(
-    r"\$\{\{\s*github\.(event\.pull_request\.(title|body|head\.ref|head\.label)"
-    r"|head_ref|event\.review\.body|event\.pull_request\.base\.ref)"
+CI = ".github/workflows/ci.yml"
+GUARD = "Acceptance files unchanged since approved SHA"
+GATE_SHA = "${{ needs.detect.outputs.gate_sha }}"
+HEAD_SHA = "${{ github.event.pull_request.head.sha }}"
+PR_CODE_JOBS = ("assertion-check", "red-at-base")
+PR_JOBS_WITH_GATE = (
+    "checksum",
+    "rows-match",
+    "glue-lint",
+    "record-first",
+    "gates",
+    "assertion-check",
+    "red-at-base",
+    "path-guard",
+    "per-row-comment",
 )
+REVIEW_JOBS = ("record-approved-sha", "path-guard-approval")
+MANDATORY = {
+    "detect",
+    "checksum",
+    "rows-match",
+    "glue-lint",
+    "record-first",
+    "gates",
+    "assertion-check",
+    "red-at-base",
+    "path-guard",
+}
+CREDENTIAL = re.compile(r"TOKEN|SECRET|ACTIONS_RUNTIME_|ACTIONS_ID_TOKEN_REQUEST_", re.IGNORECASE)
+PINNED = re.compile(r"[\w.-]+/[\w.-]+(/[\w./-]+)?@[0-9a-f]{40}")
+USES_LINE = re.compile(r"^\s*(?:- )?uses:\s*(\S+)(.*)$")
+# Actions whose tag could not be resolved to a commit SHA (none today).
+UNRESOLVED: frozenset[str] = frozenset()
 
 
 def _yaml(rel: str) -> dict[Any, Any]:
     return yaml.safe_load((REPO / rel).read_text(encoding="utf-8"))
 
 
-def _jobs() -> dict[str, Any]:
-    return _yaml(WORKFLOW)["jobs"]
+def _jobs(rel: str = WORKFLOW) -> dict[str, Any]:
+    return _yaml(rel)["jobs"]
+
+
+def _steps(job: dict[str, Any]) -> list[dict[str, Any]]:
+    return job["steps"]
 
 
 def _runs(job: dict[str, Any]) -> str:
-    return "\n".join(s.get("run", "") for s in job["steps"])
+    return "\n".join(s.get("run", "") for s in _steps(job))
 
 
-def _env_names(job: dict[str, Any]) -> set[str]:
-    names = set(job.get("env", {}))
-    for step in job["steps"]:
-        names |= set(step.get("env", {}))
-    return names
+def _checkouts(job: dict[str, Any]) -> dict[str, str | None]:
+    return {
+        s["with"].get("path", "."): s["with"].get("ref")
+        for s in _steps(job)
+        if str(s.get("uses", "")).startswith("actions/checkout")
+    }
+
+
+def _runs_pr_code(step: dict[str, Any]) -> bool:
+    run = step.get("run", "")
+    return "$GATE assertion-check" in run or "$GATE red-at-base" in run
 
 
 def test_workflow_and_action_parse() -> None:
@@ -46,11 +95,18 @@ def test_triggers() -> None:
     on = _yaml(WORKFLOW)[True]  # PyYAML reads "on" as True
     assert "accept/**" in on["pull_request"]["branches"]
     assert on["pull_request_review"]["types"] == ["submitted"]
+    assert on["push"]["branches"] == ["development"]
     assert "pull_request_target" not in on
 
 
 def test_ci_runs_on_fix_prs_into_accept_branches() -> None:
-    assert "accept/**" in _yaml(".github/workflows/ci.yml")[True]["pull_request"]["branches"]
+    assert "accept/**" in _yaml(CI)[True]["pull_request"]["branches"]
+
+
+def test_review_runs_are_never_cancelled() -> None:
+    concurrency = _yaml(WORKFLOW)["concurrency"]
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert "github.event.review.id" in concurrency["group"]
 
 
 def test_every_job_has_a_timeout() -> None:
@@ -58,97 +114,369 @@ def test_every_job_has_a_timeout() -> None:
         assert isinstance(job.get("timeout-minutes"), int), job_id
 
 
-def test_aggregator_needs_every_gate_job() -> None:
-    jobs = _jobs()
-    assert jobs["gate"]["name"] == "Acceptance Gate"
-    assert set(jobs["gate"]["needs"]) >= {"detect", "pr-code", "trusted"}
-    assert [j for j in jobs.values() if j.get("name") == "Acceptance Gate"] == [jobs["gate"]]
+def test_the_workflow_states_that_codeowners_is_the_control_for_its_own_rewrite() -> None:
+    head = (REPO / WORKFLOW).read_text(encoding="utf-8").split("name:", 1)[0]
+    assert "CODEOWNERS" in head
+    assert "merge ref" in head
 
 
-def test_pr_code_job_holds_no_credential_and_no_write_permission() -> None:
-    job = _jobs()["pr-code"]
+def test_codeowners_covers_the_gate_workflow_and_setup_action() -> None:
+    lines = (REPO / ".github/CODEOWNERS").read_text(encoding="utf-8").splitlines()
+    owned = {line.split()[0] for line in lines if line.strip() and not line.startswith("#")}
+    assert "/.github/workflows/acceptance-gate.yml" in owned
+    assert "/.github/actions/acceptance-setup/" in owned
+
+
+# (i) the PR-code jobs hold no credential and run no action after the PR code
+@pytest.mark.parametrize("job_id", PR_CODE_JOBS)
+def test_pr_code_job_holds_no_credential_and_no_write_permission(job_id: str) -> None:
+    job = _jobs()[job_id]
     assert job["permissions"] == {"contents": "read"}
-    assert not [n for n in _env_names(job) if CREDENTIAL.search(n)]
-    assert "github.token" not in yaml.safe_dump(job)
+    assert not CREDENTIAL.search(yaml.safe_dump(job))
     assert "secrets." not in yaml.safe_dump(job)
-    for step in job["steps"]:
-        if str(step.get("uses", "")).startswith("actions/checkout"):
-            assert step["with"]["persist-credentials"] is False
-    heads = [s for s in job["steps"] if s.get("with", {}).get("path") == "head"]
-    assert heads[0]["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
-    for sub in ("assertion-check", "red-at-base"):
-        assert f"$GATE {sub}" in _runs(job)
+    checkouts = [s for s in _steps(job) if str(s.get("uses", "")).startswith("actions/checkout")]
+    assert len(checkouts) == 2
+    for step in checkouts:
+        assert step["with"]["persist-credentials"] is False
+    setup = [s for s in _steps(job) if s.get("uses") == "./gate/.github/actions/acceptance-setup"]
+    assert [s["with"]["cache"] for s in setup] == ["false"]
 
 
-def test_every_checkout_drops_credentials() -> None:
+@pytest.mark.parametrize("job_id", PR_CODE_JOBS)
+def test_no_action_runs_after_the_pr_code(job_id: str) -> None:
+    steps = _steps(_jobs()[job_id])
+    first = next(i for i, step in enumerate(steps) if _runs_pr_code(step))
+    assert first > 0
+    assert all("uses" not in step for step in steps[first:])
+    assert not any(_runs_pr_code(step) for step in steps[:first])
+
+
+def test_pr_code_results_leave_as_data_not_as_artifacts() -> None:
     for job_id, job in _jobs().items():
-        for step in job["steps"]:
-            if str(step.get("uses", "")).startswith("actions/checkout"):
-                assert step["with"]["persist-credentials"] is False, job_id
-
-
-def test_trusted_job_runs_gate_code_from_the_base_checkout() -> None:
-    job = _jobs()["trusted"]
-    gate = [s for s in job["steps"] if s.get("with", {}).get("path") == "gate"]
-    assert gate[0]["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
-    for step in job["steps"]:
-        if "$GATE" in step.get("run", ""):
-            assert step["working-directory"] == "gate"
-            assert "--repo ../head" in step["run"]
-    assert job["permissions"]["statuses"] == "read"
-    assert job["permissions"]["issues"] == "read"
-
-
-def test_trusted_github_arguments() -> None:
-    run = _runs(_jobs()["trusted"])
-    assert "--repo-slug ${{ github.repository }}" in run
-    assert '--pr "$PR_NUMBER"' in run
-    assert "--integration-ref refs/remotes/origin/development" in run
-    assert '--status-creator "github-actions[bot]"' in run
-    assert "--head-is-same-repo" in run
-    assert '[ "$SAME_REPO" = "true" ]' in run
-
-
-def test_status_write_exists_only_on_the_recorder() -> None:
-    for job_id, job in _jobs().items():
-        has = job.get("permissions", {}).get("statuses") == "write"
-        assert has == (job_id == "record-approved-sha"), job_id
-    record = _jobs()["record-approved-sha"]
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in record["if"]
-    assert "approved-sha record" in _runs(record)
+        for step in _steps(job):
+            assert "artifact" not in str(step.get("uses", "")), job_id
+            assert "continue-on-error" not in step, job_id
+        assert "continue-on-error" not in job, job_id
+    collect = next(s for s in _steps(_jobs()["red-at-base"]) if s.get("id") == "collect")
+    assert "uses" not in collect
+    assert "32768" in collect["run"]
+    assert "base64 -w0" in collect["run"]
+    assert "$GITHUB_OUTPUT" in collect["run"]
+    assert _jobs()["red-at-base"]["outputs"] == {
+        "result_b64": "${{ steps.collect.outputs.result_b64 }}"
+    }
 
 
 def test_deferred_exit_code_is_never_swallowed() -> None:
-    run = _runs(_jobs()["pr-code"])
+    run = _runs(_jobs()["assertion-check"])
     assert "-eq 4" in run
     assert 'exit "$rc"' in run
     assert "|| true" not in run
 
 
-def test_comment_is_posted_only_after_checking_the_body_file() -> None:
-    steps = {s.get("name"): s for s in _jobs()["trusted"]["steps"]}
-    post = steps["Post the per-row comment"]["run"]
-    assert "[ ! -s comment.md ]" in post
-    assert post.index("-s comment.md") < post.index("gh pr comment")
+def test_every_checkout_drops_credentials() -> None:
+    for rel in (WORKFLOW, CI):
+        for job_id, job in _jobs(rel).items():
+            for step in job.get("steps", []):
+                if str(step.get("uses", "")).startswith("actions/checkout"):
+                    assert step["with"]["persist-credentials"] is False, (rel, job_id)
+
+
+# (ii) gate code comes from development, never from the PR base or head
+@pytest.mark.parametrize("job_id", PR_JOBS_WITH_GATE)
+def test_gate_code_runs_from_the_development_sha(job_id: str) -> None:
+    job = _jobs()[job_id]
+    assert _checkouts(job)["gate"] == GATE_SHA
+    assert _checkouts(job).get("head") == HEAD_SHA
+    for step in _steps(job):
+        if "$GATE" in step.get("run", ""):
+            assert step["working-directory"] == "gate", job_id
+            assert "--repo ../head" in step["run"], job_id
+
+
+@pytest.mark.parametrize("job_id", REVIEW_JOBS)
+def test_review_jobs_take_gate_code_from_development(job_id: str) -> None:
+    assert _checkouts(_jobs()[job_id])["gate"] == "development"
+
+
+def test_no_gate_checkout_is_ever_the_pr_base_or_head() -> None:
+    text = (REPO / WORKFLOW).read_text(encoding="utf-8")
+    assert "base.sha" not in text
+    for job_id, job in _jobs().items():
+        gate = _checkouts(job).get("gate")
+        assert gate is None or "pull_request" not in gate, job_id
+
+
+def test_detect_resolves_the_gate_sha_and_bootstrap_from_development() -> None:
+    detect = _jobs()["detect"]
+    run = next(s for s in _steps(detect) if s.get("id") == "paths")["run"]
+    assert 'echo "gate_sha=$(git rev-parse refs/remotes/origin/development)"' in run
+    assert "refs/remotes/origin/development:${gate_file}" in run
+    assert "scripts/acceptance_gate/__main__.py" in run
+    assert "base.sha" not in run
+    assert '"$HEAD_REF" = "development" ] && [ "$SAME_REPO" = true' in run
+
+
+def test_detect_fails_on_a_base_that_is_not_allowed() -> None:
+    run = next(s for s in _steps(_jobs()["detect"]) if s.get("id") == "paths")["run"]
+    assert "main|development|accept/*) ;;" in run
+    assert "*) echo" in run
+    assert "exit 1" in run.split("main|development|accept/*)", 1)[1].split("esac", 1)[0]
+
+
+def test_detect_pattern_covers_the_gate_paths() -> None:
+    run = next(s for s in _steps(_jobs()["detect"]) if s.get("id") == "paths")["run"]
+    match = re.search(r"pattern='([^']+)'", run)
+    assert match is not None
+    pattern = match.group(1)
+    for path in (
+        "tests/acceptance/features/x.feature",
+        "tests/acceptance/derivations/1.yaml",
+        "tests/acceptance/dsl.py",
+        "tests/acceptance.sha256",
+        ".acceptance.yml",
+        "scripts/acceptance_gate/__main__.py",
+        ".github/workflows/acceptance-gate.yml",
+        ".github/actions/acceptance-setup/action.yml",
+    ):
+        assert re.search(pattern, path), path
+    assert not re.search(pattern, "engine/tax.py")
+
+
+# (iii) literal integration ref
+def test_integration_ref_is_a_literal() -> None:
+    run = _runs(_jobs()["gates"])
+    refs = re.findall(r"--integration-ref (\S+)", run)
+    assert refs == ["refs/remotes/origin/development"]
+    for job in _jobs().values():
+        for ref in re.findall(r"--(?:integration|config)-ref (\S+)", _runs(job)):
+            assert ref == "refs/remotes/origin/development"
+
+
+# (iv) aggregator behaviour, executed
+def _aggregate(
+    results: str,
+    *,
+    run: str = "true",
+    changed: str = "true",
+    same_repo: str = "true",
+    bootstrap: str = "false",
+    detect: str = "success",
+) -> int:
+    step = _steps(_jobs()["gate"])[0]
+    env = {
+        "PATH": os.environ["PATH"],
+        "DETECT_RESULT": detect,
+        "RESULTS": f"{detect} {results}",
+        "RUN": run,
+        "CHANGED": changed,
+        "SAME_REPO": same_repo,
+        "BOOTSTRAP": bootstrap,
+    }
+    bash = shutil.which("bash")
+    assert bash is not None
+    done = subprocess.run(  # noqa: S603 - fixed interpreter, script from the repo, fixed env
+        [bash, "-c", step["run"]], env=env, capture_output=True, text=True, check=False
+    )
+    return done.returncode
+
+
+ALL_OK = " ".join(["success"] * 8)
+
+
+def test_aggregator_needs_every_mandatory_job() -> None:
+    jobs = _jobs()
+    assert jobs["gate"]["name"] == "Acceptance Gate"
+    assert set(jobs["gate"]["needs"]) == MANDATORY
+    assert [j for j in jobs.values() if j.get("name") == "Acceptance Gate"] == [jobs["gate"]]
+
+
+def test_aggregator_passes_when_every_job_succeeded() -> None:
+    assert _aggregate(ALL_OK) == 0
+
+
+@pytest.mark.parametrize("bad", ["failure", "cancelled", "skipped"])
+def test_aggregator_fails_any_non_success_when_the_gate_ran(bad: str) -> None:
+    assert _aggregate(f"{ALL_OK} {bad}") == 1
+
+
+@pytest.mark.parametrize("bad", ["failure", "cancelled"])
+def test_aggregator_fails_failure_and_cancelled_even_in_bootstrap(bad: str) -> None:
+    assert _aggregate(f"success skipped {bad}", run="false", bootstrap="true") == 1
+
+
+def test_aggregator_accepts_skipped_in_the_bootstrap_case() -> None:
+    assert _aggregate("skipped " * 8, run="false", bootstrap="true") == 0
+
+
+def test_aggregator_accepts_skipped_when_no_acceptance_path_changed() -> None:
+    assert _aggregate("skipped " * 8, run="false", changed="false") == 0
+
+
+def test_aggregator_rejects_skipped_gate_jobs_when_the_gate_should_have_run() -> None:
+    assert _aggregate("skipped " * 8, run="false", changed="true", bootstrap="false") == 1
+
+
+def test_aggregator_rejects_a_fork_with_acceptance_changes() -> None:
+    assert _aggregate("skipped " * 8, run="false", same_repo="false", bootstrap="true") == 1
+
+
+def test_aggregator_rejects_a_detect_that_did_not_succeed() -> None:
+    assert _aggregate("skipped " * 8, run="false", changed="false", detect="failure") == 1
+
+
+# (v) statuses: write
+def test_statuses_write_exists_only_on_review_event_jobs_that_run_no_pr_code() -> None:
+    for job_id, job in _jobs().items():
+        has = job.get("permissions", {}).get("statuses") == "write"
+        assert has == (job_id in REVIEW_JOBS), job_id
+    for job_id in REVIEW_JOBS:
+        job = _jobs()[job_id]
+        assert "github.event_name == 'pull_request_review'" in job["if"]
+        assert "github.event.pull_request.head.repo.full_name == github.repository" in job["if"]
+        assert not any(_runs_pr_code(step) for step in _steps(job))
+    assert "approved-sha record" in _runs(_jobs()["record-approved-sha"])
+
+
+# (vi) every action pinned to a full commit SHA with a version comment
+def _uses_lines(rel: str) -> list[tuple[str, str]]:
+    found = []
+    for line in (REPO / rel).read_text(encoding="utf-8").splitlines():
+        match = USES_LINE.match(line)
+        if match and not line.lstrip().startswith("#"):
+            found.append((match[1], match[2]))
+    return found
+
+
+@pytest.mark.parametrize("rel", [WORKFLOW, ACTION, CI])
+def test_every_action_is_pinned_to_a_full_commit_sha(rel: str) -> None:
+    uses = _uses_lines(rel)
+    assert uses
+    for target, trailer in uses:
+        if target.startswith("./") or target in UNRESOLVED:
+            continue
+        assert PINNED.fullmatch(target), target
+        assert re.fullmatch(r"\s+# v\d+(\.\d+)*\s*", trailer), (target, trailer)
+
+
+# (vii) the required check names
+def test_the_required_path_guard_name_belongs_to_one_job() -> None:
+    jobs = _jobs()
+    assert [job_id for job_id, job in jobs.items() if job.get("name") == GUARD] == ["path-guard"]
+    approval = jobs["path-guard-approval"]
+    assert "startsWith(github.event.pull_request.head.ref, 'accept/')" in approval["if"]
+    assert "context=acceptance-path-guard-on-approval" in _steps(approval)[-1]["run"]
+    assert approval["needs"] == "record-approved-sha"
+
+
+def test_rerun_on_base_move_reevaluates_open_accept_prs() -> None:
+    job = _jobs()["rerun-on-base-move"]
+    assert job["if"] == "github.event_name == 'push'"
+    assert job["permissions"] == {"actions": "write", "pull-requests": "read"}
+    run = _runs(job)
+    assert 'startswith("accept/")' in run
+    assert "gh run rerun" in run
+
+
+# (viii) untrusted fields never inside a run script
+def test_no_expression_is_interpolated_into_a_run_script() -> None:
+    for job_id, job in _jobs().items():
+        for step in _steps(job):
+            assert "${{" not in step.get("run", ""), job_id
+    for step in _yaml(ACTION)["runs"]["steps"]:
+        assert "${{" not in step.get("run", "")
+    for step in _jobs(CI)["acceptance-checksum"]["steps"]:
+        assert "${{" not in step.get("run", "")
+
+
+def test_untrusted_event_fields_reach_scripts_only_through_env() -> None:
+    workflow_env = _yaml(WORKFLOW)["env"]
+    assert workflow_env["BASE_REF"] == "${{ github.event.pull_request.base.ref }}"
+    assert workflow_env["HEAD_REF"] == "${{ github.event.pull_request.head.ref }}"
 
 
 def test_bootstrap_flag_is_never_passed() -> None:
-    text = (REPO / WORKFLOW).read_text(encoding="utf-8")
-    for line in text.splitlines():
+    for line in (REPO / WORKFLOW).read_text(encoding="utf-8").splitlines():
         assert not (not line.lstrip().startswith("#") and "--bootstrap" in line), line
-
-
-def test_untrusted_event_fields_stay_out_of_run_scripts() -> None:
-    for job_id, job in _jobs().items():
-        for step in job["steps"]:
-            assert not UNTRUSTED.search(step.get("run", "")), job_id
-    for step in _yaml(ACTION)["runs"]["steps"]:
-        assert "${{" not in step.get("run", "")
 
 
 def test_git_hooks_are_disabled_for_every_job() -> None:
     env = _yaml(WORKFLOW)["env"]
     assert env["GIT_CONFIG_KEY_0"] == "core.hooksPath"
     assert env["GIT_CONFIG_VALUE_0"] == "/dev/null"
-    fetch = _yaml(ACTION)["runs"]["steps"][0]["run"]
-    assert "-c core.hooksPath=/dev/null" in fetch
+    assert "-c core.hooksPath=/dev/null" in _yaml(ACTION)["runs"]["steps"][0]["run"]
+
+
+# the checksum verifier is trusted
+def test_the_checksum_job_verifies_with_the_trusted_script() -> None:
+    run = _steps(_jobs()["checksum"])[-1]["run"]
+    assert "cp gate/scripts/acceptance_checksum.py head/scripts/acceptance_checksum.py" in run
+    assert run.index("cp gate/") < run.index(
+        "python3 -I head/scripts/acceptance_checksum.py verify"
+    )
+
+
+def test_ci_checksum_job_verifies_with_the_integration_branchs_script() -> None:
+    job = _jobs(CI)["acceptance-checksum"]
+    assert job["permissions"] == {"contents": "read"}
+    assert _checkouts(job) == {"head": None, "gate": "development"}
+    run = _steps(job)[-1]["run"]
+    assert "cp gate/scripts/acceptance_checksum.py head/scripts/acceptance_checksum.py" in run
+    assert "python3 -I head/scripts/acceptance_checksum.py verify" in run
+
+
+# the per-row comment reads red-at-base as untrusted data and fails closed
+def test_comment_job_fails_closed_without_the_red_at_base_data() -> None:
+    job = _jobs()["per-row-comment"]
+    assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
+    assert not any(_runs_pr_code(step) for step in _steps(job))
+    run = _steps(job)[-1]["run"]
+    assert 'if [ -z "$RED_B64" ]; then' in run
+    assert run.index('-z "$RED_B64"') < run.index("exit 1") < run.index("base64 -d")
+    assert run.index("[ ! -s ../comment.md ]") < run.index("gh pr comment")
+
+
+# every CLI call in the workflow uses real flags
+def _gate_commands() -> list[list[str]]:
+    commands = []
+    jobs = _jobs()
+    for job in jobs.values():
+        text = _runs(job).replace("\\\n", " ")
+        for line in text.splitlines():
+            if "$GATE " not in line:
+                continue
+            tokens = shlex.split(line.split("$GATE ", 1)[1])
+            tokens = [t for t in tokens if t != "${same_repo[@]}"]
+            commands.append([_expand(t) for t in tokens])
+    return commands
+
+
+def _expand(token: str) -> str:
+    known = {
+        "$BASE_REF": "main",
+        "$PR_NUMBER": "7",
+        "$GITHUB_REPOSITORY": "owner/name",
+        "$REVIEW_SHA": "0" * 40,
+        "$HEAD_REF": "accept/x",
+    }
+    out = token
+    for name, value in known.items():
+        out = out.replace(name, value)
+    return re.sub(r"\$\w+", "x", out)
+
+
+def test_every_gate_command_in_the_workflow_parses_with_the_real_cli() -> None:
+    commands = _gate_commands()
+    assert {c[0] for c in commands} >= {
+        "rows-match",
+        "glue-lint",
+        "record-first",
+        "gates",
+        "assertion-check",
+        "red-at-base",
+        "path-guard",
+        "comment",
+        "approved-sha",
+    }
+    for command in commands:
+        build_parser().parse_args(command)

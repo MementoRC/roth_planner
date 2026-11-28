@@ -242,6 +242,16 @@ def test_kinds_are_keyed_by_issue_and_row_id(tmp_path: Path) -> None:
     )
 
 
+def test_a_hostile_red_at_base_kind_is_inert_in_the_body(tmp_path: Path) -> None:
+    """The red-at-base JSON is produced by PR code; its kind text must not render as markup."""
+    hostile = "<img src=x onerror=1> @owner [x](http://e.co) #7 ```"
+    text = comment.body([_rec(tmp_path)], {(9001, "D1a"): hostile})
+    assert "<img" not in text
+    assert "@owner" not in text
+    assert "](http" not in text
+    assert "#7" not in text
+
+
 def test_a_first_row_bigger_than_the_cap_leaves_only_the_footer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

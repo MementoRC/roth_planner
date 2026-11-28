@@ -8,3 +8,5 @@
 /tests/acceptance.sha256 @MementoRC
 /scripts/acceptance_checksum.py @MementoRC
 /.github/CODEOWNERS @MementoRC
+/.github/workflows/acceptance-gate.yml @MementoRC
+/.github/actions/acceptance-setup/ @MementoRC
