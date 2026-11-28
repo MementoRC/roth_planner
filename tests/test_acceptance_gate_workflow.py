@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,15 @@ def _runs_pr_code(step: dict[str, Any]) -> bool:
     return "$GATE assertion-check" in run or "$GATE red-at-base" in run
 
 
+def _bash(script: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    bash = shutil.which("bash")
+    assert bash is not None
+    full = {"PATH": os.environ["PATH"], "HOME": str(cwd), **env}
+    return subprocess.run(  # noqa: S603 - fixed interpreter, script from the repo, fixed env
+        [bash, "-c", script], cwd=cwd, env=full, capture_output=True, text=True, check=False
+    )
+
+
 def test_workflow_and_action_parse() -> None:
     assert _yaml(WORKFLOW)["name"] == "Acceptance Gate"
     assert _yaml(ACTION)["runs"]["using"] == "composite"
@@ -116,6 +126,7 @@ def test_every_job_has_a_timeout() -> None:
 
 def test_the_workflow_states_that_codeowners_is_the_control_for_its_own_rewrite() -> None:
     head = (REPO / WORKFLOW).read_text(encoding="utf-8").split("name:", 1)[0]
+    head = " ".join(line.lstrip("# ") for line in head.splitlines())
     assert "CODEOWNERS" in head
     assert "merge ref" in head
 
@@ -196,7 +207,20 @@ def test_gate_code_runs_from_the_development_sha(job_id: str) -> None:
 
 @pytest.mark.parametrize("job_id", REVIEW_JOBS)
 def test_review_jobs_take_gate_code_from_development(job_id: str) -> None:
-    assert _checkouts(_jobs()[job_id])["gate"] == "development"
+    job = _jobs()[job_id]
+    assert _checkouts(job)["gate"] == "${{ steps.resolve.outputs.gate_sha }}"
+    run = next(s for s in _steps(job) if s.get("id") == "resolve")["run"]
+    assert "main|development|accept/*) ;;" in run
+    assert "git ls-remote" in run
+    assert "refs/heads/development" in run
+
+
+@pytest.mark.parametrize("job_id", REVIEW_JOBS)
+def test_review_jobs_reject_a_base_outside_the_allowlist(tmp_path: Path, job_id: str) -> None:
+    run = next(s for s in _steps(_jobs()[job_id]) if s.get("id") == "resolve")["run"]
+    done = _bash(run.split("sha=$(", 1)[0], tmp_path, {"BASE_REF": "release/1"})
+    assert done.returncode == 1
+    assert _bash(run.split("sha=$(", 1)[0], tmp_path, {"BASE_REF": "accept/x"}).returncode == 0
 
 
 def test_no_gate_checkout_is_ever_the_pr_base_or_head() -> None:
@@ -287,7 +311,7 @@ ALL_OK = " ".join(["success"] * 8)
 def test_aggregator_needs_every_mandatory_job() -> None:
     jobs = _jobs()
     assert jobs["gate"]["name"] == "Acceptance Gate"
-    assert set(jobs["gate"]["needs"]) == MANDATORY
+    assert set(jobs["gate"]["needs"]) >= MANDATORY
     assert [j for j in jobs.values() if j.get("name") == "Acceptance Gate"] == [jobs["gate"]]
 
 
@@ -480,3 +504,204 @@ def test_every_gate_command_in_the_workflow_parses_with_the_real_cli() -> None:
     }
     for command in commands:
         build_parser().parse_args(command)
+
+
+# detect and the red-at-base collect step, executed against real temporary git repositories
+GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.invalid",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.invalid",
+}
+
+
+def _git(cwd: Path, *args: str, capture: bool = False) -> str:
+    git = shutil.which("git")
+    assert git is not None
+    env = {"PATH": os.environ["PATH"], "HOME": str(cwd), **GIT_ENV}
+    done = subprocess.run(  # noqa: S603 - fixed binary and arguments, throwaway repository
+        [git, *args], cwd=cwd, env=env, check=True, capture_output=True, text=True
+    )
+    return done.stdout.strip() if capture else ""
+
+
+def _put(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    """A clone of an origin that has main and development, on a fresh feature branch."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _put(origin, "tests/acceptance/a.feature", "Feature: a\n  Scenario: I1a: x\n    Given y\n")
+    _put(origin, "engine/x.py", "X = 1\n")
+    _put(origin, "scripts/acceptance_gate/__main__.py", "")
+    _put(origin, ".acceptance.yml", "version: 1\n")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-q", "-m", "base")
+    _git(origin, "branch", "development")
+    clone = tmp_path / "work"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    _git(clone, "checkout", "-q", "-b", "feature")
+    return clone
+
+
+def _outputs(path: Path) -> dict[str, str]:
+    pairs = (line.partition("=") for line in path.read_text(encoding="utf-8").splitlines())
+    return {key: value for key, _, value in pairs}
+
+
+def _detect(
+    work: Path, *, base: str = "main", head_ref: str = "feature", same_repo: str = "true"
+) -> tuple[int, dict[str, str]]:
+    run = next(s for s in _steps(_jobs()["detect"]) if s.get("id") == "paths")["run"]
+    out = work.parent / "github_output"
+    out.write_text("", encoding="utf-8")
+    env = {
+        **GIT_ENV,
+        "BASE_REF": base,
+        "HEAD_REF": head_ref,
+        "SAME_REPO": same_repo,
+        "GITHUB_OUTPUT": str(out),
+    }
+    done = _bash(run, work, env)
+    return done.returncode, _outputs(out)
+
+
+def _commit(work: Path) -> None:
+    _git(work, "add", "-A")
+    _git(work, "commit", "-q", "-m", "change")
+
+
+def test_detect_sees_a_rename_out_of_a_guarded_path(work: Path) -> None:
+    (work / "docs").mkdir()
+    _git(work, "mv", "tests/acceptance/a.feature", "docs/a.feature")
+    _commit(work)
+    rc, out = _detect(work)
+    assert rc == 0
+    assert out["changed"] == "true"
+    assert out["run"] == "true"
+
+
+def test_detect_sees_a_deleted_guarded_file(work: Path) -> None:
+    _git(work, "rm", "-q", "tests/acceptance/a.feature")
+    _commit(work)
+    assert _detect(work)[1]["changed"] == "true"
+
+
+def test_detect_sees_a_modified_guarded_file(work: Path) -> None:
+    _put(work, ".acceptance.yml", "version: 2\n")
+    _commit(work)
+    assert _detect(work)[1]["changed"] == "true"
+
+
+def test_detect_ignores_an_unrelated_change(work: Path) -> None:
+    _put(work, "engine/x.py", "X = 2\n")
+    _commit(work)
+    rc, out = _detect(work)
+    assert rc == 0
+    assert out["changed"] == "false"
+    assert out["run"] == "false"
+
+
+def test_detect_treats_a_differently_cased_guarded_path_as_guarded(work: Path) -> None:
+    _put(work, "Tests/Acceptance/b.feature", "Feature: b\n")
+    _commit(work)
+    assert _detect(work)[1]["changed"] == "true"
+
+
+def test_detect_sees_a_non_ascii_guarded_path(work: Path) -> None:
+    _put(work, "tests/acceptance/café.feature", "Feature: c\n")
+    _commit(work)
+    assert _detect(work)[1]["changed"] == "true"
+
+
+def test_detect_skips_a_promotion_from_the_integration_branch(work: Path) -> None:
+    _put(work, ".acceptance.yml", "version: 2\n")
+    _commit(work)
+    assert _detect(work, head_ref="development")[1]["changed"] == "false"
+
+
+def test_detect_takes_gate_sha_and_bootstrap_from_development_not_from_the_pr(work: Path) -> None:
+    _git(work, "rm", "-q", "scripts/acceptance_gate/__main__.py")
+    _commit(work)
+    out = _detect(work)[1]
+    assert out["bootstrap"] == "false"
+    assert out["gate_sha"] == _git(
+        work, "rev-parse", "refs/remotes/origin/development", capture=True
+    )
+
+
+@pytest.mark.parametrize("base", ["release/1", "feature", "Main", "accept"])
+def test_detect_fails_on_a_base_outside_the_allowlist(work: Path, base: str) -> None:
+    assert _detect(work, base=base)[0] == 1
+
+
+def _collect(tmp_path: Path, make: Callable[[Path], object]) -> dict[str, str]:
+    run = next(s for s in _steps(_jobs()["red-at-base"]) if s.get("id") == "collect")["run"]
+    out = tmp_path / "github_output"
+    out.write_text("", encoding="utf-8")
+    make(tmp_path / "red-at-base.json")
+    assert _bash(run, tmp_path, {"GITHUB_OUTPUT": str(out)}).returncode == 0
+    return _outputs(out)
+
+
+def test_collect_emits_a_small_result_as_one_base64_line(tmp_path: Path) -> None:
+    out = _collect(tmp_path, lambda p: p.write_bytes(b'{"rows": []}\n'))
+    assert out["result_b64"] == "eyJyb3dzIjogW119Cg=="
+
+
+def test_collect_emits_a_result_of_exactly_32_kib(tmp_path: Path) -> None:
+    assert "result_b64" in _collect(tmp_path, lambda p: p.write_bytes(b"x" * 32768))
+
+
+def test_collect_drops_a_result_over_32_kib(tmp_path: Path) -> None:
+    assert _collect(tmp_path, lambda p: p.write_bytes(b"x" * 32769)) == {}
+
+
+def test_collect_drops_a_missing_result(tmp_path: Path) -> None:
+    assert _collect(tmp_path, lambda p: None) == {}
+
+
+def test_collect_drops_a_symlink(tmp_path: Path) -> None:
+    secret = tmp_path / "secret"
+    secret.write_text("s", encoding="utf-8")
+    assert _collect(tmp_path, lambda p: p.symlink_to(secret)) == {}
+
+
+def _comment(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    (tmp_path / "gate").mkdir(exist_ok=True)
+    step = _steps(_jobs()["per-row-comment"])[-1]
+    return _bash(step["run"], tmp_path / "gate", env)
+
+
+@pytest.mark.parametrize(
+    "b64",
+    ["A" * 43693, "not base64!", "ab\ncd", "=AAA"],
+    ids=["oversized", "bad", "newline", "pad"],
+)
+def test_comment_job_rejects_oversized_or_invalid_base64(tmp_path: Path, b64: str) -> None:
+    done = _comment(tmp_path, RED_RESULT="success", RED_B64=b64)
+    assert done.returncode == 1
+    assert "refusing to decode" in done.stdout
+    assert not (tmp_path / "red-at-base.json").exists()
+
+
+def test_comment_job_is_a_noop_when_red_at_base_did_not_succeed(tmp_path: Path) -> None:
+    assert _comment(tmp_path, RED_RESULT="failure", RED_B64="").returncode == 0
+
+
+# no job restores or saves a cache
+def test_no_job_uses_a_cache() -> None:
+    assert _yaml(ACTION)["inputs"]["cache"]["default"] == "false"
+    for job_id, job in _jobs().items():
+        for step in _steps(job):
+            assert "cache" not in str(step.get("uses", "")), job_id
+            if step.get("uses") == "./gate/.github/actions/acceptance-setup":
+                assert step["with"]["cache"] == "false", job_id

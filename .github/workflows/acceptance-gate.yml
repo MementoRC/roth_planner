@@ -19,10 +19,12 @@
 #    LD_PRELOAD or NODE_OPTIONS, to steal ACTIONS_RUNTIME_TOKEN). The trusted job treats it as
 #    untrusted: the CLI parses it strictly and escapes every field it renders.
 #  * Post-steps of the actions used BEFORE the PR code (checkout, setup-pixi) still run at the end
-#    of those two jobs and a poisoned environment could reach them. That is accepted: the checkouts
-#    use persist-credentials: false, setup-pixi runs with cache: false, nothing is uploaded or
-#    cached, the job token is read-only on a public repository, and the runtime token only reaches
-#    this one run's own artifact and cache scope (a PR merge ref, never the integration branch).
+#    of those two jobs and a poisoned environment could reach them. Mitigations: the checkouts
+#    use persist-credentials: false and no job in this workflow restores or saves a cache
+#    (cache: "false" everywhere), so trusted and write-token jobs can never read a cache a PR
+#    job could have poisoned. Nothing is uploaded; the job token is read-only on a public
+#    repository. Removing the remaining `uses:` steps from those two jobs needs a pinned pixi
+#    binary with a verified sha256 and is NOT done yet.
 # Exit code 4 of assertion-check means DEFERRED (red at head, nothing checked). It is NOT a pass.
 # --bootstrap is deliberately never passed. The one PR that introduces the gate has no trusted gate
 # code on development yet; detect reports that from the development checkout (never from the PR),
@@ -89,11 +91,15 @@ jobs:
             "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
             "+refs/heads/development:refs/remotes/origin/development"
           # Mirrors the guarded and gate paths of .acceptance.yml (both owner-protected).
+          # Matched case-insensitively: a differently-cased path is treated as guarded, so a
+          # case-folding checkout cannot alias a guarded file past the filter.
           pattern='^(tests/acceptance/|tests/acceptance\.sha256$|\.acceptance\.yml$|scripts/acceptance_gate/|\.github/workflows/acceptance-gate\.yml$|\.github/actions/acceptance-setup/)'
           changed=false
           if [ "$HEAD_REF" = "development" ] && [ "$SAME_REPO" = true ]; then
             echo "Promotion PR from the integration branch: every gate job skips."
-          elif git diff --name-only "refs/remotes/origin/${BASE_REF}...HEAD" | grep -Eq "$pattern"; then
+          # --no-renames lists the old AND the new path of a rename; -z keeps non-ASCII paths unquoted.
+          elif git diff -z --name-only --no-renames "refs/remotes/origin/${BASE_REF}...HEAD" \
+            | tr '\0' '\n' | grep -Eiq "$pattern"; then
             changed=true
           fi
           # Bootstrap is decided from the development checkout, never from the PR or its base.
@@ -165,7 +171,7 @@ jobs:
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         run: |
           $GATE rows-match --repo ../head --base "refs/remotes/origin/$BASE_REF" \
@@ -194,7 +200,7 @@ jobs:
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         run: |
           $GATE glue-lint --repo ../head --base "refs/remotes/origin/$BASE_REF" \
@@ -223,7 +229,7 @@ jobs:
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         run: |
           $GATE record-first --repo ../head --base "refs/remotes/origin/$BASE_REF" \
@@ -253,7 +259,7 @@ jobs:
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -369,7 +375,7 @@ jobs:
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -408,7 +414,7 @@ jobs:
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -422,6 +428,11 @@ jobs:
           fi
           if [ -z "$RED_B64" ]; then
             echo "::error::red-at-base succeeded but returned no result data; refusing to post a comment without it."
+            exit 1
+          fi
+          # Untrusted data: 32 KiB of JSON is at most 43692 base64 characters. Fail closed.
+          if [ "${#RED_B64}" -gt 43692 ] || ! [[ "$RED_B64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]; then
+            echo "::error::red-at-base result is oversized or not base64; refusing to decode it."
             exit 1
           fi
           printf '%s' "$RED_B64" | base64 -d > ../red-at-base.json
@@ -455,15 +466,28 @@ jobs:
           path: head
           fetch-depth: 0
           persist-credentials: false
+      # Same base allowlist as detect, then the gate SHA is resolved once and checked out by SHA.
+      - id: resolve
+        run: |
+          case "$BASE_REF" in
+            main|development|accept/*) ;;
+            *) echo "::error::PR base is not main, development or an accept/ branch"; exit 1 ;;
+          esac
+          sha=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/development | cut -f1)
+          case "$sha" in
+            *[!0-9a-f]*|"") echo "::error::could not resolve development"; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::could not resolve development"; exit 1; }
+          echo "gate_sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          ref: development
+          ref: ${{ steps.resolve.outputs.gate_sha }}
           path: gate
           persist-credentials: false
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -500,15 +524,28 @@ jobs:
           path: head
           fetch-depth: 0
           persist-credentials: false
+      # Same base allowlist as detect, then the gate SHA is resolved once and checked out by SHA.
+      - id: resolve
+        run: |
+          case "$BASE_REF" in
+            main|development|accept/*) ;;
+            *) echo "::error::PR base is not main, development or an accept/ branch"; exit 1 ;;
+          esac
+          sha=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/development | cut -f1)
+          case "$sha" in
+            *[!0-9a-f]*|"") echo "::error::could not resolve development"; exit 1 ;;
+          esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::could not resolve development"; exit 1; }
+          echo "gate_sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          ref: development
+          ref: ${{ steps.resolve.outputs.gate_sha }}
           path: gate
           persist-credentials: false
       - uses: ./gate/.github/actions/acceptance-setup
         with:
           base-ref: ${{ github.event.pull_request.base.ref }}
-          cache: "true"
+          cache: "false"
       - working-directory: gate
         env:
           GH_TOKEN: ${{ github.token }}
