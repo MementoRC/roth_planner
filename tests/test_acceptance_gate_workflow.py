@@ -213,6 +213,24 @@ def test_pr_code_job_invokes_pixi_by_absolute_path(job_id: str) -> None:
     assert any('GATE="$RUNNER_TEMP/pixi-bin/pixi run -e ci' in ln for ln in pixi_lines)
 
 
+@pytest.mark.parametrize("job_id", PR_CODE_JOBS)
+def test_pr_code_job_puts_the_verified_pixi_on_the_step_path_for_the_row_adapter(
+    job_id: str,
+) -> None:
+    runs = [s.get("run", "") for s in _steps(_jobs()[job_id])]
+    gate_run = next(r for r in runs if 'GATE="$RUNNER_TEMP/pixi-bin/pixi run' in r)
+    assert 'export PATH="$RUNNER_TEMP/pixi-bin:$PATH"' in gate_run
+    assert gate_run.index("export PATH=") < gate_run.index("GATE=")
+
+
+def test_the_gates_job_may_read_pull_request_review_comments() -> None:
+    assert _jobs()["gates"]["permissions"] == {
+        "contents": "read",
+        "issues": "read",
+        "pull-requests": "read",
+    }
+
+
 def test_the_setup_action_pins_the_same_pixi_version() -> None:
     setup = next(s for s in _yaml(ACTION)["runs"]["steps"] if "setup-pixi" in str(s.get("uses")))
     assert setup["with"]["pixi-version"] == "v0.85.0"
@@ -299,6 +317,7 @@ def test_detect_resolves_the_gate_sha_and_bootstrap_from_development() -> None:
     assert "scripts/acceptance_gate/__main__.py" in run
     assert "base.sha" not in run
     assert '"$HEAD_REF" = "development" ] && [ "$SAME_REPO" = true' in run
+    assert '[ "$BASE_REF" = main ]' in run
 
 
 def test_detect_fails_on_a_base_that_is_not_allowed() -> None:
@@ -719,6 +738,24 @@ def test_detect_skips_a_promotion_from_the_integration_branch(work: Path) -> Non
     _put(work, ".acceptance.yml", "version: 2\n")
     _commit(work)
     assert _detect(work, head_ref="development")[1]["changed"] == "false"
+
+
+def test_detect_does_not_skip_a_development_pr_into_an_accept_branch(work: Path) -> None:
+    _git(work, "branch", "accept/1-x", "origin/main")
+    _git(work, "push", "-q", "origin", "accept/1-x")
+    _put(work, ".acceptance.yml", "version: 2\n")
+    _commit(work)
+    rc, out = _detect(work, base="accept/1-x", head_ref="development")
+    assert rc == 0
+    assert out["changed"] == "true"
+
+
+def test_detect_fails_closed_when_git_diff_fails(work: Path) -> None:
+    # The base ref does not exist, so `git diff` fails: that must fail the job, not read as
+    # "no guarded path changed".
+    rc, out = _detect(work, base="accept/missing")
+    assert rc == 1
+    assert out == {}
 
 
 def test_detect_takes_gate_sha_and_bootstrap_from_development_not_from_the_pr(work: Path) -> None:

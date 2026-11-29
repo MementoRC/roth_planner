@@ -165,6 +165,23 @@ def test_an_adapter_template_error_fails_closed(tmp_path: Path) -> None:
         assert "must fail on its assertion" in errors[0]
 
 
+def test_a_file_the_pr_deleted_under_the_overlay_is_removed_at_base(tmp_path: Path) -> None:
+    """A base-only file under an overlay entry must not survive into the red-at-base tree."""
+    repo = h.init_repo(tmp_path / "repo")
+    stale = "raise RuntimeError('stale base-only conftest')\n"
+    h.commit(
+        repo,
+        {**_BASE_FILES, "engine_demo.py": h.ENGINE_WRONG, "acceptance/conftest.py": stale},
+        "base",
+    )
+    h.git_run(repo, "checkout", "-q", "-b", "accept/9001-demo")
+    h.git_run(repo, "rm", "-q", "acceptance/conftest.py")
+    h.commit(repo, _HEAD_FILES, "feature, glue and record; the stale conftest is gone")
+    errors, runs = _check(repo, tmp_path)
+    assert errors == []
+    assert [(r.row_id, r.kind) for r in runs] == [("D1a", "assertion")]
+
+
 def test_an_overlay_entry_missing_at_head_is_an_error(tmp_path: Path) -> None:
     repo = _repo(tmp_path, h.ENGINE_WRONG)
     cfg = _config(red_at_base={"overlay": ["acceptance", "acceptance/gone.feature"]})

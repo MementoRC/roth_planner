@@ -123,6 +123,18 @@ def _expand_overlay(repo: Path, cfg: Config, head_sha: str) -> tuple[list[str], 
     return files, ""
 
 
+def _stale_overlay(repo: Path, cfg: Config, base_sha: str, keep: list[str]) -> list[str]:
+    """Base-only files under an overlay entry: the PR deleted or renamed them, so the
+    red-at-base tree must not keep them (a stale conftest or step file could still resolve)."""
+    kept = set(keep)
+    stale: set[str] = set()
+    for raw in cfg.overlay_paths:
+        for _mode, name in _blobs_under(repo, base_sha, normalize(raw)):
+            if name not in kept and _is_acceptance_path(cfg, name):
+                stale.add(name)
+    return sorted(stale)
+
+
 def _run_one(work: Path, cfg: Config, row: Row, scratch: Path) -> RowRun:
     try:
         return run_row(work, cfg.adapter, row.row_id, scratch)
@@ -144,7 +156,10 @@ def check(
         overlay, error = _expand_overlay(repo, cfg, head_sha)
         if error:
             return [error], []
+        stale = _stale_overlay(repo, cfg, base_sha, overlay)
         with worktree(repo, base_sha, scratch) as work:
+            if stale:
+                gitutil.git(work, "--literal-pathspecs", "rm", "-q", "-f", "--", *stale)
             gitutil.git(work, "--literal-pathspecs", "checkout", head_sha, "--", *overlay)
             runs = [_run_one(work, cfg, row, scratch) for row in rows]
     except (RuntimeError, ValueError, OSError) as exc:

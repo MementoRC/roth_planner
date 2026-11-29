@@ -317,6 +317,27 @@ def test_assertion_check_deferred_is_machine_readable_and_not_a_pass(
     )
 
 
+def test_assertion_check_refuses_an_issue_claimed_by_two_records(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    h.commit(repo, {"derivations/extra.yaml": h.record_yaml(h.record_data(issue=9001))}, "dup")
+    assert main(_args("assertion-check", repo)) == 1
+    assert capsys.readouterr().out == (
+        "::error::ValueError: issue 9001 is claimed by more than one record\n"
+    )
+
+
+def test_assertion_check_refuses_a_row_id_contained_in_another(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _accept_repo(tmp_path)
+    longer = h.record_data(issue=9003, rows=[h.row_data(id="D1ab")])
+    h.commit(repo, {"derivations/9003.yaml": h.record_yaml(longer)}, "overlapping id")
+    assert main(_args("assertion-check", repo)) == 1
+    assert "row id D1a is contained in row id D1ab" in capsys.readouterr().out
+
+
 def test_assertion_check_refuses_a_row_id_declared_twice(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -650,12 +671,23 @@ def test_rows_unchanged_since_the_base_are_skipped_and_listed_in_notes(
     assert json.loads(out.read_text(encoding="utf-8"))["notes"] == [_SKIPPED]
 
 
-def test_a_changed_row_is_run_again(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_changed_row_is_run_again(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = _repo_with_base_record(tmp_path)
     row = h.row_data(arithmetic="21 doubled, written another way, is 42")
     h.commit(repo, {"derivations/9001.yaml": h.record_yaml(h.record_data(rows=[row]))}, "edit")
+    checked: list[str] = []
+    real = cli.assertion_check.check_row
+
+    def spy(work: Path, adapter: object, row: record.Row, *rest: object) -> object:
+        checked.append(row.row_id)
+        return real(work, adapter, row, *rest)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli.assertion_check, "check_row", spy)
     assert main(_args("assertion-check", repo)) == 0
     assert capsys.readouterr().out == "every expected value of 1 row(s) is asserted\n"
+    assert checked == ["D1a"]
 
 
 def _result(out: Path) -> dict[str, object]:
@@ -830,7 +862,8 @@ def test_a_record_for_another_issue_is_all_new(
 ) -> None:
     repo = _repo_with_base_record(tmp_path)
     data = h.record_data(issue=9002)
-    h.commit(repo, {"derivations/9001.yaml": h.record_yaml(data)}, "re-pointed")
+    h.git_run(repo, "rm", "-q", "derivations/9001.yaml")  # the filename must name the issue
+    h.commit(repo, {"derivations/9002.yaml": h.record_yaml(data)}, "re-pointed")
     assert main(_args("assertion-check", repo)) == 0
     assert capsys.readouterr().out == "every expected value of 1 row(s) is asserted\n"
 

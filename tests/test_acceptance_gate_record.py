@@ -216,6 +216,12 @@ def test_load_raises_with_the_path(tmp_path: Path) -> None:
         record.load_record(path, h.ROW_ID)
 
 
+def test_a_record_whose_filename_names_another_issue_is_rejected(tmp_path: Path) -> None:
+    path = h.write_record(tmp_path, 9002, h.record_data(issue=9001))
+    with pytest.raises(record.RecordError, match="filename names issue 9002.*issue 9001"):
+        record.load_record(path, h.ROW_ID)
+
+
 def test_a_symlinked_record_is_rejected(tmp_path: Path) -> None:
     real = h.write_record(tmp_path, 9001, h.record_data())
     link = real.with_name("9002.yaml")

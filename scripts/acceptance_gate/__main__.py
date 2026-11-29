@@ -171,11 +171,25 @@ class Context:
         changed = [self._load(p) for p in self.record_paths]
         others = [self._load(p) for p in self._unchanged_record_paths()]
         seen: set[str] = set()
+        issues: set[int] = set()
         for rec in (*changed, *others):
+            if rec.issue in issues:
+                raise ValueError(f"issue {rec.issue} is claimed by more than one record")
+            issues.add(rec.issue)
             for row in rec.rows:
                 if row.row_id in seen:
                     raise ValueError(f"row id {row.row_id} is declared by more than one record")
                 seen.add(row.row_id)
+        # pytest's -k matches by case-insensitive substring, so a row id contained in another
+        # would select both rows' tests and make each of them unrunnable.
+        lowered = sorted((r.lower(), r) for r in seen)
+        for low, row_id in lowered:
+            for other_low, other in lowered:
+                if other != row_id and low in other_low:
+                    raise ValueError(
+                        f"row id {row_id} is contained in row id {other}; "
+                        "pytest -k would select both"
+                    )
         return changed, others
 
     def records(self) -> list[record.Record]:

@@ -325,6 +325,11 @@ def load_record(path: Path, row_id_pattern: str) -> Record:
     if errors:
         raise RecordError(f"{path}: " + "; ".join(errors))
     assert isinstance(data, dict)  # noqa: S101 - validate() proved the shape
+    if path.stem.isdigit() and int(path.stem) != data["issue"]:
+        raise RecordError(
+            f"{path}: the filename names issue {int(path.stem)} but the record says "
+            f"issue {data['issue']}"
+        )
     rows = tuple(
         Row(
             row_id=r["id"],

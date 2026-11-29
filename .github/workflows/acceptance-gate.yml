@@ -97,12 +97,20 @@ jobs:
           # A directory alternative ends in (/|$) so a symlink or gitlink AT the directory is guarded too.
           pattern='^(tests/acceptance(/|$)|tests/acceptance\.sha256$|\.acceptance\.yml$|scripts/acceptance_gate(/|$)|\.github/workflows/acceptance-gate\.yml$|\.github/actions/acceptance-setup(/|$))'
           changed=false
-          if [ "$HEAD_REF" = "development" ] && [ "$SAME_REPO" = true ]; then
+          # Only a promotion INTO main is exempt (path_guard exempts the integration branch only
+          # for a main base); a development PR into an accept/ branch is gated like any other.
+          if [ "$HEAD_REF" = "development" ] && [ "$SAME_REPO" = true ] && [ "$BASE_REF" = main ]; then
             echo "Promotion PR from the integration branch: every gate job skips."
-          # --no-renames lists the old AND the new path of a rename; -z keeps non-ASCII paths unquoted.
-          elif git diff -z --name-only --no-renames "refs/remotes/origin/${BASE_REF}...HEAD" \
-            | tr '\0' '\n' | grep -Eiq "$pattern"; then
-            changed=true
+          else
+            # --no-renames lists the old AND the new path of a rename; -z keeps non-ASCII paths
+            # unquoted. The diff runs on its own so that a failure fails the job (fail closed)
+            # instead of reading as "no guarded path changed".
+            diff_list="$(mktemp)"
+            git diff -z --name-only --no-renames "refs/remotes/origin/${BASE_REF}...HEAD" \
+              > "$diff_list" || { echo "::error::git diff failed; the gate cannot tell what changed"; exit 1; }
+            if tr '\0' '\n' < "$diff_list" | grep -Eiq "$pattern"; then
+              changed=true
+            fi
           fi
           # Bootstrap is decided from the development checkout, never from the PR or its base.
           bootstrap=false
@@ -246,6 +254,7 @@ jobs:
     permissions:
       contents: read
       issues: read
+      pull-requests: read  # a ruling may cite a PR review comment (read via the pulls API)
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -324,6 +333,9 @@ jobs:
       - name: assertion-check (exit 4 = deferred = not a pass)
         working-directory: gate
         run: |
+          # The row adapter runs a bare `pixi`; put the verified binary on this step's PATH only
+          # (an export in this step, so no later step inherits it).
+          export PATH="$RUNNER_TEMP/pixi-bin:$PATH"
           GATE="$RUNNER_TEMP/pixi-bin/pixi run -e ci python -m scripts.acceptance_gate"
           set +e
           $GATE assertion-check --repo ../head --base "refs/remotes/origin/$BASE_REF" \
@@ -389,6 +401,9 @@ jobs:
       - name: red-at-base
         working-directory: gate
         run: |
+          # The row adapter runs a bare `pixi`; put the verified binary on this step's PATH only
+          # (an export in this step, so no later step inherits it).
+          export PATH="$RUNNER_TEMP/pixi-bin:$PATH"
           GATE="$RUNNER_TEMP/pixi-bin/pixi run -e ci python -m scripts.acceptance_gate"
           $GATE red-at-base --repo ../head --base "refs/remotes/origin/$BASE_REF" \
             --config-ref refs/remotes/origin/development --out ../red-at-base.json

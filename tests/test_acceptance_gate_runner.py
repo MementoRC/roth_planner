@@ -513,6 +513,24 @@ def test_the_fsize_limit_is_256_mib() -> None:
     assert runner._FSIZE_LIMIT == 256 * 1024 * 1024
 
 
+def test_limit_child_applies_the_256_mib_limit_when_the_hard_limit_is_infinite() -> None:
+    code = (
+        "import resource\n"
+        "resource.setrlimit(resource.RLIMIT_FSIZE, "
+        "(resource.RLIM_INFINITY, resource.RLIM_INFINITY))\n"
+        "from scripts.acceptance_gate import runner\n"
+        "runner._limit_child()\n"
+        "print(*resource.getrlimit(resource.RLIMIT_FSIZE))\n"
+    )
+    repo_root = Path(runner.__file__).resolve().parents[2]
+    done = subprocess.run(  # noqa: S603 - fixed argv, test-only
+        [sys.executable, "-c", code], cwd=repo_root, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr[-300:]
+    limit = str(256 * 1024 * 1024)
+    assert done.stdout.split() == [limit, limit]
+
+
 def test_the_rlimit_is_clamped_to_a_lower_hard_limit() -> None:
     code = (
         "import resource\n"
