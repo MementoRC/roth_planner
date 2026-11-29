@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 from scripts.acceptance_gate import literals
 
@@ -143,7 +144,8 @@ def _constants(tree: ast.AST) -> list[tuple[int, ast.Constant]]:
             and _number(node.operand) is not None
             and isinstance(node.operand, ast.Constant)
         ):
-            value = -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
+            operand: Any = node.operand.value
+            value = -operand if isinstance(node.op, ast.USub) else operand
             signed[id(node.operand)] = ast.Constant(value=value)
     return [
         (node.lineno, signed.get(id(node), node))

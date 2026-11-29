@@ -36,7 +36,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, NoReturn
 
-import yaml
+import yaml  # type: ignore[import-untyped]  # no types-PyYAML in the ci env
 
 from scripts.acceptance_gate import (
     approved_sha,
@@ -597,8 +597,10 @@ def _gate_errors(
     A comment must sit on this PR (``--pr``) or on ``rec.issue``.
     """
     numbers = frozenset({rec.issue, *([pr] if pr else [])})
-    owner = {"owner_login": ctx.cfg.owner, "owner_id": ctx.cfg.owner_id}
-    issue = github_api.verify_owner_issue(client, slug, rec.issue, **owner)
+    owner_login, owner_id = ctx.cfg.owner, ctx.cfg.owner_id
+    issue = github_api.verify_owner_issue(
+        client, slug, rec.issue, owner_login=owner_login, owner_id=owner_id
+    )
     errors: list[str] = []
     if not issue.verdict.ok:
         _warning(f"issue #{rec.issue}: issue not verified: {issue.verdict.reason}")
@@ -609,7 +611,12 @@ def _gate_errors(
         if not issue.verdict.ok:
             return False
         verdict = github_api.verify_owner_comment(
-            client, url, repo_slug=slug, numbers=numbers, **owner
+            client,
+            url,
+            repo_slug=slug,
+            numbers=numbers,
+            owner_login=owner_login,
+            owner_id=owner_id,
         )
         if not verdict.ok:
             _warning(f"issue #{rec.issue}: {what} not verified: {verdict.reason}")
@@ -688,7 +695,7 @@ class _Parser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    diff = argparse.ArgumentParser(add_help=False)
+    diff = _Parser(add_help=False)
     diff.add_argument("--repo", default=".", help="repository root (default: .)")
     diff.add_argument("--base", required=True, type=_full_ref, help="PR base, as a full ref")
     diff.add_argument("--config-ref", default=None, type=_full_ref, help="default: --base")
@@ -697,7 +704,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="use the work-tree .acceptance.yml when the base has none (the config PR only)",
     )
-    github = argparse.ArgumentParser(add_help=False)
+    github = _Parser(add_help=False)
     github.add_argument("--repo-slug", default=None, help="owner/name (default: GITHUB_REPOSITORY)")
     github.add_argument(
         "--status-creator",

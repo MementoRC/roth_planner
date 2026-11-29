@@ -132,7 +132,8 @@ class UrllibClient:
             raise GitHubError(f"GET {path} failed: the deadline of {self.deadline}s passed")
         if "error" in outcome:
             raise outcome["error"]
-        return outcome["raw"]
+        raw: bytes = outcome["raw"]
+        return raw
 
     def get_json(self, path: str) -> Any:
         if not path.startswith("/repos/"):

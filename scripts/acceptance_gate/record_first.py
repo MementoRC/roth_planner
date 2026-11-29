@@ -41,7 +41,7 @@ def evaluate(
             for sha in roots
         ]
     first = commits[0]
-    errors = []
+    errors: list[str] = []
     errors.extend(
         f"{path} already exists at the base; the record must be new on this branch"
         for path in record_paths

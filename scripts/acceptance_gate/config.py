@@ -232,7 +232,8 @@ class _UniqueKeyLoader(yaml.SafeLoader):
             if is_duplicate:
                 raise ConfigError(f"{self.label}: duplicate key {key!r}")
             seen.add(key)
-        return super().construct_mapping(node, deep=deep)
+        mapping: dict[Any, Any] = super().construct_mapping(node, deep=deep)
+        return mapping
 
 
 def load_unique_yaml(text: str, label: str) -> object:

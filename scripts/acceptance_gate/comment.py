@@ -153,7 +153,7 @@ def _natural(row: Row) -> _NaturalKey:
 
 
 def _ordered(records: Iterable[Record]) -> list[tuple[int, Row, Sequence[object]]]:
-    pairs = []
+    pairs: list[tuple[int, Row, Sequence[object]]] = []
     records = list(records)
     try:
         ordered = sorted(records, key=lambda r: (r.issue, _text(r.path)))
