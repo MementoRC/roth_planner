@@ -111,7 +111,7 @@ def test_an_entity_payload_that_reaches_the_parser_is_an_error(
 ) -> None:
     # Disable the DOCTYPE pre-filter so defusedxml itself has to reject the payload.
     monkeypatch.setattr(runner, "_DOCTYPE", re.compile(r"(?!)"))
-    assert _classify(payload, 0) == _classify("<testsuites><testsuite>", 0)
+    assert _classify(payload, 0)[0] == "error"
 
 
 def test_a_valid_minimal_junit_report_still_classifies() -> None:
