@@ -28,6 +28,7 @@ bandit = ">=1.8.0"
 pre-commit = ">=4.0.0"
 python-build = ">=1.0.0"
 hatchling = ">=1.21.0"
+defusedxml = ">=0.7"
 
 [feature.ci.tasks]
 lint = "ruff check ."
