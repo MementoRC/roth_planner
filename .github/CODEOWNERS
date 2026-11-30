@@ -8,3 +8,16 @@
 /tests/acceptance.sha256 @MementoRC
 /scripts/acceptance_checksum.py @MementoRC
 /.github/CODEOWNERS @MementoRC
+/.github/workflows/acceptance-gate.yml @MementoRC
+/.github/actions/acceptance-setup/ @MementoRC
+# bdd-acceptor gate (spec 2026-11-27): config, gate code and tests, workflows, templates.
+/pixi.toml @MementoRC
+/.acceptance.yml @MementoRC
+/.github/workflows/ @MementoRC
+/.github/actions/ @MementoRC
+/.github/ISSUE_TEMPLATE/ @MementoRC
+/.github/instructions/ @MementoRC
+/scripts/acceptance_gate/ @MementoRC
+/tests/test_acceptance_gate_*.py @MementoRC
+/tests/acceptance_gate_helpers.py @MementoRC
+/tests/acceptance/derivations/ @MementoRC

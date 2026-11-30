@@ -1,0 +1,73 @@
+# Protected per-project acceptance config (spec 2026-11-27 bdd-acceptor, Sec 6).
+# bdd-acceptor and CI read this file from the integration branch, never from an accept/* branch.
+# Owner-owned: CODEOWNERS and the local hook protect it.
+schema: 1
+owner: MementoRC
+integration_branch: development
+accept_branch_prefix: accept/
+
+spec:
+  format: gherkin
+  paths:
+    - tests/acceptance/features/*.feature
+
+glue:
+  paths:
+    - tests/acceptance/test_*.py
+    - tests/acceptance/dsl.py
+    - tests/acceptance/driver.py
+    - tests/acceptance/conftest.py
+
+derivations:
+  # <dir>/<issue>.yaml is the record; <dir>/<issue>/sources/ holds the fetched documents.
+  dir: tests/acceptance/derivations
+
+protected:
+  paths:
+    - tests/acceptance/**
+    - tests/acceptance.sha256
+    # The gate itself: changes only via accept/* PRs, and frozen after the first approval.
+    - scripts/acceptance_gate/**
+    - .github/workflows/acceptance-gate.yml
+    - .github/actions/acceptance-setup/**
+
+red_at_base:
+  # Copied from the PR head onto the base checkout before the new rows run.
+  overlay:
+    - tests/acceptance
+
+adapter:
+  # Row ID -> Gherkin scenario named "<ROWID>: ..." -> pixi run -e ci test -k <ROWID>.
+  row_id_pattern: "I[0-9]+[a-z]+"
+  scenario_name: "^(?P<row_id>I[0-9]+[a-z]+):? "
+  run: ["pixi", "run", "-e", "ci", "test", "-k", "{row_id}"]
+  run_extra: ["--no-cov", "-p", "no:cacheprovider", "--junitxml={junit}"]
+
+# Public primary sources the oracle may fetch and quote (owner may extend or prune).
+sources:
+  - name: Internal Revenue Code, Title 26 (Cornell LII)
+    url: https://www.law.cornell.edu/uscode/text/26
+  - name: IRS Publication 550, Investment Income and Expenses
+    url: https://www.irs.gov/publications/p550
+  - name: IRS Publication 590-B, Distributions from IRAs
+    url: https://www.irs.gov/publications/p590b
+  - name: IRS Publication 915, Social Security and Equivalent Railroad Retirement Benefits
+    url: https://www.irs.gov/publications/p915
+  - name: Instructions for Schedule D (Form 1040), Capital Loss Carryover Worksheet
+    url: https://www.irs.gov/instructions/i1040sd
+  - name: Instructions for Form 1040
+    url: https://www.irs.gov/instructions/i1040gi
+  - name: Rev. Proc. 2025-32, 2026 inflation-adjusted amounts (owner to confirm)
+    url: https://www.irs.gov/pub/irs-drop/rp-25-32.pdf
+  - name: CMS 2026 Part B premiums and IRMAA, Federal Register notice
+    url: https://www.govinfo.gov/content/pkg/FR-2025-11-19/html/2025-20251.htm
+  - name: SSA POMS HI 01101.010, IRMAA modified adjusted gross income
+    url: https://secure.ssa.gov/poms.nsf/lnx/0601101010
+
+domain_notes: |
+  OWNER-AUTHORED PLACEHOLDER. Only the owner writes this block (CODEOWNERS).
+  Until the owner fills it, bdd-acceptor passes no domain notes to the oracle.
+
+checks:
+  # Opt-in: one quote-first comment per row (3 lines max) on the acceptance PR.
+  per_row_comment: false
