@@ -11,11 +11,8 @@ never followed) with only a tail kept, a file-size rlimit, a private per-run HOM
 and a child environment built from an allowlist (no CI credentials or runner files).
 This is not a sandbox: OS-level isolation is a separate decision (Task 17).
 
-XML safety: defusedxml is not a dependency of the ci env, so the report is parsed with
-xml.etree under a size cap, and any DOCTYPE/ENTITY declaration is refused before parsing
-(junit from pytest never has one). Entity expansion is therefore never reached; modern
-expat's amplification limits are only a second layer. The report must hold exactly one
-testcase and it must name the row, so a report written for another row cannot pass.
+XML safety: the report is parsed with defusedxml, and the size cap and DOCTYPE pre-filter
+stay as extra layers.
 """
 
 from __future__ import annotations
@@ -36,11 +33,16 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
-from xml.etree import ElementTree
+from typing import IO, TYPE_CHECKING
+
+from defusedxml import DefusedXmlException, ElementTree
 
 from scripts.acceptance_gate import gitutil
 from scripts.acceptance_gate.config import Adapter
+
+if TYPE_CHECKING:
+    # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
+    from xml.etree.ElementTree import Element  # nosec B405
 
 _LOG = logging.getLogger(__name__)
 _TIMEOUT_SECONDS = 1800
@@ -85,11 +87,11 @@ class RowRun:
     output_tail: str = ""
 
 
-def _summary(node: ElementTree.Element) -> str:
+def _summary(node: Element) -> str:
     return " ".join((node.get("message") or node.text or "").split())[:200]
 
 
-def _case_kind(case: ElementTree.Element) -> tuple[str, str]:
+def _case_kind(case: Element) -> tuple[str, str]:
     error = case.find("error")
     if error is not None:
         return "error", _summary(error)
@@ -104,18 +106,18 @@ def _case_kind(case: ElementTree.Element) -> tuple[str, str]:
     return "crash", _summary(failure)
 
 
-def _parse(junit_xml: str) -> list[ElementTree.Element] | None:
+def _parse(junit_xml: str) -> list[Element] | None:
     if len(junit_xml.encode("utf-8", errors="replace")) > MAX_JUNIT_BYTES or _DOCTYPE.search(
         junit_xml
     ):
         return None
     try:
         return list(ElementTree.fromstring(junit_xml).iter("testcase"))
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, DefusedXmlException):
         return None
 
 
-def _names_row(case: ElementTree.Element, row_id: str) -> bool:
+def _names_row(case: Element, row_id: str) -> bool:
     """True when the testcase is named for the row. This guards against accidents (a report
     for another row, a prefix such as D1 vs D1ab), not forgery: the child writes the junit.
 

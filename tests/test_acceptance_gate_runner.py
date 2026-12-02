@@ -6,6 +6,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -92,6 +93,33 @@ def test_worktree_is_created_and_removed(tmp_path: Path) -> None:
 )
 def test_malformed_or_hostile_junit_is_an_error_not_a_pass(xml: str) -> None:
     assert _classify(xml, 0)[0] == "error"
+
+
+_BILLION_LAUGHS = (
+    '<!DOCTYPE lolz [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;">]>'
+    '<testsuites><testsuite><testcase name="test_d1a_doubling">&b;</testcase></testsuite></testsuites>'
+)
+_XXE = (
+    '<!DOCTYPE x [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+    '<testsuites><testsuite><testcase name="test_d1a_doubling">&xxe;</testcase></testsuite></testsuites>'
+)
+
+
+@pytest.mark.parametrize("payload", [_BILLION_LAUGHS, _XXE], ids=["billion_laughs", "xxe"])
+def test_an_entity_payload_that_reaches_the_parser_is_an_error(
+    payload: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Disable the DOCTYPE pre-filter so defusedxml itself has to reject the payload.
+    monkeypatch.setattr(runner, "_DOCTYPE", re.compile(r"(?!)"))
+    assert _classify(payload, 0)[0] == "error"
+
+
+def test_a_valid_minimal_junit_report_still_classifies() -> None:
+    assert _classify(_case(""), 0) == ("passed", "")
+
+
+def test_the_runner_parses_with_defusedxml() -> None:
+    assert runner.ElementTree.__name__.startswith("defusedxml")
 
 
 def test_an_oversized_junit_report_is_an_error() -> None:
