@@ -41,7 +41,8 @@ from scripts.acceptance_gate import gitutil
 from scripts.acceptance_gate.config import Adapter
 
 if TYPE_CHECKING:
-    from xml.etree.ElementTree import Element
+    # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
+    from xml.etree.ElementTree import Element  # nosec B405
 
 _LOG = logging.getLogger(__name__)
 _TIMEOUT_SECONDS = 1800
