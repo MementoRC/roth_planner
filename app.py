@@ -354,6 +354,8 @@ from engine.data_sources.snapshot_ingest import (  # noqa: E402
     snapshot_carries_portfolio_data,
 )
 from engine.exercise_schedule_store import load_exercise_schedule  # noqa: E402
+from engine.store import CorruptDocumentError  # noqa: E402
+from engine.ubs_holdings_store import load_ubs_grant_build  # noqa: E402
 from models.household import (  # noqa: E402
     GrowthProfile,
     Household,
@@ -696,6 +698,18 @@ def get_household() -> Household:
             "strike for these grant years (grant_strikes in your data-bridge "
             "upload or .user_defaults.json) so they appear in the planner."
         )
+
+    # Option grants come from the imported UBS holdings export (FinExtract no
+    # longer writes them); without an import the committed grants stay.
+    st.session_state["_ubs_grant_build"] = None
+    try:
+        ubs_build = load_ubs_grant_build(hh.base_year)
+    except CorruptDocumentError as exc:
+        st.error(f"UBS option grants could not be loaded: {exc}")
+        ubs_build = None
+    if ubs_build is not None:
+        hh.grants = list(ubs_build.grants)
+        st.session_state["_ubs_grant_build"] = ubs_build
 
     hh.exercise_schedule = load_exercise_schedule()
 

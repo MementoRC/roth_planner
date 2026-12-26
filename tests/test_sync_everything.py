@@ -36,7 +36,6 @@ from engine.portfolio_sync import (
 )
 from engine.store.namespaces import CANDIDATE_STORE
 from engine.tax_return_pdf import Form1040Record
-from models.grants import StockGrant
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 
@@ -401,15 +400,10 @@ def test_sync_everything_isolates_a_raising_portfolio_fetch(tmp_path, monkeypatc
     assert load_committed() is None
 
 
-def test_sync_everything_persists_real_stock_grant_candidates_to_the_store(
-    tmp_path, monkeypatch, store
-):
-    """Reproduces the production crash: a fetched snapshot with a REAL
-    outstanding ``EquityGrant`` (merged into a REAL ``StockGrant``) must
-    round-trip through an actual ``CandidateStore.save``/``.load`` in the
-    document store without raising
-    ``TypeError: Object of type StockGrant is not JSON serializable``, and
-    the grant candidate must be readable back as a live ``StockGrant``.
+def test_sync_everything_records_no_grant_candidates(tmp_path, monkeypatch, store):
+    """A fetched snapshot with a real outstanding ``EquityGrant`` must still
+    save the candidate store without raising, and records NO grants candidate
+    (G1: option grants come from the UBS holdings import, not FinExtract).
     """
     hh = _stub_hh()
     mock_st = _mock_st(_user_grant_strikes={"2020": 124.0})
@@ -434,14 +428,8 @@ def test_sync_everything_persists_real_stock_grant_candidates_to_the_store(
     # The store must have actually been written (this is where the production
     # crash occurred: json.dumps on a raw StockGrant).
     assert store.has(CANDIDATE_STORE)
-    candidates = CandidateStore.load().candidates_for("grants")
-    assert len(candidates) == 1
-    grants = candidates[0].value
-    assert len(grants) == 1
-    assert isinstance(grants[0], StockGrant)
-    assert grants[0].year == 2020
-    assert grants[0].strike == 124.0
-    assert grants[0].shares == 600
+    # Option grants come from the UBS holdings import: Sync everything records none.
+    assert CandidateStore.load().candidates_for("grants") == []
 
 
 class TestYtdSyncPreservation:

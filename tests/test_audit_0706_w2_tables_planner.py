@@ -19,13 +19,13 @@ class TestPortfolioColumnConfig:
         return inspect.getsource(func)
 
     def _get_options_partial_source(self) -> str:
-        """The equity-grants table moved into render_options_partial (Task 5,
-        ui-shell-theme-toggle plan) — grants-specific assertions below read
-        its source instead of the old views.setup.portfolio._render_grants_section.
+        """The grants table is rendered for render_options_partial by
+        views.ubs_import.render_ubs_grants_table (UBS holdings import) —
+        grants-specific assertions below read its source.
         """
-        from views.setup._partials import render_options_partial
+        from views.ubs_import import render_ubs_grants_table
 
-        return inspect.getsource(render_options_partial)
+        return inspect.getsource(render_ubs_grants_table)
 
     def test_accounts_table_has_market_value_format(self):
         """_render_accounts_table must include a NumberColumn for market_value."""
@@ -48,12 +48,12 @@ class TestPortfolioColumnConfig:
         assert "NumberColumn" in src
         assert "%,.0f" in src
 
-    def test_grants_section_has_current_value_format(self):
-        """render_options_partial's grants table must include a NumberColumn for current_value."""
+    def test_grants_section_has_strike_format(self):
+        """The grants table must include a NumberColumn for the strike."""
         src = self._get_options_partial_source()
-        assert "current_value" in src
+        assert "Strike" in src
         assert "NumberColumn" in src
-        assert "$%,.0f" in src
+        assert "$%,.2f" in src
 
     def test_column_config_kwarg_present_in_accounts_table(self):
         """_render_accounts_table must pass column_config to st.dataframe."""

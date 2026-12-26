@@ -18,12 +18,14 @@ from engine.option_exercise_attribution import (
     household_with_exercised,
     ubs_grant_exercises,
 )
-from engine.store import CorruptStoreError
+from engine.store import CorruptDocumentError, CorruptStoreError
 from engine.ubs_activity_store import (
     UbsActivityStoreError,
     load_ubs_orders,
     ubs_orders_fingerprint,
 )
+from engine.ubs_history_csv import cross_check_history
+from engine.ubs_holdings_store import load_ubs_history
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 
@@ -53,9 +55,25 @@ def exercised_this_year(hh: Household) -> GrantExercises:
     return result
 
 
+def history_warnings(hh: Household) -> list[str]:
+    """Warnings from the history-file cross-check against the per-order files
+    (none when no history file was imported). Never raises."""
+    try:
+        history = load_ubs_history()
+        if history is None:
+            return []
+        return cross_check_history(history, load_ubs_orders(), hh.base_year)
+    except CorruptDocumentError as exc:
+        return [str(exc)]
+
+
 def show_exercise_warnings(hh: Household) -> None:
-    """Show the UBS lot-matching warnings (unmatched, ambiguous, over-exercised)."""
-    for warning in exercised_this_year(hh).warnings:
+    """Show the UBS lot-matching warnings (unmatched, ambiguous, over-exercised),
+    the grant-building warnings (unknown strike) and the history cross-check."""
+    build = st.session_state.get("_ubs_grant_build")
+    warnings = list(exercised_this_year(hh).warnings)
+    warnings += list(build.warnings) if build is not None else []
+    for warning in warnings + history_warnings(hh):
         st.warning(warning)
 
 

@@ -80,7 +80,7 @@ def _merge_snapshot_grants(
     return merged, dropped_missing_strike
 
 
-def apply_snapshot_overwrite(hh: Household, snap: PortfolioSnapshot, strikes: dict) -> None:
+def apply_snapshot_overwrite(hh: Household, snap: PortfolioSnapshot) -> None:
     """Replicate app.py's OLD sourced-field overwrites from a portfolio snapshot.
 
     Used ONLY to build the migration baseline so first-load numbers are
@@ -98,11 +98,8 @@ def apply_snapshot_overwrite(hh: Household, snap: PortfolioSnapshot, strikes: di
         hh.your_roth = your_roth_bal
     if spouse_roth_bal > 0:
         hh.spouse_roth = spouse_roth_bal
-
-    if snap.equity_grants:
-        merged_grants, _dropped = _merge_snapshot_grants(snap, strikes)
-        if merged_grants:
-            hh.grants = merged_grants
+    # Option grants are NOT taken from the FinExtract snapshot: they come from
+    # the UBS holdings import (engine.ubs_grants).
 
 
 def derive_snapshot_growth(
@@ -169,14 +166,13 @@ def derive_snapshot_growth(
 def record_snapshot_candidates(
     store: CandidateStore,
     snap: PortfolioSnapshot,
-    strikes: dict,
     recorded_at: datetime,
-) -> list[tuple[int, int]]:
+) -> None:
     """Record the snapshot-derived sourced values as FINEXTRACT_LIVE
     candidates instead of overwriting Household directly.
 
-    Returns dropped_missing_strike so callers can still surface the same
-    "grant with no configured strike" warning app.py used to emit inline.
+    Option grants are deliberately not recorded: they come from the UBS
+    holdings import (``engine.ubs_grants``), not FinExtract.
     """
     your_pretax, spouse_pretax = derive_ira_balances(snap)
     if your_pretax > 0:
@@ -204,20 +200,6 @@ def record_snapshot_candidates(
     # "stock_price_now" key. Yahoo Finance (engine.market_quote.fetch_stock_quote
     # via engine.data_sources.record.record_stock_quote_candidate) is the sole
     # source for this field; see views._shared._sync_market_quote_source.
-
-    dropped_missing_strike: list[tuple[int, int]] = []
-    if snap.equity_grants:
-        # ``snap.equity_grants`` non-empty means the snapshot DID report grant
-        # data — always record the merge result (even []) as a candidate so a
-        # snapshot that legitimately clears/empties grants (all exercised) is
-        # still recordable/committable, distinct from "no snapshot data at
-        # all" (the outer guard above) (audit-0721 C20).
-        merged_grants, dropped_missing_strike = _merge_snapshot_grants(snap, strikes)
-        record_candidate(
-            store, GRANTS_KEY, merged_grants, Source.FINEXTRACT_LIVE, _DETAIL, recorded_at
-        )
-
-    return dropped_missing_strike
 
 
 def record_bundle_grant_candidates(

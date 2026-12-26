@@ -1,0 +1,172 @@
+"""UBS "HOLDINGS" CSV export parser -- the stock-option grants a household holds.
+
+The export is a title row ("HOLDINGS"), "Filtered by - ..." rows, section
+label rows ("Awards", "Restricted Stock Awards/Units", "Stock Options") and one
+header row per block. Only the "Stock Options" block is read: the RSU block,
+the acquisition-date/shares-available block (ESPP and awards) and "Other
+Holdings" are ignored. A block's header names its columns, so columns are
+found by NAME, never position. The two "Today's/Available Value @<price>"
+headers embed a price and are never read.
+
+Every cell is double-quoted, numbers carry thousands commas inside the quotes
+and TOTAL / SUBTOTAL rows sit among the grant rows. A grant row is a row with
+a non-empty ID and a parseable Issue Date -- everything else is skipped.
+
+The export carries no strike price, no expiry and no as-of date. The as-of date
+comes from the file name (``UBS_Holdings_MM_DD_YYYY.csv``) via
+:func:`as_of_from_filename`.
+
+Pure text processing (stdlib ``csv``): no Streamlit, no I/O.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+
+HOLDINGS_TITLE = "HOLDINGS"
+
+ID_HEADER = "ID"
+ISSUE_DATE_HEADER = "Issue Date"  # matched by prefix: "Issue Date (m/d/yyyy)"
+TYPE_HEADER = "Type"
+STATUS_HEADER = "Status"
+GRANTED_HEADER = "Granted"
+OUTSTANDING_HEADER = "Outstanding"
+OPTIONS_LABEL = "stock options"  # lower-cased substring of the block's label row
+
+_FILE_DATE_RE = re.compile(r"UBS_Holdings_(\d{1,2})_(\d{1,2})_(\d{4})", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class UbsHoldingsGrant:
+    """One row of the Stock Options block."""
+
+    grant_id: str
+    issue_date: date
+    granted: int
+    outstanding: int
+    award_type: str = ""
+    status: str = ""
+
+
+@dataclass(frozen=True)
+class UbsHoldings:
+    """Parsed holdings export: its option grants, as-of date and warnings."""
+
+    grants: tuple[UbsHoldingsGrant, ...] = ()
+    as_of: date | None = None
+    warnings: tuple[str, ...] = ()
+
+
+def as_of_from_filename(name: str) -> date | None:
+    """The as-of date in a ``UBS_Holdings_MM_DD_YYYY.csv`` file name, or None."""
+    match = _FILE_DATE_RE.search(name)
+    if match is None:
+        return None
+    month, day, year = (int(g) for g in match.groups())
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _parse_date(raw: str) -> date | None:
+    try:
+        return datetime.strptime(raw.strip(), "%m/%d/%Y").date()
+    except ValueError:
+        return None
+
+
+def _parse_shares(raw: str) -> int | None:
+    try:
+        return round(float(raw.strip().replace(",", "")))
+    except ValueError:
+        return None
+
+
+def _is_label(row: list[str]) -> bool:
+    return bool(row) and bool(row[0].strip()) and not any(c.strip() for c in row[1:])
+
+
+def _column_map(header: list[str]) -> dict[str, int]:
+    """Header name -> column index; the date header is stored under its prefix."""
+    cols: dict[str, int] = {}
+    for idx, name in enumerate(header):
+        clean = name.strip()
+        key = ISSUE_DATE_HEADER if clean.startswith(ISSUE_DATE_HEADER) else clean
+        cols.setdefault(key, idx)
+    return cols
+
+
+def _cell(row: list[str], cols: dict[str, int], name: str) -> str:
+    idx = cols.get(name)
+    return row[idx].strip() if idx is not None and idx < len(row) else ""
+
+
+def _grant_from_row(row: list[str], cols: dict[str, int]) -> UbsHoldingsGrant | None:
+    grant_id = _cell(row, cols, ID_HEADER)
+    issue = _parse_date(_cell(row, cols, ISSUE_DATE_HEADER))
+    if not grant_id or issue is None:
+        return None
+    granted = _parse_shares(_cell(row, cols, GRANTED_HEADER))
+    outstanding = _parse_shares(_cell(row, cols, OUTSTANDING_HEADER))
+    if granted is None or outstanding is None:
+        return None
+    return UbsHoldingsGrant(
+        grant_id=grant_id,
+        issue_date=issue,
+        granted=granted,
+        outstanding=outstanding,
+        award_type=_cell(row, cols, TYPE_HEADER),
+        status=_cell(row, cols, STATUS_HEADER),
+    )
+
+
+def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings:
+    """Parse a UBS HOLDINGS export's text into its option grants.
+
+    *as_of* is the export's as-of date (from the file name or the upload date);
+    a missing one is reported in the warnings. Never raises on a bad file:
+    problems come back as warnings.
+    """
+    try:
+        rows = list(csv.reader(io.StringIO(text.lstrip("\ufeff"))))
+    except csv.Error as exc:
+        return UbsHoldings(as_of=as_of, warnings=(f"Not a readable UBS holdings file: {exc}",))
+
+    grants: list[UbsHoldingsGrant] = []
+    warnings: list[str] = []
+    label = ""
+    cols: dict[str, int] = {}
+    in_options = False
+    options_header_seen = False
+    for row in rows:
+        if not row or not any(c.strip() for c in row):
+            continue
+        if _is_label(row):
+            label = row[0].strip().lower()
+            in_options = False
+            continue
+        if row[0].strip() == ID_HEADER:
+            cols = _column_map(row)
+            in_options = OPTIONS_LABEL in label
+            options_header_seen = options_header_seen or in_options
+            continue
+        if row[0].strip() == "Source":  # the acquisition-date block's header
+            in_options = False
+            continue
+        if in_options:
+            grant = _grant_from_row(row, cols)
+            if grant is not None:
+                grants.append(grant)
+
+    if not options_header_seen:
+        warnings.append("No Stock Options block found in the UBS holdings file.")
+    elif not grants:
+        warnings.append("The Stock Options block of the UBS holdings file has no grant rows.")
+    if as_of is None:
+        warnings.append("The holdings as-of date is unknown (file name has no date).")
+    return UbsHoldings(grants=tuple(grants), as_of=as_of, warnings=tuple(warnings))
