@@ -26,6 +26,7 @@ from engine.portfolio_sync import (
     AccountSummary,
     EmptySnapshotWriteRefusedError,
     MagiSnapshot,
+    OptionExercisesSnapshot,
     PortfolioSnapshot,
     apply_dividends_rollup,
     apply_magi,
@@ -75,8 +76,13 @@ class PortfolioSyncOutcome:
 KEPT_NEWER_KEY = "portfolio_kept_newer"
 
 
-def sync_portfolio_from_finextract(hh: Household) -> PortfolioSyncOutcome:
+def sync_portfolio_from_finextract(
+    hh: Household, *, include_option_exercises: bool = True
+) -> PortfolioSyncOutcome:
     """Fetch + save a FinExtract portfolio snapshot; record MAGI candidates; sync YTD.
+
+    ``include_option_exercises=False`` skips the FinExtract option-exercise
+    step ("Sync everything" does: exercises come from the UBS import).
 
     Reproduces exactly what the "Sync from FinExtract" button used to do
     inline. When the server is unavailable, returns immediately with an
@@ -158,7 +164,11 @@ def sync_portfolio_from_finextract(hh: Household) -> PortfolioSyncOutcome:
         snapshot_date=ytd_status.snapshot_date,
     )
     # Phase: option exercises — prefer cache equity_sales, fall back to /query
-    exercises = fetch_option_exercises_with_cache(snap, tax_year=ytd_snap.tax_year)
+    exercises = (
+        fetch_option_exercises_with_cache(snap, tax_year=ytd_snap.tax_year)
+        if include_option_exercises
+        else OptionExercisesSnapshot()
+    )
     if exercises.server_available:
         # Local import: views._shared imports this module's sync core.
         from views._shared import operator_slot

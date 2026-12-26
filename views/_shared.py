@@ -357,7 +357,8 @@ def _sync_portfolio_source(hh: Household) -> PortfolioSyncSummary:
     from views.setup.portfolio import sync_portfolio_from_finextract
 
     try:
-        outcome = sync_portfolio_from_finextract(hh)
+        # Option exercises come from the UBS import, not FinExtract.
+        outcome = sync_portfolio_from_finextract(hh, include_option_exercises=False)
     except Exception as exc:  # noqa: BLE001 -- one source failing must not abort the others
         _log.warning("Portfolio sync failed", exc_info=True)
         return PortfolioSyncSummary(

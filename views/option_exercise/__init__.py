@@ -27,6 +27,7 @@ from engine.data_status import compute_exercise_completeness
 from engine.exercise_schedule_store import clear_exercise_schedule, save_exercise_schedule
 from models.exercise_schedule import ExerciseSchedule
 from models.household import Household
+from views._exercised import exercised_this_year
 from views._style import render_page_header
 from views.optimizer_panel import render_exercise_half
 from views.option_exercise._partials import (
@@ -59,6 +60,9 @@ def render(hh: Household) -> None:
     _completeness = compute_exercise_completeness(hh)
     if _completeness.issues:
         st.caption(f"⚠️ {_completeness.issues[0].detail}")
+
+    for warning in exercised_this_year(hh).warnings:
+        st.warning(warning)
 
     render_exercise_half(hh)
 
@@ -103,4 +107,4 @@ def _render_tabs(hh: Household) -> None:
         norm = render_grid_partial(hh, years, schedule)
         render_validate_save_partial(hh, norm, price_by_year, effective_base, effective_growth)
     with tab2:
-        render_review_partial(hh, years, norm, price_by_year)
+        render_review_partial(hh, years, norm, price_by_year, exercised_this_year(hh))
