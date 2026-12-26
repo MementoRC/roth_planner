@@ -376,7 +376,9 @@ def _build_candidate_schedule(
                 committed[year] += per_share * n
                 remaining[grant.key()] -= n
 
-        if year == base_year and option_income_floor > 0.0:
+        # Already-exercised shares leave ``remaining`` even when their dollars
+        # are zero (an underwater lot): they are independent of the dollar floor.
+        if year == base_year and (option_income_floor > 0.0 or exercised_shares):
             _top_up_to_floor(
                 grants,
                 year,
@@ -390,6 +392,16 @@ def _build_candidate_schedule(
                 max(unattributed_dollars, 0.0),
             )
 
+    # Carry the actual exercised dollars (and the unattributed ones) so scoring
+    # prices the base year at what was really realized, not the projected spread.
+    floors = floor_by_grant or {}
+    schedule.actual_year = base_year
+    schedule.actual_exercised = {
+        key: (n, float(floors[key]))
+        for key, n in (exercised_shares or {}).items()
+        if n > 0 and key in floors
+    }
+    schedule.unattributed_dollars = max(unattributed_dollars, 0.0)
     return schedule, over_ceiling_years
 
 

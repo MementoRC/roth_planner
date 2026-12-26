@@ -23,6 +23,7 @@ from engine.tax_return_pdf import load_pdf_tax_records
 from engine.this_year import draw_aware_bracket_rooms
 from models.household import Household
 from models.ytd_income import YTDSnapshot
+from views._exercised import effective_household, holdings_missing_notice
 from views._format import fmt_dollars, fmt_dollars_short, fmt_pct
 from views.optimizer_panel import manual_nii
 
@@ -123,6 +124,11 @@ def _render_qualified_breakdown() -> None:
 
 
 def render_analysis_partial(hh: Household, ytd: YTDSnapshot) -> None:
+    # The headroom reads planned option income from the schedule, so it needs the
+    # household net of this year's exercises (the page itself edits the raw one).
+    if notice := holdings_missing_notice(hh):
+        st.warning(notice)
+    hh = effective_household(hh)
     # Gain events drill-down
     if ytd.gain_events:
         with st.expander(f"Realized Gain Events ({len(ytd.gain_events)})"):

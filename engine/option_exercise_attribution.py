@@ -216,17 +216,20 @@ def ubs_grant_exercises(
             continue
         for lot in order.lots:
             grant, reason = _match_lot(lot, lots, known_norm)
+            # An underwater lot (sold below its strike) has no negative income:
+            # it must never reduce the year's other option income.
+            income = max(lot.bargain_element, 0.0)
             if grant is None:
-                unattributed += lot.bargain_element
+                unattributed += income
                 warnings.append(
                     f"UBS order {order.reference_number}, grant {lot.grant_number} "
                     f"({lot.grant_date.isoformat()}, strike {lot.grant_price:g}): "
                     f"{lot.execution_quantity:,} shares not applied to any grant -- {reason}. "
-                    f"Its {lot.bargain_element:,.2f} of income still counts in {tax_year}."
+                    f"Its {income:,.2f} of income still counts in {tax_year}."
                 )
                 continue
             key = grant.key()
-            dollars[key] = dollars.get(key, 0.0) + lot.bargain_element
+            dollars[key] = dollars.get(key, 0.0) + income
             shares[key] = shares.get(key, 0) + lot.execution_quantity
     for grant in lots:
         done = shares.get(grant.key(), 0)

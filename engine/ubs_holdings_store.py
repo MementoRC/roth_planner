@@ -98,21 +98,30 @@ def load_strike_overrides() -> dict[str, float]:
 
 def save_strike_override(grant_id: str, strike: float) -> None:
     """Remember *strike* for *grant_id* (a strike <= 0 clears the override)."""
-    overrides = load_strike_overrides()
-    if strike > 0:
-        overrides[grant_id] = float(strike)
-    else:
-        overrides.pop(grant_id, None)
-    get_store().put(UBS_STRIKE_OVERRIDES, overrides)
+    store = get_store()
+    # One write transaction: a concurrent session's override for another grant
+    # is read back inside it, never overwritten by a stale mapping.
+    with store.transaction():
+        overrides = load_strike_overrides()
+        if strike > 0:
+            overrides[grant_id] = float(strike)
+        else:
+            overrides.pop(grant_id, None)
+        store.put(UBS_STRIKE_OVERRIDES, overrides)
 
 
 def load_ubs_grant_build(base_year: int) -> UbsGrantBuild | None:
     """The grants built from the saved holdings, orders and strike overrides
     for *base_year*, or ``None`` when no holdings file was imported."""
-    holdings = load_ubs_holdings()
-    if holdings is None:
-        return None
-    return build_ubs_grants(holdings, load_ubs_orders(), load_strike_overrides(), base_year)
+    # Read the three documents in one transaction so a concurrent import cannot
+    # make the build mix two states of the store.
+    with get_store().transaction():
+        holdings = load_ubs_holdings()
+        if holdings is None:
+            return None
+        orders = load_ubs_orders()
+        overrides = load_strike_overrides()
+    return build_ubs_grants(holdings, orders, overrides, base_year)
 
 
 def save_ubs_history(history: UbsHistory) -> None:

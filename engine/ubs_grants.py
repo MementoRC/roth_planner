@@ -26,8 +26,12 @@ from dataclasses import dataclass
 from datetime import date, datetime
 
 from engine.data_sources.resolver import GRANTS_KEY
-from engine.option_exercise_attribution import _normalize_grant_id, resolve_grant_id
-from engine.ubs_activity_csv import UbsActivityOrder
+from engine.option_exercise_attribution import (
+    _STRIKE_TOLERANCE,
+    _normalize_grant_id,
+    resolve_grant_id,
+)
+from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
 from engine.ubs_holdings_csv import UbsHoldings, UbsHoldingsGrant
 from models.grants import StockGrant
 from models.sourced import Provenance, Source, SourcedList
@@ -98,14 +102,39 @@ def _normalized(value: str) -> str:
     return "".join(ch for ch in value.upper() if ch.isalnum())
 
 
+def _holdings_grant_id(
+    lot: UbsExerciseLot,
+    holdings: UbsHoldings,
+    known: dict[str, str],
+    overrides: Mapping[str, float],
+) -> str | None:
+    """The holdings grant a lot belongs to: its grant number first, then (as in
+    the exercise attribution) the grant year and strike. The holdings carry no
+    strike, so only a saved strike can stand in for it; more than one candidate
+    is never guessed at."""
+    gid, ambiguous, _ = resolve_grant_id(lot.grant_number, known)
+    if gid or ambiguous:
+        return gid
+    candidates = [
+        h.grant_id
+        for h in holdings.grants
+        if h.issue_date.year == lot.grant_date.year
+        and overrides.get(h.grant_id, 0.0) > 0
+        and abs(overrides[h.grant_id] - lot.grant_price) <= _STRIKE_TOLERANCE
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _scan_lots(
     holdings: UbsHoldings,
     orders: Sequence[UbsActivityOrder],
     base_year: int,
     warnings: list[str],
+    overrides: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, int], dict[str, dict[float, date]]]:
     """Per grant ID: base-year shares already out of Outstanding, and the
     strikes seen on lots (strike -> latest execution date)."""
+    overrides = overrides or {}
     known = {_normalize_grant_id(g.grant_id): g.grant_id for g in holdings.grants}
     as_of = holdings.as_of
     exercised: dict[str, int] = {}
@@ -115,7 +144,7 @@ def _scan_lots(
     for order in orders:
         in_year = order.execution_date.year == base_year
         for lot in order.lots:
-            gid, _, _ = resolve_grant_id(lot.grant_number, known)
+            gid = _holdings_grant_id(lot, holdings, known, overrides)
             if gid is None:
                 if in_year and lot.grant_number not in unmatched:
                     unmatched.add(lot.grant_number)
@@ -202,7 +231,13 @@ def build_ubs_grants(
             "The holdings as-of date is unknown, so the start-of-year share arithmetic is "
             "UNVERIFIED: every base-year exercise is assumed to be out of Outstanding already."
         )
-    exercised, strikes = _scan_lots(holdings, orders, base_year, warnings)
+    elif holdings.as_of.year < base_year:
+        warnings.append(
+            f"The holdings export is dated {holdings.as_of.isoformat()}, before {base_year}: "
+            "exercises made since then are not in its Outstanding, so the share counts are "
+            f"stale. Import a holdings export from {base_year}."
+        )
+    exercised, strikes = _scan_lots(holdings, orders, base_year, warnings, strike_overrides)
 
     rows: list[UbsGrantRow] = []
     kept: list[UbsHoldingsGrant] = []

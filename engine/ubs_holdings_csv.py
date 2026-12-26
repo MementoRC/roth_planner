@@ -85,7 +85,7 @@ def _parse_date(raw: str) -> date | None:
 def _parse_shares(raw: str) -> int | None:
     try:
         return round(float(raw.strip().replace(",", "")))
-    except ValueError:
+    except (ValueError, OverflowError):  # OverflowError: "inf"
         return None
 
 

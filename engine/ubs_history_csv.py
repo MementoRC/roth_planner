@@ -72,7 +72,7 @@ def _parse_date(raw: str) -> date | None:
 def _parse_quantity(raw: str) -> int | None:
     try:
         return round(float(raw.strip().replace(",", "")))
-    except ValueError:
+    except (ValueError, OverflowError):  # OverflowError: "inf"
         return None
 
 
@@ -156,7 +156,10 @@ def cross_check_history(
     free = sorted(orders, key=lambda o: o.execution_date)
     used: set[str] = set()
     for ex in sorted(history.exercises, key=lambda e: e.entry_date):
-        if not ex.executed or ex.entry_date.year != tax_year:
+        # Every executed entry takes part in the matching, whatever its year: an
+        # order entered in late December can execute in January of the tax year.
+        # Only an entry of the tax year itself is reported when unmatched.
+        if not ex.executed:
             continue
         match = next(
             (
@@ -169,6 +172,8 @@ def cross_check_history(
             None,
         )
         if match is None:
+            if ex.entry_date.year != tax_year:
+                continue
             warnings.append(
                 f"Exercise on {ex.entry_date.isoformat()} for {ex.quantity:,} shares "
                 "is not in your per-order CSVs."

@@ -192,7 +192,11 @@ class ExerciseSchedule:
             done = min(raw, grant.shares)
             if done <= 0:
                 continue
-            cells = out.shares_by_grant_year.setdefault(key, {})
+            # ``grant.shares`` is the start-of-base-year count: cells of earlier
+            # years are stale history and must not eat into it.
+            old_cells = out.shares_by_grant_year.get(key, {})
+            cells = {y: n for y, n in old_cells.items() if y >= base_year}
+            out.shares_by_grant_year[key] = cells
             cells[base_year] = max(cells.get(base_year, 0), done)
             excess = sum(cells.values()) - grant.shares
             for year in sorted(cells, reverse=True):
@@ -207,7 +211,9 @@ class ExerciseSchedule:
             else:
                 del out.shares_by_grant_year[key]
             if key in dollars:
-                actual[key] = (done, dollars[key] * done / raw)
+                # The full reported dollars, even when the shares used for the
+                # netting are capped at the grant's: the income was realized.
+                actual[key] = (done, dollars[key])
         out.actual_year = base_year
         out.actual_exercised = actual
         out.unattributed_dollars = unattributed

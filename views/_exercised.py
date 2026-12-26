@@ -63,12 +63,14 @@ def exercised_this_year(hh: Household) -> GrantExercises:
 
 def holdings_missing_notice(hh: Household) -> str | None:
     """The "import your holdings" warning when this year's UBS exercises exist
-    but the grants did not come from a holdings import (so nothing is netted)."""
-    if hh.grants_from_ubs_holdings:
-        return None
+    but the grants did not come from a holdings import (so nothing is netted),
+    or the unreadable-orders message when the saved orders cannot be read."""
     try:
         orders = load_ubs_orders()
-    except (UbsActivityStoreError, CorruptStoreError):
+    except (UbsActivityStoreError, CorruptStoreError) as exc:
+        # Unreadable saved orders: say so, never pass as "no exercises".
+        return str(exc)
+    if hh.grants_from_ubs_holdings:
         return None
     if any(o.execution_date.year == hh.base_year for o in orders):
         return NO_HOLDINGS_WARNING
