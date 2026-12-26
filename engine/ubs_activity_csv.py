@@ -407,18 +407,19 @@ KIND_HOLDINGS = "holdings"
 KIND_HISTORY = "history"
 
 _HOLDINGS_TITLE = "HOLDINGS"
-_HISTORY_FILTER_PREFIX = "Filtered by"
 _HISTORY_EXERCISE_COLUMN = "Exercise Quantity"
+_HISTORY_ENTRY_COLUMN = "Entry Date(m/d/yyyy)"  # no space, unlike the per-order header
 
 
 def classify_ubs_csv_text(text: str) -> str:
     """Which UBS export *text* is: ``"holdings"``, ``"history"`` or ``"order"``.
 
-    The history file carries the same "ACTIVITY" title and a "Reference
-    Number" header (its share-sales block) as a per-order file, so it is told
-    apart by its "Filtered by - ..." rows or its "Exercise Quantity" header,
-    which a per-order file never has. Anything else is treated as a per-order
-    file, so the per-order parser still reports what is wrong with it.
+    Per-order and history files share the "ACTIVITY" title (never used here)
+    and a "Reference Number" header, so the history file is told apart ONLY by
+    its option-exercise header row: one row holding both "Entry Date(m/d/yyyy)"
+    and "Exercise Quantity". A holdings file's first row is "HOLDINGS".
+    Anything else is treated as a per-order file, so the per-order parser
+    still reports what is wrong with it.
     """
     try:
         rows = [r for r in csv.reader(io.StringIO(text.lstrip("\ufeff"))) if r]
@@ -428,7 +429,7 @@ def classify_ubs_csv_text(text: str) -> str:
         return KIND_HOLDINGS
     for row in rows:
         cells = [c.strip() for c in row]
-        if cells[0].startswith(_HISTORY_FILTER_PREFIX) or _HISTORY_EXERCISE_COLUMN in cells:
+        if _HISTORY_ENTRY_COLUMN in cells and _HISTORY_EXERCISE_COLUMN in cells:
             return KIND_HISTORY
     return KIND_ORDER
 

@@ -80,6 +80,7 @@ def _hh(*grants: StockGrant) -> Household:
         spouse_age=54,
         base_year=TAX_YEAR,
         grants=list(grants),
+        grants_from_ubs_holdings=True,
         stock_price_now=PRICE,
     )
 

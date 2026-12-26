@@ -24,6 +24,7 @@ from engine.ubs_activity_store import (
     load_ubs_orders,
     ubs_orders_fingerprint,
 )
+from engine.ubs_grants import NO_HOLDINGS_WARNING
 from engine.ubs_history_csv import cross_check_history
 from engine.ubs_holdings_store import load_ubs_history
 from models.household import Household
@@ -43,16 +44,35 @@ def exercised_this_year(hh: Household) -> GrantExercises:
     """
     try:
         fingerprint = ubs_orders_fingerprint()
-        key = (hh.base_year, repr(hh.grants), fingerprint)
+        key = (hh.base_year, repr(hh.grants), hh.grants_from_ubs_holdings, fingerprint)
         cached = st.session_state.get(_CACHE_KEY)
         if cached is not None and cached[0] == key:
             return cached[1]
         orders = load_ubs_orders()
     except (UbsActivityStoreError, CorruptStoreError) as exc:
         return GrantExercises(warnings=(str(exc),))
-    result = ubs_grant_exercises(orders, hh.grants, hh.base_year)
+    if hh.grants_from_ubs_holdings:
+        result = ubs_grant_exercises(orders, hh.grants, hh.base_year)
+    else:
+        # Grants not from the holdings import are net of past exercises
+        # already: netting them again would double-subtract.
+        result = GrantExercises()
     st.session_state[_CACHE_KEY] = (key, result)
     return result
+
+
+def holdings_missing_notice(hh: Household) -> str | None:
+    """The "import your holdings" warning when this year's UBS exercises exist
+    but the grants did not come from a holdings import (so nothing is netted)."""
+    if hh.grants_from_ubs_holdings:
+        return None
+    try:
+        orders = load_ubs_orders()
+    except (UbsActivityStoreError, CorruptStoreError):
+        return None
+    if any(o.execution_date.year == hh.base_year for o in orders):
+        return NO_HOLDINGS_WARNING
+    return None
 
 
 def history_warnings(hh: Household) -> list[str]:
@@ -73,7 +93,7 @@ def show_exercise_warnings(hh: Household) -> None:
     build = st.session_state.get("_ubs_grant_build")
     warnings = list(exercised_this_year(hh).warnings)
     warnings += list(build.warnings) if build is not None else []
-    for warning in warnings + history_warnings(hh):
+    for warning in dict.fromkeys(warnings + history_warnings(hh)):
         st.warning(warning)
 
 
@@ -88,7 +108,7 @@ def ytd_with_exercised(ytd: YTDSnapshot | None, hh: Household) -> YTDSnapshot | 
     """A copy of *ytd* carrying this year's UBS per-grant data (replacing any
     FinExtract per-grant data); *ytd* itself is untouched. A snapshot of
     another tax year than ``hh.base_year`` is returned as it is."""
-    if ytd is None or ytd.tax_year != hh.base_year:
+    if ytd is None or ytd.tax_year != hh.base_year or not hh.grants_from_ubs_holdings:
         return ytd
     try:
         orders = load_ubs_orders()

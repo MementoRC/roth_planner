@@ -59,6 +59,8 @@ class UbsHoldings:
     grants: tuple[UbsHoldingsGrant, ...] = ()
     as_of: date | None = None
     warnings: tuple[str, ...] = ()
+    statuses: tuple[str, ...] = ()  # distinct Status values seen, in file order
+    award_types: tuple[str, ...] = ()  # distinct Type values seen, in file order
 
 
 def as_of_from_filename(name: str) -> date | None:
@@ -169,4 +171,10 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
         warnings.append("The Stock Options block of the UBS holdings file has no grant rows.")
     if as_of is None:
         warnings.append("The holdings as-of date is unknown (file name has no date).")
-    return UbsHoldings(grants=tuple(grants), as_of=as_of, warnings=tuple(warnings))
+    return UbsHoldings(
+        grants=tuple(grants),
+        as_of=as_of,
+        warnings=tuple(warnings),
+        statuses=tuple(dict.fromkeys(g.status for g in grants)),
+        award_types=tuple(dict.fromkeys(g.award_type for g in grants)),
+    )

@@ -277,6 +277,11 @@ class Household:
     # (see effective_schedule() / option_income() below).
     exercise_schedule: ExerciseSchedule | None = None
 
+    # True only when ``grants`` came from the UBS holdings import, so their
+    # shares are start-of-year counts and the exercised-this-year netting is
+    # valid. Any other grants are net of past exercises already.
+    grants_from_ubs_holdings: bool = False
+
     # FRA (Full Retirement Age for SS benefit calculation)
     your_fra_age: int = 67  # 67 for 1960+ cohort; 66 or 66+N/12 for earlier cohorts
     spouse_fra_age: int = 67  # 67 for 1960+ cohort; 66 or 66+N/12 for earlier cohorts

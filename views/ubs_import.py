@@ -17,7 +17,7 @@ import streamlit as st
 
 from engine.store import CorruptDocumentError
 from engine.ubs_activity_csv import KIND_HISTORY, KIND_HOLDINGS
-from engine.ubs_grants import EXPIRY_LABEL, STRIKE_UNKNOWN, UbsGrantBuild
+from engine.ubs_grants import EXPIRY_LABEL, STRIKE_UNKNOWN, VESTED_CAPTION, UbsGrantBuild
 from engine.ubs_history_csv import parse_ubs_history_text
 from engine.ubs_holdings_csv import as_of_from_filename, parse_ubs_holdings_text
 from engine.ubs_holdings_store import (
@@ -128,7 +128,8 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
     as_of = build.as_of.isoformat() if build.as_of else "unknown"
     container.caption(
         f"Holdings as of {as_of}. Start of {base_year} = Outstanding + shares exercised in "
-        f"{base_year} (from your per-order CSVs). Grants are held for the household."
+        f"{base_year} (from your per-order CSVs). Grants are held for the household. "
+        f"{VESTED_CAPTION}"
     )
     for row in (r for r in build.rows if r.strike_source == STRIKE_UNKNOWN):
         _render_strike_editor(container, row.grant_id)

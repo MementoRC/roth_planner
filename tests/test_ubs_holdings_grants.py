@@ -18,7 +18,7 @@ from engine.ubs_activity_csv import (
     classify_ubs_csv_text,
     load_ubs_activity_folder,
 )
-from engine.ubs_grants import build_ubs_grants
+from engine.ubs_grants import VESTED_CAPTION, build_ubs_grants
 from engine.ubs_history_csv import cross_check_history, parse_ubs_history_text
 from engine.ubs_holdings_csv import (
     UbsHoldings,
@@ -45,7 +45,7 @@ HEADER = (
 
 
 def _row(gid: str, issued: str, granted: str, outstanding: str, kind: str = "NQO") -> str:
-    return f'"{gid}","{issued}","{kind}","Active","{granted}","{outstanding}","1.00","1.00",""'
+    return f'"{gid}","{issued}","{kind}","Vested","{granted}","{outstanding}","1.00","1.00",""'
 
 
 HOLDINGS_TEXT = "\n".join(
@@ -305,7 +305,7 @@ def test_history_store_roundtrip() -> None:
 ORDER_TEXT = "\n".join(
     [
         '"ACTIVITY"',
-        '"Reference Number","Source","Entry Date","Execution Date","Quantity","Order Type",'
+        '"Reference Number","Source","Entry Date (m/d/yyyy)","Execution Date (m/d/yyyy)","Quantity","Order Type",'
         '"Transaction Type","Limit Price","Execution Price","Entered Through","Proceeds Method",'
         '"Funds Available Date","Total Shares Delivered"',
         '"General Info",,,,,,,,,,,,',
@@ -324,6 +324,13 @@ def test_classify_and_folder_loader_route_history_and_holdings(tmp_path) -> None
     assert classify_ubs_csv_text(HOLDINGS_TEXT) == "holdings"
     assert classify_ubs_csv_text(HISTORY_TEXT) == "history"
     assert classify_ubs_csv_text(ORDER_TEXT) == "order"
+    # An added "Filtered by" line never makes a per-order file a history file,
+    # and both of them carry the "ACTIVITY" title.
+    filtered = ORDER_TEXT.replace('"ACTIVITY"', '"ACTIVITY"\n"Filtered by - Entry Date"', 1)
+    assert classify_ubs_csv_text(filtered) == "order"
+    assert ORDER_TEXT.startswith('"ACTIVITY"')
+    assert HISTORY_TEXT.startswith('"ACTIVITY"')
+    assert classify_ubs_csv_text('\ufeff"HOLDINGS"\n"x"') == "holdings"
     (tmp_path / "UBS_Activity_12_26_2026.csv").write_text(HISTORY_TEXT)
     holdings_file = tmp_path / "UBS_Holdings_12_26_2026.csv"
     holdings_file.write_text("\ufeff" + HOLDINGS_TEXT, encoding="utf-8")
@@ -369,3 +376,210 @@ def test_sync_paths_do_not_pass_grant_strikes_to_finextract_ingest(path: str) ->
     source = (Path(__file__).resolve().parent.parent / path).read_text()
     assert "record_snapshot_candidates(store, outcome.snap, strikes" not in source
     assert "apply_snapshot_overwrite(base, snap, strikes)" not in source
+
+
+# --- post-as-of lots, as-of unknown ------------------------------------------
+
+
+def _start(build, gid: str) -> int:
+    return next(r for r in build.rows if r.grant_id == gid).start_shares
+
+
+def test_post_as_of_lot_does_not_add_to_start_shares_and_netting_stays_correct() -> None:
+    early = _order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 100))
+    late = _order("R2", date(2026, 12, 30), date(2026, 12, 30), _lot("N-100", 50.0, 40))
+    build = build_ubs_grants(_holdings(), [early, late], {}, BASE_YEAR)
+    assert _start(build, "N-100") == 600 + 100  # only the pre-as-of lot is out of Outstanding
+    assert sum("after the holdings as-of date" in w for w in build.warnings) == 1
+    hh = Household(base_year=BASE_YEAR, grants=list(build.grants), stock_price_now=100.0)
+    exercised = ubs_grant_exercises([early, late], hh.grants, BASE_YEAR)
+    schedule = household_with_exercised(hh, exercised).effective_schedule()
+    assert schedule.shares("N-100", 2027) == 600 - 40  # Outstanding minus the post-as-of lot
+
+
+def test_same_day_lot_counts_as_already_in_outstanding() -> None:
+    same_day = _order("R1", date(2026, 12, 26), date(2026, 12, 26), _lot("N-100", 50.0, 100))
+    build = build_ubs_grants(_holdings(), [same_day], {}, BASE_YEAR)
+    assert _start(build, "N-100") == 700
+    assert not any("after the holdings as-of date" in w for w in build.warnings)
+
+
+def test_unknown_as_of_warns_once_and_counts_every_base_year_lot() -> None:
+    holdings = UbsHoldings(_holdings().grants, None)
+    orders = [
+        _order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 100)),
+        _order("R2", date(2026, 12, 30), date(2026, 12, 30), _lot("N-100", 50.0, 40)),
+    ]
+    build = build_ubs_grants(holdings, orders, {}, BASE_YEAR)
+    assert _start(build, "N-100") == 740
+    assert sum("UNVERIFIED" in w for w in build.warnings) == 1
+
+
+def test_unmatched_lot_warning_is_deduplicated() -> None:
+    orders = [
+        _order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("ZZZ999", 5.0, 10)),
+        _order("R2", date(2026, 6, 1), date(2026, 6, 1), _lot("ZZZ999", 5.0, 10)),
+    ]
+    build = build_ubs_grants(_holdings(), orders, {}, BASE_YEAR)
+    assert sum("ZZZ999" in w for w in build.warnings) == 1
+
+
+# --- type, status, expiry ------------------------------------------------------
+
+
+def test_parser_records_the_status_and_type_values_seen() -> None:
+    parsed = _holdings()
+    assert parsed.statuses == ("Vested",)
+    assert parsed.award_types == ("NQO",)
+
+
+def _with_row(gid: str, issued: str, kind: str, status: str) -> UbsHoldings:
+    row = f'"{gid}","{issued}","{kind}","{status}","100.00","100.00","1.00","1.00",""'
+    text = "\n".join(['"HOLDINGS"', '"Stock Options"', HEADER, row])
+    return parse_ubs_holdings_text(text, date(2026, 12, 26))
+
+
+def test_non_nqo_type_and_unexercisable_status_each_warn_once() -> None:
+    holdings = _with_row("X-9", "1/2/2020", "ISO", "Unvested")
+    build = build_ubs_grants(holdings, [], {"X-9": 5.0}, BASE_YEAR)
+    assert sum("'ISO' is not a recognised non-qualified" in w for w in build.warnings) == 1
+    assert sum("'Unvested' is not a recognised vested" in w for w in build.warnings) == 1
+    assert len(build.grants) == 1  # warned about, not dropped
+
+
+def test_recognised_type_and_status_do_not_warn() -> None:
+    holdings = _with_row("X-9", "1/2/2020", "Non-Qualified Option", "Vested/Exercisable")
+    build = build_ubs_grants(holdings, [], {"X-9": 5.0}, BASE_YEAR)
+    assert build.warnings == ()
+
+
+def test_grant_expired_before_the_base_year_is_dropped_with_a_warning() -> None:
+    old = _with_row("OLD-1", "1/2/2010", "NQO", "Vested")  # expiry 2020
+    build = build_ubs_grants(old, [], {"OLD-1": 5.0}, BASE_YEAR)
+    assert build.rows == ()
+    assert any("OLD-1" in w and "expired in 2020" in w for w in build.warnings)
+
+
+def test_grants_table_carries_the_vested_assumption_caption() -> None:
+    import inspect
+
+    from views.ubs_import import render_ubs_grants_table
+
+    assert VESTED_CAPTION == "Outstanding is assumed vested and exercisable."
+    assert "VESTED_CAPTION" in inspect.getsource(render_ubs_grants_table)
+
+
+# --- strikes ---------------------------------------------------------------------
+
+
+def test_saved_strike_disagreeing_with_a_lot_warns_and_the_lot_wins() -> None:
+    orders = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 10))]
+    build = build_ubs_grants(_holdings(), orders, {"N-100": 99.0}, BASE_YEAR)
+    row = next(r for r in build.rows if r.grant_id == "N-100")
+    assert (row.strike, row.strike_source) == (50.0, "lots")
+    assert sum("saved strike 99" in w for w in build.warnings) == 1
+
+
+def test_lots_with_different_strikes_warn_and_the_latest_wins() -> None:
+    orders = [
+        _order("R1", date(2025, 5, 1), date(2025, 5, 1), _lot("N-100", 40.0, 10)),
+        _order("R2", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 10)),
+    ]
+    build = build_ubs_grants(_holdings(), orders, {}, BASE_YEAR)
+    assert next(r for r in build.rows if r.grant_id == "N-100").strike == 50.0
+    assert sum("different strikes" in w for w in build.warnings) == 1
+
+
+def test_grant_without_a_strike_is_absent_from_option_income_and_income_control() -> None:
+    from engine.income_control import build_income_control
+    from engine.scenario_types import ConversionPlan
+
+    orders = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 400))]
+    build = build_ubs_grants(_holdings(), orders, {}, BASE_YEAR)  # N-200 has no strike
+    assert "N-200" in {r.grant_id for r in build.rows}
+    assert "N-200" not in {g.grant_id for g in build.grants}
+    hh = Household(base_year=BASE_YEAR, grants=list(build.grants), stock_price_now=100.0)
+    only = Household(
+        base_year=BASE_YEAR,
+        grants=[g for g in build.grants if g.grant_id == "N-100"],
+        stock_price_now=100.0,
+    )
+    assert hh.option_income(2027) == only.option_income(2027)
+    n200_expiry = 2029  # issued 2019
+    assert hh.option_income(n200_expiry) == 0.0
+    control = build_income_control(hh, ConversionPlan(), plan_label="p")
+    forced = {row.year: row.forced_exercise for row in control.years}
+    assert forced[n200_expiry] == 0.0
+
+
+# --- no-holdings fallback, review suppression, provenance -----------------------------
+
+
+def _patch_exercised(monkeypatch: pytest.MonkeyPatch, orders: list[UbsActivityOrder]) -> None:
+    import streamlit as st
+
+    from views import _exercised
+
+    monkeypatch.setattr(st, "session_state", {})
+    monkeypatch.setattr(_exercised, "load_ubs_orders", lambda: list(orders))
+    monkeypatch.setattr(_exercised, "ubs_orders_fingerprint", lambda: "p")
+
+
+def test_without_a_holdings_import_nothing_is_netted_and_the_notice_shows(monkeypatch) -> None:
+    from views import _exercised
+
+    orders = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 400))]
+    _patch_exercised(monkeypatch, orders)
+    from models.grants import StockGrant
+
+    hh = Household(
+        base_year=BASE_YEAR,
+        grants=[StockGrant(2017, 50.0, 600, 2027, "N-100")],
+        stock_price_now=100.0,
+    )
+    assert _exercised.exercised_this_year(hh).is_empty()
+    assert _exercised.holdings_missing_notice(hh) == (
+        "Import your UBS holdings CSV so this year's exercises are counted correctly."
+    )
+    assert _exercised.effective_household(hh).effective_schedule().shares("N-100", 2027) == 600
+    # The notice only shows when there are exercises this year.
+    _patch_exercised(monkeypatch, [])
+    assert _exercised.holdings_missing_notice(hh) is None
+
+
+def test_with_a_holdings_import_the_exercises_are_netted(monkeypatch) -> None:
+    from views import _exercised
+
+    orders = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 400))]
+    _patch_exercised(monkeypatch, orders)
+    build = build_ubs_grants(_holdings(), orders, {}, BASE_YEAR)
+    hh = Household(
+        base_year=BASE_YEAR,
+        grants=list(build.grants),
+        grants_from_ubs_holdings=True,
+        stock_price_now=100.0,
+    )
+    assert _exercised.exercised_this_year(hh).shares_by_grant == {"N-100": 400}
+    assert _exercised.holdings_missing_notice(hh) is None
+    assert _exercised.effective_household(hh).effective_schedule().shares("N-100", 2027) == 600
+
+
+def test_grants_review_is_suppressed_only_when_holdings_supply_the_grants() -> None:
+    from engine.ubs_grants import without_grants_review
+
+    build = build_ubs_grants(_holdings(), [], {"N-100": 1.0}, BASE_YEAR)
+    assert without_grants_review({"grants", "your_ira"}, build) == {"your_ira"}
+    assert without_grants_review({"grants", "your_ira"}, None) == {"grants", "your_ira"}
+
+
+def test_holdings_grants_are_sourced_so_data_status_is_ok() -> None:
+    from engine.data_status import compute_data_completeness
+    from engine.ubs_grants import sourced_grants
+    from models.sourced import SourcedList
+
+    build = build_ubs_grants(_holdings(), [], {"N-100": 1.0, "N-200": 1.0}, BASE_YEAR)
+    hh = Household(base_year=BASE_YEAR, grants=sourced_grants(build))
+    assert isinstance(hh.grants, SourcedList)
+    assert hh.grants.prov[0].detail == "UBS holdings CSV (as of 2026-12-26)"
+    result = compute_data_completeness(hh, [GRANTS_KEY], set(), now=datetime(2026, 12, 27))
+    assert result.issues == ()

@@ -355,6 +355,7 @@ from engine.data_sources.snapshot_ingest import (  # noqa: E402
 )
 from engine.exercise_schedule_store import load_exercise_schedule  # noqa: E402
 from engine.store import CorruptDocumentError  # noqa: E402
+from engine.ubs_grants import sourced_grants, without_grants_review  # noqa: E402
 from engine.ubs_holdings_store import load_ubs_grant_build  # noqa: E402
 from models.household import (  # noqa: E402
     GrowthProfile,
@@ -412,7 +413,10 @@ def _current_pending_review() -> set[str]:
         return published
     if committed_json is not None:
         apply_committed(base, committed_json)
-    return set(resolve(base, store, choices).pending_review)
+    return without_grants_review(
+        resolve(base, store, choices).pending_review,
+        st.session_state.get("_ubs_grant_build"),
+    )
 
 
 def _render_pending_badge(pending: set[str]) -> None:
@@ -708,8 +712,14 @@ def get_household() -> Household:
         st.error(f"UBS option grants could not be loaded: {exc}")
         ubs_build = None
     if ubs_build is not None:
-        hh.grants = list(ubs_build.grants)
+        hh.grants = sourced_grants(ubs_build)
+        # Only these grants are start-of-year counts, so only they are netted.
+        hh.grants_from_ubs_holdings = True
         st.session_state["_ubs_grant_build"] = ubs_build
+        # A bundle grants candidate must not read as pending beside them.
+        st.session_state["_pending_review"] = without_grants_review(
+            st.session_state.get("_pending_review") or (), ubs_build
+        )
 
     hh.exercise_schedule = load_exercise_schedule()
 
