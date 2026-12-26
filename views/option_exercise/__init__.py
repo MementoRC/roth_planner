@@ -106,6 +106,10 @@ def _render_tabs(hh: Household) -> None:
             hh, years, explicit_schedule, explicit_price_years
         )
         norm = render_grid_partial(hh, years, schedule)
+        if exercised_this_year(hh).shares_by_grant:
+            st.caption(
+                "Shares you've already exercised this year are filled in from your UBS import."
+            )
         render_validate_save_partial(hh, norm, price_by_year, effective_base, effective_growth)
     with tab2:
         render_review_partial(hh, years, norm, price_by_year, exercised_this_year(hh))

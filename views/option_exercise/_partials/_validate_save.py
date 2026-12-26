@@ -47,6 +47,8 @@ def render_validate_save_partial(
                 price_by_year,
                 lambda year: project_price(effective_base, hh.base_year, effective_growth, year),
             )
+            # Intended: the grid was seeded net of this year's UBS exercises, so
+            # the saved schedule carries them (base cell raised, later cells cut).
             schedule_to_save = replace(current_schedule, price_by_year=persisted_prices)
             # Resolved via the parent module attribute (not a direct import) so
             # ``monkeypatch.setattr(views.option_exercise, "save_exercise_schedule", ...)``

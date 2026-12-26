@@ -21,7 +21,7 @@ from dataclasses import asdict
 from datetime import date
 from typing import Any
 
-from engine.store import CorruptDocumentError, CorruptStoreError, get_store
+from engine.store import SINGLE_KEY, CorruptDocumentError, CorruptStoreError, get_store
 from engine.store.namespaces import UBS_ACTIVITY
 from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
 
@@ -126,6 +126,14 @@ def save_ubs_orders(orders: Sequence[UbsActivityOrder]) -> None:
     """
     load_ubs_orders()
     get_store().put(UBS_ACTIVITY, [order_to_dict(o) for o in orders])
+
+
+def ubs_orders_fingerprint() -> str | None:
+    """The saved orders' raw payload (``None`` when nothing is saved): a cheap
+    stand-in for their content, so callers can tell whether the orders changed
+    without parsing them."""
+    row = get_store().backend.get(UBS_ACTIVITY, SINGLE_KEY)
+    return None if row is None else row.payload
 
 
 def load_ubs_orders() -> list[UbsActivityOrder]:

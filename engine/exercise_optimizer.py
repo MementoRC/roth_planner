@@ -223,6 +223,7 @@ def _top_up_to_floor(
     remaining: dict[str, int],
     committed: dict[int, float],
     exercised_shares: Mapping[str, int] | None = None,
+    unattributed: float = 0.0,
 ) -> None:
     """Raise ``year``'s scheduled option income to at least ``floor`` -- income
     already realized this year, which a year-total schedule must contain.
@@ -276,6 +277,9 @@ def _top_up_to_floor(
             if g.key() in attributed_keys
         )
         target = placed + max(floor - attributed, 0.0)
+    # ``committed`` already holds the unattributed dollars (seeded by the
+    # caller), so the target must too or the spread would come up short.
+    target += unattributed
     for grant in sorted(grants, key=lambda g: g.expiry_year):
         _add(grant, target - committed[year])
 
@@ -290,6 +294,7 @@ def _build_candidate_schedule(
     option_income_floor: float = 0.0,
     floor_by_grant: Mapping[str, float] | None = None,
     exercised_shares: Mapping[str, int] | None = None,
+    unattributed_dollars: float = 0.0,
 ) -> tuple[ExerciseSchedule, list[int]]:
     """Spread each grant's exercises across [base_year, expiry] filling to each
     year's ordinary-income room, then FORCE all remaining shares into the grant's
@@ -307,6 +312,9 @@ def _build_candidate_schedule(
     ``exercised_shares`` (grant key -> shares already exercised this year, from
     the UBS import) are placed in the base year exactly, which is how they leave
     ``remaining`` for the later years and the expiry deadline.
+    ``unattributed_dollars``: exercised income no grant could be matched to. It
+    is base-year option income (the household's base ordinary income excludes
+    it), so it is committed in the base year before any room is filled.
     """
     schedule = ExerciseSchedule()
     over_ceiling_years: list[int] = []
@@ -323,6 +331,8 @@ def _build_candidate_schedule(
 
     for year in range(base_year, last_year + 1):
         committed.setdefault(year, 0.0)
+        if year == base_year:
+            committed[year] += max(unattributed_dollars, 0.0)
         for grant in sorted(grants, key=lambda g: g.expiry_year):
             rem = remaining[grant.key()]
             if rem <= 0 or year < base_year or year > grant.expiry_year:
@@ -377,6 +387,7 @@ def _build_candidate_schedule(
                 remaining,
                 committed,
                 exercised_shares,
+                max(unattributed_dollars, 0.0),
             )
 
     return schedule, over_ceiling_years
@@ -623,7 +634,8 @@ def optimize_exercises(
     # (ExerciseSchedule.unattributed_dollars), so they come out of the ytd
     # figure here -- toggle on never counts them twice.
     ytd_floor = ytd.nqo_exercise_ytd if ytd is not None else 0.0
-    option_floor = max(ytd_floor - realized.unattributed_dollars, realized.total_dollars)
+    # Clamped: an underwater lot can carry a negative bargain element.
+    option_floor = max(ytd_floor - realized.unattributed_dollars, realized.total_dollars, 0.0)
     floor_by_grant: dict[str, float] = {}
     exercised_shares: dict[str, int] = {}
     for g in aggregate_by_key(hh.grants):
@@ -659,6 +671,7 @@ def optimize_exercises(
             option_income_floor=option_floor,
             floor_by_grant=floor_by_grant,
             exercised_shares=exercised_shares,
+            unattributed_dollars=realized.unattributed_dollars,
         )
         magi_fn = None
         if strategy in _MAGI_STRATEGIES:

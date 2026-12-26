@@ -18,7 +18,12 @@ from engine.option_exercise_attribution import (
     household_with_exercised,
     ubs_grant_exercises,
 )
-from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+from engine.store import CorruptStoreError
+from engine.ubs_activity_store import (
+    UbsActivityStoreError,
+    load_ubs_orders,
+    ubs_orders_fingerprint,
+)
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 
@@ -30,17 +35,19 @@ def exercised_this_year(hh: Household) -> GrantExercises:
     this year's actuals" toggle (owner decision D1). Unreadable stored orders
     give no data plus a warning -- never a crash.
 
-    Memoized in session state, keyed on the stored orders' content, the base
-    year and the grants, so the several views of one rerun match the lots once.
+    Memoized in session state, keyed on the stored orders' raw payload, the
+    base year and the grants, so the several views of one rerun neither parse
+    the orders nor match the lots more than once.
     """
     try:
+        fingerprint = ubs_orders_fingerprint()
+        key = (hh.base_year, repr(hh.grants), fingerprint)
+        cached = st.session_state.get(_CACHE_KEY)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         orders = load_ubs_orders()
-    except UbsActivityStoreError as exc:
+    except (UbsActivityStoreError, CorruptStoreError) as exc:
         return GrantExercises(warnings=(str(exc),))
-    key = (hh.base_year, repr(hh.grants), repr(orders))
-    cached = st.session_state.get(_CACHE_KEY)
-    if cached is not None and cached[0] == key:
-        return cached[1]
     result = ubs_grant_exercises(orders, hh.grants, hh.base_year)
     st.session_state[_CACHE_KEY] = (key, result)
     return result

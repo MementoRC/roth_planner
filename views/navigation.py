@@ -116,11 +116,29 @@ def route_target(page_id: str) -> Callable[..., None]:
     return getattr(importlib.import_module(module_path), attr)
 
 
+# Pages that project the household forward. Only these get the effective
+# household (option schedule net of this year's exercises, owner decision D1);
+# data, profile, import, backup and review pages edit and save the RAW one.
+NETTED_PAGES: frozenset[str] = frozenset(
+    {
+        "room",
+        "overview",
+        "conversions",
+        "control",
+        "options",
+        "sweet",
+        "rmd",
+        "aca",
+        "location",
+        "compare",
+    }
+)
+
+
 def render_routed_page(page_id: str, hh: Household) -> None:
-    """Render *page_id* with the effective household: every page (Planner,
-    Dashboard, Sweet Spot, ...) projects with an option schedule net of the
-    options already exercised this year (owner decision D1)."""
-    route_target(page_id)(effective_household(hh))
+    """Render *page_id*: projection pages (``NETTED_PAGES``) get the effective
+    household, every other page the raw one."""
+    route_target(page_id)(effective_household(hh) if page_id in NETTED_PAGES else hh)
 
 
 def resolve_page(value: object) -> str:

@@ -220,6 +220,97 @@ def test_over_exercise_warns_and_caps() -> None:
     assert hh.effective_schedule().shares_by_grant_year == {A: {TAX_YEAR: 1000}}
 
 
+# --- candidate ceiling, floor clamp ----------------------------------------
+
+
+def _base_year_shares(unattributed: float) -> int:
+    schedule, _ = exercise_optimizer._build_candidate_schedule(
+        [GRANT_LATE],
+        TAX_YEAR,
+        dict.fromkeys(range(TAX_YEAR, 2031), 10_000.0),  # room for 100 sh at $100 spread
+        {},
+        lambda _year: PRICE,
+        unattributed_dollars=unattributed,
+    )
+    return schedule.shares(A, TAX_YEAR)
+
+
+def test_unattributed_income_uses_up_base_year_ceiling_room() -> None:
+    assert _base_year_shares(0.0) == 100
+    assert _base_year_shares(10_000.0) == 0
+    assert _base_year_shares(4_000.0) == 60
+
+
+def test_optimizer_passes_unattributed_dollars_to_every_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[float] = []
+    real = exercise_optimizer._build_candidate_schedule
+
+    def spy(*args: object, **kwargs: float) -> object:
+        seen.append(float(kwargs["unattributed_dollars"]))
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(exercise_optimizer, "_build_candidate_schedule", spy)
+    optimize_exercises(_hh(GRANT_LATE), exercised=GrantExercises(unattributed_dollars=7_000.0))
+    assert set(seen) == {7_000.0}
+
+
+def test_negative_exercised_dollars_never_make_a_negative_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    floors: list[float] = []
+    real = exercise_optimizer._build_candidate_schedule
+
+    def spy(*args: object, **kwargs: float) -> object:
+        floors.append(float(kwargs["option_income_floor"]))
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(exercise_optimizer, "_build_candidate_schedule", spy)
+    underwater = GrantExercises({A: -500.0}, {A: 10})
+    optimize_exercises(_hh(GRANT_LATE), ytd=None, exercised=underwater)
+    assert floors
+    assert min(floors) == 0.0
+
+
+# --- raw household for data pages, cached orders ---------------------------
+
+
+def test_data_pages_get_the_raw_household(monkeypatch: pytest.MonkeyPatch, session: dict) -> None:
+    _store(monkeypatch, _order("R1", date(TAX_YEAR, 5, 1), _lot(A, 2019, 100.0, 400)))
+    for page_id in navigation.ROUTES:
+        seen: list[Household] = []
+        monkeypatch.setattr(navigation, "route_target", lambda _page, seen=seen: seen.append)
+        raw = _hh(GRANT_LATE)
+        navigation.render_routed_page(page_id, raw)
+        netted = seen[0] is not raw
+        assert netted == (page_id in navigation.NETTED_PAGES), page_id
+    for page_id in ("income", "household", "assumptions", "holdings", "import", "review", "backup"):
+        assert page_id not in navigation.NETTED_PAGES
+    for page_id in ("room", "overview", "conversions", "control", "options", "sweet", "rmd"):
+        assert page_id in navigation.NETTED_PAGES
+
+
+def test_orders_are_not_reparsed_while_the_store_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch, session: dict
+) -> None:
+    loads: list[int] = []
+
+    def loader() -> list[object]:
+        loads.append(1)
+        return [_order("R1", date(TAX_YEAR, 5, 1), _lot(A, 2019, 100.0, 400))]
+
+    monkeypatch.setattr(_exercised, "load_ubs_orders", loader)
+    monkeypatch.setattr(_exercised, "ubs_orders_fingerprint", lambda: "payload-1")
+    hh = _hh(GRANT_LATE)
+    first = _exercised.exercised_this_year(hh)
+    assert _exercised.exercised_this_year(hh) is first
+    assert loads == [1]
+    monkeypatch.setattr(_exercised, "ubs_orders_fingerprint", lambda: "payload-2")
+    _exercised.exercised_this_year(hh)
+    assert loads == [1, 1]
+
+
 # --- FinExtract legacy path ------------------------------------------------
 
 
