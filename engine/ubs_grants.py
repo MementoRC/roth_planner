@@ -42,7 +42,9 @@ STRIKE_UNKNOWN = "unknown"
 
 # Normalized (upper-case alphanumerics) Status values read as exercisable, and
 # Type prefixes read as non-qualified options. Anything else is warned about.
-EXERCISABLE_STATUSES = frozenset({"VESTED", "EXERCISABLE", "VESTEDEXERCISABLE", "FULLYVESTED"})
+EXERCISABLE_STATUSES = frozenset(
+    {"VESTED", "EXERCISABLE", "VESTEDEXERCISABLE", "FULLYVESTED", "ACCEPTED"}
+)
 NQO_TYPE_PREFIXES = ("NQ", "NONQUAL", "NONSTAT")
 
 NO_HOLDINGS_WARNING = "Import your UBS holdings CSV so this year's exercises are counted correctly."

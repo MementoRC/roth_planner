@@ -453,6 +453,12 @@ def test_recognised_type_and_status_do_not_warn() -> None:
     assert build.warnings == ()
 
 
+def test_accepted_nqo_grant_produces_no_status_or_type_warning() -> None:
+    holdings = _with_row("X-9", "1/2/2020", "NQO", "Accepted")
+    build = build_ubs_grants(holdings, [], {"X-9": 5.0}, BASE_YEAR)
+    assert build.warnings == ()
+
+
 def test_grant_expired_before_the_base_year_is_dropped_with_a_warning() -> None:
     old = _with_row("OLD-1", "1/2/2010", "NQO", "Vested")  # expiry 2020
     build = build_ubs_grants(old, [], {"OLD-1": 5.0}, BASE_YEAR)
