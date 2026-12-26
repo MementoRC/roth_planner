@@ -3,6 +3,9 @@
 The per-grant data is transient (not saved with the YTD snapshot), so it is
 rebuilt from the stored UBS orders whenever a view needs it -- which covers
 every way the snapshot reaches session state (reload, sync, upload, edit).
+
+The tax year is always ``hh.base_year``: that is the year the engine applies
+the result to, so a snapshot of another year is never consulted for it.
 """
 
 from __future__ import annotations
@@ -12,32 +15,56 @@ import streamlit as st
 from engine.option_exercise_attribution import (
     GrantExercises,
     apply_ubs_grant_exercises,
+    household_with_exercised,
     ubs_grant_exercises,
 )
 from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 
+_CACHE_KEY = "_exercised_this_year_cache"
+
 
 def exercised_this_year(hh: Household) -> GrantExercises:
-    """Per-grant exercises in the YTD snapshot's tax year (``hh.base_year``
-    without a snapshot), independent of the "Include this year's actuals"
-    toggle (owner decision D1). Unreadable stored orders give no data plus a
-    warning -- never a crash."""
-    ytd = st.session_state.get("ytd_snapshot")
-    tax_year = ytd.tax_year if ytd is not None else hh.base_year
+    """Per-grant exercises in ``hh.base_year``, independent of the "Include
+    this year's actuals" toggle (owner decision D1). Unreadable stored orders
+    give no data plus a warning -- never a crash.
+
+    Memoized in session state, keyed on the stored orders' content, the base
+    year and the grants, so the several views of one rerun match the lots once.
+    """
     try:
         orders = load_ubs_orders()
     except UbsActivityStoreError as exc:
         return GrantExercises(warnings=(str(exc),))
-    return ubs_grant_exercises(orders, hh.grants, tax_year)
+    key = (hh.base_year, repr(hh.grants), repr(orders))
+    cached = st.session_state.get(_CACHE_KEY)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    result = ubs_grant_exercises(orders, hh.grants, hh.base_year)
+    st.session_state[_CACHE_KEY] = (key, result)
+    return result
+
+
+def show_exercise_warnings(hh: Household) -> None:
+    """Show the UBS lot-matching warnings (unmatched, ambiguous, over-exercised)."""
+    for warning in exercised_this_year(hh).warnings:
+        st.warning(warning)
+
+
+def effective_household(hh: Household) -> Household:
+    """THE household every page projects with: its option schedule (default or
+    saved) is net of the options already exercised this year (owner decision
+    D1), whatever the "Include this year's actuals" toggle says."""
+    return household_with_exercised(hh, exercised_this_year(hh))
 
 
 def ytd_with_exercised(ytd: YTDSnapshot | None, hh: Household) -> YTDSnapshot | None:
     """A copy of *ytd* carrying this year's UBS per-grant data (replacing any
-    FinExtract per-grant data); *ytd* itself is untouched."""
-    if ytd is None:
-        return None
+    FinExtract per-grant data); *ytd* itself is untouched. A snapshot of
+    another tax year than ``hh.base_year`` is returned as it is."""
+    if ytd is None or ytd.tax_year != hh.base_year:
+        return ytd
     try:
         orders = load_ubs_orders()
     except UbsActivityStoreError:

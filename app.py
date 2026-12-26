@@ -308,7 +308,7 @@ if _pdf_records:
 st.sidebar.title("🎯 Roth Planner")
 st.sidebar.markdown("---")
 
-from views.navigation import label_of, render_sidebar_nav, route_target  # noqa: E402
+from views.navigation import label_of, render_routed_page, render_sidebar_nav  # noqa: E402
 
 page = render_sidebar_nav()
 
@@ -709,7 +709,7 @@ def _route_and_badge() -> None:
     # body halts the script; overwritten with the post-body count below.
     _render_pending_badge(set(st.session_state.get("_pending_review") or ()))
     try:
-        route_target(page)(hh)
+        render_routed_page(page, hh)
     except StoreError as exc:
         st.error(store_error_message(exc))
         # Counted as this run's banner, so the pending recompute below adds none.

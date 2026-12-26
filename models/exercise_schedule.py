@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,6 +66,15 @@ class ExerciseSchedule:
 
     shares_by_grant_year: dict[str, dict[int, int]] = field(default_factory=dict)
     price_by_year: dict[int, float] = field(default_factory=dict)
+    # Read-time netting data (never persisted, ignored by ==): set only by
+    # ``net_of_exercised``. ``actual_exercised`` maps grant key -> (shares,
+    # actual bargain dollars) already exercised in ``actual_year``;
+    # ``unattributed_dollars`` is exercised income no grant could be matched to.
+    actual_year: int | None = field(default=None, compare=False, repr=False)
+    actual_exercised: dict[str, tuple[int, float]] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+    unattributed_dollars: float = field(default=0.0, compare=False, repr=False)
 
     # -- shares --------------------------------------------------------
 
@@ -143,8 +152,66 @@ class ExerciseSchedule:
             # audit-0802 F8: clamp the lower bound too -- a negative share cell
             # (malformed/stale cache) must not fabricate negative option income.
             exercised = max(cumulative_upto - cumulative_before, 0)
+            actual = self.actual_exercised.get(key) if year == self.actual_year else None
+            if actual is not None and actual[0] > 0:
+                # Shares already exercised this year are worth what they
+                # actually paid (the bargain element), not the projection.
+                done = min(actual[0], exercised)
+                total += actual[1] * done / actual[0]
+                exercised -= done
             total += grant.per_share_spread(price) * exercised
+        if year == self.actual_year:
+            total += self.unattributed_dollars
         return total
+
+    def net_of_exercised(
+        self,
+        grants: list[StockGrant],
+        base_year: int,
+        shares: Mapping[str, int],
+        dollars: Mapping[str, float],
+        unattributed: float = 0.0,
+    ) -> ExerciseSchedule:
+        """A NEW schedule net of the shares already exercised in ``base_year``
+        (read-time only; ``self`` is not modified, so nothing on disk changes).
+
+        Per grant with exercised shares ``e`` (capped at the grant's shares):
+        the base-year cell becomes ``max(cell, e)`` -- so an exercise the user
+        already typed in is not subtracted twice -- then any total above the
+        grant's shares is removed from the latest year backwards, flooring each
+        cell at 0. Idempotent. Exercised income is valued at ``dollars``
+        (actual), plus ``unattributed`` dollars no grant could be matched to.
+        """
+        out = ExerciseSchedule(
+            {k: dict(v) for k, v in self.shares_by_grant_year.items()}, dict(self.price_by_year)
+        )
+        actual: dict[str, tuple[int, float]] = {}
+        for grant in aggregate_by_key(grants):
+            key = grant.key()
+            raw = max(shares.get(key, 0), 0)
+            done = min(raw, grant.shares)
+            if done <= 0:
+                continue
+            cells = out.shares_by_grant_year.setdefault(key, {})
+            cells[base_year] = max(cells.get(base_year, 0), done)
+            excess = sum(cells.values()) - grant.shares
+            for year in sorted(cells, reverse=True):
+                if excess <= 0:
+                    break
+                cut = min(cells[year], excess)
+                cells[year] -= cut
+                excess -= cut
+            kept = {y: n for y, n in cells.items() if n > 0}
+            if kept:
+                out.shares_by_grant_year[key] = kept
+            else:
+                del out.shares_by_grant_year[key]
+            if key in dollars:
+                actual[key] = (done, dollars[key] * done / raw)
+        out.actual_year = base_year
+        out.actual_exercised = actual
+        out.unattributed_dollars = unattributed
+        return out
 
     # -- validation (warning layer) --------------------------------------
 

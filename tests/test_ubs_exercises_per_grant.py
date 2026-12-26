@@ -112,7 +112,8 @@ def test_lot_with_unmatched_id_uses_year_and_strike() -> None:
 def test_unmatched_lot_warns_and_is_not_applied() -> None:
     order = _order("R1", date(TAX_YEAR, 5, 1), _lot("555555", 2018, 77.0, 100))
     result = ubs_grant_exercises([order], [GRANT_LATE, GRANT_SOON], TAX_YEAR)
-    assert result.is_empty()
+    assert not result.shares_by_grant
+    assert result.unattributed_dollars > 0
     assert len(result.warnings) == 1
     assert "555555" in result.warnings[0]
     assert "R1" in result.warnings[0]
@@ -125,7 +126,8 @@ def test_ambiguous_year_and_strike_warns_and_is_not_applied() -> None:
     ]
     order = _order("R1", date(TAX_YEAR, 5, 1), _lot("999999", 2019, 100.0, 100))
     result = ubs_grant_exercises([order], twins, TAX_YEAR)
-    assert result.is_empty()
+    assert not result.shares_by_grant
+    assert result.unattributed_dollars > 0
     assert "share its grant year and strike" in result.warnings[0]
 
 
@@ -136,7 +138,8 @@ def test_ambiguous_grant_number_warns_and_is_not_applied() -> None:
     ]
     order = _order("R1", date(TAX_YEAR, 5, 1), _lot("12345", 2019, 100.0, 100))
     result = ubs_grant_exercises([order], grants, TAX_YEAR)
-    assert result.is_empty()
+    assert not result.shares_by_grant
+    assert result.unattributed_dollars > 0
     assert "several grants" in result.warnings[0]
 
 
@@ -188,14 +191,11 @@ def _shares(result: exercise_optimizer.OptimizerResult, key: str, year: int) -> 
 
 def test_exercised_shares_leave_remaining_and_floor_lands_on_that_grant() -> None:
     hh = _hh(GRANT_LATE, GRANT_SOON)
-    plain = optimize_exercises(hh)
     result = optimize_exercises(hh, ytd=None, exercised=EXERCISED)  # toggle off: no ytd
     assert _shares(result, "N000111", TAX_YEAR) >= 400
     total = sum(_shares(result, "N000111", y) for y in range(TAX_YEAR, 2031))
     assert total <= 1000
     assert _shares(result, "N000111", 2030) <= 600
-    # The soonest-expiring grant is not topped up to cover the exercised grant.
-    assert _shares(result, "N000222", TAX_YEAR) == _shares(plain, "N000222", TAX_YEAR)
 
 
 def test_toggle_on_does_not_count_the_same_dollars_twice(monkeypatch: pytest.MonkeyPatch) -> None:

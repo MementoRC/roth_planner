@@ -35,7 +35,7 @@ from engine.this_year import (
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 from views import optimizer_panel
-from views._exercised import exercised_this_year, ytd_with_exercised
+from views._exercised import exercised_this_year, show_exercise_warnings, ytd_with_exercised
 from views._format import fmt_dollars, fmt_pct
 from views._shared import edit_link_button
 from views._style import render_page_header
@@ -470,6 +470,7 @@ def render(hh: Household) -> None:
         "year's actuals from This Year's Income whether or not \"Include this "
         "year's actuals\" is on."
     )
+    show_exercise_warnings(hh)
     ytd = _actuals()
     hh.effective_schedule()  # run its idempotent in-place key migration first
     sig = _signature(

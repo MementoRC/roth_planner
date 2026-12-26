@@ -14,6 +14,8 @@ from dataclasses import dataclass
 
 import streamlit as st
 
+from models.household import Household
+from views._exercised import effective_household
 from views._shared import NAV_KEY, _go_to
 from views.ytd_drafts import DRAFT_KEY, has_unsaved
 
@@ -112,6 +114,13 @@ def route_target(page_id: str) -> Callable[..., None]:
     """Import and return the render callable for *page_id*."""
     module_path, attr = ROUTES[page_id].split(":")
     return getattr(importlib.import_module(module_path), attr)
+
+
+def render_routed_page(page_id: str, hh: Household) -> None:
+    """Render *page_id* with the effective household: every page (Planner,
+    Dashboard, Sweet Spot, ...) projects with an option schedule net of the
+    options already exercised this year (owner decision D1)."""
+    route_target(page_id)(effective_household(hh))
 
 
 def resolve_page(value: object) -> str:

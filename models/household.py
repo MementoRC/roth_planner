@@ -491,9 +491,37 @@ class Household:
             # Migrate any legacy year:strike fallback keys (pre audit-0720 H10
             # expiry-year enrichment) so they keep matching self.grants.
             self.exercise_schedule.migrate_keys(self.grants)
-            return self.exercise_schedule
-        return ExerciseSchedule.default_at_expiry(
-            self.grants, self.base_year, self.stock_price_now, self.projected_stock_price
+            return self._net_of_exercised(self.exercise_schedule)
+        return self._net_of_exercised(
+            ExerciseSchedule.default_at_expiry(
+                self.grants, self.base_year, self.stock_price_now, self.projected_stock_price
+            )
+        )
+
+    def with_exercised(
+        self, shares: dict[str, int], dollars: dict[str, float], unattributed: float = 0.0
+    ) -> Household:
+        """A shallow copy that remembers the options already exercised this
+        tax year (grant key -> shares / actual dollars, plus dollars no grant
+        could be matched to), so ``effective_schedule()`` is net of them. Not a
+        dataclass field: never saved, never in ``repr``."""
+        out = copy.copy(self)
+        out.__dict__["_exercised_shares"] = dict(shares)
+        out.__dict__["_exercised_dollars"] = dict(dollars)
+        out.__dict__["_exercised_unattributed"] = float(unattributed)
+        return out
+
+    def _net_of_exercised(self, schedule: ExerciseSchedule) -> ExerciseSchedule:
+        shares = self.__dict__.get("_exercised_shares")
+        unattributed = self.__dict__.get("_exercised_unattributed", 0.0)
+        if not shares and not unattributed:
+            return schedule
+        return schedule.net_of_exercised(
+            self.grants,
+            self.base_year,
+            shares or {},
+            self.__dict__.get("_exercised_dollars") or {},
+            unattributed,
         )
 
     def option_income(self, year: int) -> float:

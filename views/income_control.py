@@ -20,7 +20,7 @@ from engine.income_control import (
 )
 from engine.room_lines import LINE_KEYS, HarvestSizing
 from models.household import Household
-from views._exercised import exercised_this_year
+from views._exercised import exercised_this_year, show_exercise_warnings
 from views._format import DOLLAR_TICKFORMAT, DOLLAR_TICKFORMATSTOPS, fmt_dollars, md_dollars
 from views._style import render_page_header
 from views.plan_source import active_plan
@@ -394,6 +394,7 @@ def _render_detail(row: IncomeControlYear, *, is_base: bool, snapshot_date: str)
 
 def render(hh: Household) -> None:
     render_page_header("control")
+    show_exercise_warnings(hh)
     plan, ytd, nii, plan_label = active_plan(hh)
     snapshot_date = ytd.snapshot_date if ytd is not None else ""
     result = build_income_control(

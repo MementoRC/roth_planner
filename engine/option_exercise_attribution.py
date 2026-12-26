@@ -16,12 +16,10 @@ was. Pure functions, no Streamlit, no I/O.
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
-from models.exercise_schedule import ExerciseSchedule
 from models.grants import StockGrant, aggregate_by_key
 from models.household import Household
 from models.ytd_income import YTDSnapshot
@@ -153,13 +151,23 @@ class GrantExercises:
     dollars_by_grant: dict[str, float] = field(default_factory=dict)
     shares_by_grant: dict[str, int] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    # Bargain dollars of lots no single grant could be matched to: base-year
+    # option income that belongs to no grant (a household-level floor).
+    unattributed_dollars: float = 0.0
 
     @property
     def total_dollars(self) -> float:
+        """Dollars attributed to grants (not the unattributed ones)."""
         return sum(self.dollars_by_grant.values())
 
+    @property
+    def all_dollars(self) -> float:
+        return self.total_dollars + self.unattributed_dollars
+
     def is_empty(self) -> bool:
-        return not self.dollars_by_grant and not self.shares_by_grant
+        return (
+            not self.dollars_by_grant and not self.shares_by_grant and not self.unattributed_dollars
+        )
 
 
 def _match_lot(
@@ -202,22 +210,32 @@ def ubs_grant_exercises(
     dollars: dict[str, float] = {}
     shares: dict[str, int] = {}
     warnings: list[str] = []
+    unattributed = 0.0
     for order in orders:
         if order.execution_date.year != tax_year:
             continue
         for lot in order.lots:
             grant, reason = _match_lot(lot, lots, known_norm)
             if grant is None:
+                unattributed += lot.bargain_element
                 warnings.append(
                     f"UBS order {order.reference_number}, grant {lot.grant_number} "
                     f"({lot.grant_date.isoformat()}, strike {lot.grant_price:g}): "
-                    f"{lot.execution_quantity:,} shares not applied to any grant -- {reason}."
+                    f"{lot.execution_quantity:,} shares not applied to any grant -- {reason}. "
+                    f"Its {lot.bargain_element:,.2f} of income still counts in {tax_year}."
                 )
                 continue
             key = grant.key()
             dollars[key] = dollars.get(key, 0.0) + lot.bargain_element
             shares[key] = shares.get(key, 0) + lot.execution_quantity
-    return GrantExercises(dollars, shares, tuple(warnings))
+    for grant in lots:
+        done = shares.get(grant.key(), 0)
+        if done > grant.shares:
+            warnings.append(
+                f"UBS exercises for grant {grant.key()} total {done:,} shares, more than the "
+                f"{grant.shares:,} shares held; only {grant.shares:,} are subtracted."
+            )
+    return GrantExercises(dollars, shares, tuple(warnings), unattributed)
 
 
 def apply_ubs_grant_exercises(
@@ -241,38 +259,15 @@ def scheduled_shares(cells: Mapping[int, int], base_year: int, exercised: int) -
 
 
 def household_with_exercised(hh: Household, exercised: GrantExercises) -> Household:
-    """*hh* with its hold-to-expiration default schedule net of the shares
-    already exercised this year (a shallow copy; *hh* itself is untouched).
-
-    Each grant that expires after the base year keeps ``shares - exercised``
-    for its expiry year, and the exercised shares sit in the base year, so
-    the income lands in the year it was realized and the expiry deadline no
-    longer forces shares that are already gone. Grants expiring in the base
-    year keep their full shares (the exercised ones are part of that lump).
-    A household with a saved schedule is returned as is: the saved grid is
-    the user's own plan.
-    """
-    if not exercised.shares_by_grant or (
-        hh.exercise_schedule is not None and not hh.exercise_schedule.is_empty()
-    ):
+    """*hh* whose ``effective_schedule()`` -- default or saved -- is net of
+    the options already exercised this year (a shallow copy; *hh* and its
+    saved schedule are untouched). See ``ExerciseSchedule.net_of_exercised``
+    for the rule. Returned as is when there is nothing exercised."""
+    if exercised.is_empty():
         return hh
-    base = hh.base_year
-    seeded = ExerciseSchedule()
-    for g in aggregate_by_key(hh.grants):
-        if g.expiry_year < base:
-            continue
-        key = g.key()
-        done = max(min(exercised.shares_by_grant.get(key, 0), g.shares), 0)
-        left = g.shares if g.expiry_year == base else g.shares - done
-        if left > 0:
-            seeded.set_shares(key, g.expiry_year, left)
-            seeded.set_price(g.expiry_year, hh.projected_stock_price(g.expiry_year))
-        if done > 0 and g.expiry_year != base:
-            seeded.set_shares(key, base, done)
-            seeded.set_price(base, hh.projected_stock_price(base))
-    out = copy.copy(hh)
-    out.exercise_schedule = seeded
-    return out
+    return hh.with_exercised(
+        exercised.shares_by_grant, exercised.dollars_by_grant, exercised.unattributed_dollars
+    )
 
 
 def exercises_from_ytd(ytd: YTDSnapshot | None) -> GrantExercises:

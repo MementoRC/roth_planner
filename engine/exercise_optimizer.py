@@ -14,7 +14,11 @@ from dataclasses import dataclass, field, replace
 
 from engine.aca import aca_ceiling_magi, is_pre_medicare_age, present_household_ages
 from engine.irmaa import irmaa_tier1_threshold
-from engine.option_exercise_attribution import GrantExercises, exercises_from_ytd
+from engine.option_exercise_attribution import (
+    GrantExercises,
+    exercises_from_ytd,
+    household_with_exercised,
+)
 from engine.scenario import run_no_conversion, run_scenario
 from engine.scenario_autofill import (
     auto_fill_12,
@@ -601,6 +605,10 @@ def optimize_exercises(
         raise ValueError(f"discount_rate must be greater than -1, got {discount_rate}")
     if ceilings is None:
         ceilings = DEFAULT_CEILINGS
+    realized = exercised if exercised is not None else exercises_from_ytd(ytd)
+    # Every schedule (candidates and the "current" baseline alike) is read net
+    # of what was already exercised this year, so they compare like with like.
+    hh = household_with_exercised(hh, realized)
     base = _base_projection_detail(hh, end_age=end_age, ytd=ytd, net_inv_income=net_inv_income)
     cpi = hh.cpi_assumption
     # Redesign PR 4a: option income already realized this year is a floor on
@@ -611,9 +619,11 @@ def optimize_exercises(
     # year and leave the remaining shares whether or not ``ytd`` is passed;
     # the floor is the larger of the two, so the same dollars are never added
     # twice when both describe them.
-    realized = exercised if exercised is not None else exercises_from_ytd(ytd)
+    # Dollars of lots no grant matched are added by the schedule itself
+    # (ExerciseSchedule.unattributed_dollars), so they come out of the ytd
+    # figure here -- toggle on never counts them twice.
     ytd_floor = ytd.nqo_exercise_ytd if ytd is not None else 0.0
-    option_floor = max(ytd_floor, realized.total_dollars)
+    option_floor = max(ytd_floor - realized.unattributed_dollars, realized.total_dollars)
     floor_by_grant: dict[str, float] = {}
     exercised_shares: dict[str, int] = {}
     for g in aggregate_by_key(hh.grants):
