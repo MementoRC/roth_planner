@@ -6,7 +6,8 @@ header row per block. Only the "Stock Options" block is read: the RSU block,
 the acquisition-date/shares-available block (ESPP and awards) and "Other
 Holdings" are ignored. A block's header names its columns, so columns are
 found by NAME, never position. The two "Today's/Available Value @<price>"
-headers embed a price and are never read.
+headers embed a price P; each option row's two values are Outstanding x
+(P - strike), which :mod:`engine.ubs_grants` uses to derive a missing strike.
 
 Every cell is double-quoted, numbers carry thousands commas inside the quotes
 and TOTAL / SUBTOTAL rows sit among the grant rows. A grant row is a row with
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -35,8 +37,11 @@ TYPE_HEADER = "Type"
 STATUS_HEADER = "Status"
 GRANTED_HEADER = "Granted"
 OUTSTANDING_HEADER = "Outstanding"
+TODAYS_VALUE_HEADER = "Today's Value"  # matched by prefix: "Today's Value @P (USD)"
+AVAILABLE_VALUE_HEADER = "Available Value"  # matched by prefix: "Available Value @P (USD)"
 OPTIONS_LABEL = "stock options"  # lower-cased substring of the block's label row
 
+_PRICE_RE = re.compile(r"@\s*\$?\s*([\d,]+(?:\.\d+)?)")
 _FILE_DATE_RE = re.compile(r"UBS_Holdings_(\d{1,2})_(\d{1,2})_(\d{4})", re.IGNORECASE)
 
 
@@ -50,6 +55,8 @@ class UbsHoldingsGrant:
     outstanding: int
     award_type: str = ""
     status: str = ""
+    todays_value: float | None = None  # "Today's Value @P": Outstanding x (P - strike)
+    available_value: float | None = None  # "Available Value @P": same, for the vested part
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,7 @@ class UbsHoldings:
     warnings: tuple[str, ...] = ()
     statuses: tuple[str, ...] = ()  # distinct Status values seen, in file order
     award_types: tuple[str, ...] = ()  # distinct Type values seen, in file order
+    price: float | None = None  # the P in the "Today's Value @P (USD)" header names
 
 
 def as_of_from_filename(name: str) -> date | None:
@@ -89,6 +97,28 @@ def _parse_shares(raw: str) -> int | None:
         return None
 
 
+def _parse_money(raw: str) -> float | None:
+    cleaned = raw.strip().replace(",", "").replace("$", "")
+    if not cleaned:
+        return None
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _header_price(header: list[str]) -> float | None:
+    """The price P embedded in the "Today's/Available Value @P" header names."""
+    for name in header:
+        if name.strip().startswith((TODAYS_VALUE_HEADER, AVAILABLE_VALUE_HEADER)):
+            match = _PRICE_RE.search(name)
+            price = _parse_money(match.group(1)) if match else None
+            if price is not None and price > 0:
+                return price
+    return None
+
+
 def _is_label(row: list[str]) -> bool:
     return bool(row) and bool(row[0].strip()) and not any(c.strip() for c in row[1:])
 
@@ -98,7 +128,10 @@ def _column_map(header: list[str]) -> dict[str, int]:
     cols: dict[str, int] = {}
     for idx, name in enumerate(header):
         clean = name.strip()
-        key = ISSUE_DATE_HEADER if clean.startswith(ISSUE_DATE_HEADER) else clean
+        key = clean
+        for prefix in (ISSUE_DATE_HEADER, TODAYS_VALUE_HEADER, AVAILABLE_VALUE_HEADER):
+            if clean.startswith(prefix):
+                key = prefix
         cols.setdefault(key, idx)
     return cols
 
@@ -124,6 +157,8 @@ def _grant_from_row(row: list[str], cols: dict[str, int]) -> UbsHoldingsGrant | 
         outstanding=outstanding,
         award_type=_cell(row, cols, TYPE_HEADER),
         status=_cell(row, cols, STATUS_HEADER),
+        todays_value=_parse_money(_cell(row, cols, TODAYS_VALUE_HEADER)),
+        available_value=_parse_money(_cell(row, cols, AVAILABLE_VALUE_HEADER)),
     )
 
 
@@ -145,6 +180,7 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
     cols: dict[str, int] = {}
     in_options = False
     options_header_seen = False
+    price: float | None = None
     for row in rows:
         if not row or not any(c.strip() for c in row):
             continue
@@ -157,6 +193,7 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
             continue
         if row[0].strip() == ID_HEADER:
             cols = _column_map(row)
+            price = _header_price(row) or price
             in_options = OPTIONS_LABEL in label
             options_header_seen = options_header_seen or in_options
             continue
@@ -181,4 +218,5 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
         warnings=tuple(warnings),
         statuses=tuple(dict.fromkeys(g.status for g in grants)),
         award_types=tuple(dict.fromkeys(g.award_type for g in grants)),
+        price=price,
     )

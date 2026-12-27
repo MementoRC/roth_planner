@@ -33,7 +33,7 @@ from engine.ubs_activity_store import (
     merge_ubs_orders,
     save_ubs_orders,
 )
-from engine.ubs_grants import EXPIRY_LABEL, STRIKE_UNKNOWN, VESTED_CAPTION, UbsGrantBuild
+from engine.ubs_grants import EXPIRY_LABEL, STRIKE_LOTS, VESTED_CAPTION, UbsGrantBuild
 from engine.ubs_history_csv import parse_ubs_history_text
 from engine.ubs_holdings_csv import as_of_from_filename, parse_ubs_holdings_text
 from engine.ubs_holdings_store import (
@@ -252,18 +252,18 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
         f"{base_year} (from your per-order CSVs). Grants are held for the household. "
         f"{VESTED_CAPTION}"
     )
-    for row in (r for r in build.rows if r.strike_source == STRIKE_UNKNOWN):
-        _render_strike_editor(container, row.grant_id)
+    for row in (r for r in build.rows if r.strike_source != STRIKE_LOTS):
+        _render_strike_editor(container, row.grant_id, row.strike)
     for warning in build.warnings:
         container.warning(warning)
     return True
 
 
-def _render_strike_editor(container, grant_id: str) -> None:
+def _render_strike_editor(container, grant_id: str, current: float | None) -> None:
     strike = container.number_input(
         f"Strike for grant {grant_id}",
         min_value=0.0,
-        value=0.0,
+        value=current or 0.0,
         step=1.0,
         format="%.2f",
         key=f"ubs_strike_{grant_id}",

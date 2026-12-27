@@ -8,7 +8,8 @@ lot executed AFTER the as-of date (never in Outstanding) is correctly left out
 of the start shares: start - exercised = Outstanding - post-as-of lots.
 
 Strike: a stored lot's grant price for that grant ID (the most recent lot when
-they differ), else the manual override, else unknown -- a grant with an unknown
+they differ), else the manual override, else the strike derived from the
+holdings value (P - Today's Value / Outstanding), else unknown -- a grant with an unknown
 strike is left out of the projection grants and named in a warning. Expiry is
 derived: issue year + 10; a grant already expired before the base year is
 dropped with a warning.
@@ -40,9 +41,11 @@ EXPIRY_YEARS_AFTER_ISSUE = 10
 EXPIRY_LABEL = "derived (issue + 10 yrs)"
 VESTED_CAPTION = "Outstanding is assumed vested and exercisable."
 
-STRIKE_LOTS = "lots"
-STRIKE_OVERRIDE = "override"
+STRIKE_LOTS = "exercise order"
+STRIKE_OVERRIDE = "your entry"
+STRIKE_DERIVED = "derived from holdings value"
 STRIKE_UNKNOWN = "unknown"
+_DERIVED_TOLERANCE = 0.01  # a derived strike this close to another source is a match
 
 # Normalized (upper-case alphanumerics) Status values read as exercisable, and
 # Type prefixes read as non-qualified options. Anything else is warned about.
@@ -193,11 +196,26 @@ def _type_status_warnings(rows: Iterable[UbsHoldingsGrant]) -> list[str]:
     return out
 
 
+def derive_strike(h: UbsHoldingsGrant, price: float | None) -> float | None:
+    """The strike implied by the holdings value: P - value / Outstanding, to the cent.
+
+    Today's Value is Outstanding x (P - strike); Available Value stands in when
+    Today's is empty. None unless Outstanding and the value are positive and the
+    result lies strictly between 0 and P.
+    """
+    value = h.todays_value if h.todays_value is not None else h.available_value
+    if price is None or price <= 0 or h.outstanding <= 0 or value is None or value <= 0:
+        return None
+    derived = price - value / h.outstanding
+    return round(derived, 2) if 0 < derived < price else None
+
+
 def _pick_strike(
     h: UbsHoldingsGrant,
     lot_strikes: Mapping[float, date] | None,
     overrides: Mapping[str, float],
     warnings: list[str],
+    derived: float | None = None,
 ) -> tuple[float | None, str]:
     override = overrides.get(h.grant_id, 0.0)
     if lot_strikes:
@@ -212,9 +230,21 @@ def _pick_strike(
                 f"Grant {h.grant_id}: the saved strike {override:g} differs from the "
                 f"strike {strike:g} on its exercise lots; the lot strike is used."
             )
+        if derived is not None and abs(derived - strike) > _DERIVED_TOLERANCE:
+            warnings.append(
+                f"Grant {h.grant_id}: the strike {strike:g} on its exercise lots differs from "
+                f"the strike {derived:g} implied by the holdings value; the lot strike is used."
+            )
         return strike, STRIKE_LOTS
     if override > 0:
+        if derived is not None and abs(derived - override) > _DERIVED_TOLERANCE:
+            warnings.append(
+                f"Grant {h.grant_id}: your saved strike {override:g} differs from the strike "
+                f"{derived:g} implied by the holdings value; your entry is used."
+            )
         return float(override), STRIKE_OVERRIDE
+    if derived is not None:
+        return derived, STRIKE_DERIVED
     return None, STRIKE_UNKNOWN
 
 
@@ -254,7 +284,10 @@ def build_ubs_grants(
             )
             continue
         kept.append(h)
-        strike, source = _pick_strike(h, strikes.get(h.grant_id), strike_overrides, warnings)
+        derived = derive_strike(h, holdings.price)
+        strike, source = _pick_strike(
+            h, strikes.get(h.grant_id), strike_overrides, warnings, derived
+        )
         if strike is None:
             warnings.append(
                 f"Grant {h.grant_id} (issued {h.issue_date.isoformat()}, {start:,} shares) has "

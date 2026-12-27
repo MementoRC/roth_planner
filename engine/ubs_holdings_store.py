@@ -43,6 +43,7 @@ def save_ubs_holdings(holdings: UbsHoldings) -> None:
         UBS_HOLDINGS,
         {
             "as_of": _iso(holdings.as_of),
+            "price": holdings.price,
             "grants": [
                 {
                     "grant_id": g.grant_id,
@@ -51,6 +52,8 @@ def save_ubs_holdings(holdings: UbsHoldings) -> None:
                     "outstanding": g.outstanding,
                     "award_type": g.award_type,
                     "status": g.status,
+                    "todays_value": g.todays_value,
+                    "available_value": g.available_value,
                 }
                 for g in holdings.grants
             ],
@@ -73,12 +76,19 @@ def load_ubs_holdings() -> UbsHoldings | None:
                 outstanding=int(g["outstanding"]),
                 award_type=str(g.get("award_type", "")),
                 status=str(g.get("status", "")),
+                todays_value=_opt_float(g.get("todays_value")),
+                available_value=_opt_float(g.get("available_value")),
             )
             for g in data["grants"]
         )
+        price = _opt_float(data.get("price"))
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise UbsHoldingsStoreError(f"The saved UBS holdings are malformed: {exc!r}") from exc
-    return UbsHoldings(grants=grants, as_of=as_of)
+    return UbsHoldings(grants=grants, as_of=as_of, price=price)
+
+
+def _opt_float(raw: str | float | None) -> float | None:
+    return None if raw is None else float(raw)
 
 
 def load_strike_overrides() -> dict[str, float]:

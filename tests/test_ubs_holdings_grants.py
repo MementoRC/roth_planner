@@ -44,8 +44,18 @@ HEADER = (
 )
 
 
-def _row(gid: str, issued: str, granted: str, outstanding: str, kind: str = "NQO") -> str:
-    return f'"{gid}","{issued}","{kind}","Vested","{granted}","{outstanding}","1.00","1.00",""'
+def _row(
+    gid: str,
+    issued: str,
+    granted: str,
+    outstanding: str,
+    kind: str = "NQO",
+    today: str = "",
+    avail: str = "",
+) -> str:
+    return (
+        f'"{gid}","{issued}","{kind}","Vested","{granted}","{outstanding}","{today}","{avail}",""'
+    )
 
 
 HOLDINGS_TEXT = "\n".join(
@@ -209,8 +219,8 @@ def test_strike_from_lots_beats_override_and_unknown_is_excluded_and_warned() ->
     orders = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 10))]
     build = build_ubs_grants(_holdings(), orders, {"N-100": 99.0, "N-200": 70.0}, BASE_YEAR)
     by_id = {r.grant_id: r for r in build.rows}
-    assert (by_id["N-100"].strike, by_id["N-100"].strike_source) == (50.0, "lots")
-    assert (by_id["N-200"].strike, by_id["N-200"].strike_source) == (70.0, "override")
+    assert (by_id["N-100"].strike, by_id["N-100"].strike_source) == (50.0, "exercise order")
+    assert (by_id["N-200"].strike, by_id["N-200"].strike_source) == (70.0, "your entry")
     unknown = build_ubs_grants(_holdings(), [], {}, BASE_YEAR)
     assert unknown.grants == ()
     assert {r.strike_source for r in unknown.rows} == {"unknown"}
@@ -256,6 +266,11 @@ def test_holdings_import_replaces_and_overrides_persist() -> None:
     assert first is not None
     assert len(first.grants) == 3
     assert first.as_of == date(2026, 12, 26)
+    priced = UbsHoldings(
+        (UbsHoldingsGrant("P-1", date(2020, 1, 1), 5, 5, todays_value=20.0),), None, price=10.0
+    )
+    save_ubs_holdings(priced)
+    assert load_ubs_holdings() == priced
     save_ubs_holdings(UbsHoldings((UbsHoldingsGrant("X-1", date(2020, 1, 1), 5, 5),), None))
     second = load_ubs_holdings()
     assert second is not None
@@ -468,7 +483,7 @@ def test_parser_records_the_status_and_type_values_seen() -> None:
 
 
 def _with_row(gid: str, issued: str, kind: str, status: str) -> UbsHoldings:
-    row = f'"{gid}","{issued}","{kind}","{status}","100.00","100.00","1.00","1.00",""'
+    row = f'"{gid}","{issued}","{kind}","{status}","100.00","100.00","","",""'
     text = "\n".join(['"HOLDINGS"', '"Stock Options"', HEADER, row])
     return parse_ubs_holdings_text(text, date(2026, 12, 26))
 
@@ -516,7 +531,7 @@ def test_saved_strike_disagreeing_with_a_lot_warns_and_the_lot_wins() -> None:
     orders = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("N-100", 50.0, 10))]
     build = build_ubs_grants(_holdings(), orders, {"N-100": 99.0}, BASE_YEAR)
     row = next(r for r in build.rows if r.grant_id == "N-100")
-    assert (row.strike, row.strike_source) == (50.0, "lots")
+    assert (row.strike, row.strike_source) == (50.0, "exercise order")
     assert sum("saved strike 99" in w for w in build.warnings) == 1
 
 
@@ -623,3 +638,63 @@ def test_holdings_grants_are_sourced_so_data_status_is_ok() -> None:
     assert hh.grants.prov[0].detail == "UBS holdings CSV (as of 2026-12-26)"
     result = compute_data_completeness(hh, [GRANTS_KEY], set(), now=datetime(2026, 12, 27))
     assert result.issues == ()
+
+
+# --- strike derived from the holdings value (synthetic P = 10.00) ---------------
+
+
+def _derived(*rows: str, overrides: dict[str, float] | None = None, orders=()):
+    text = "\n".join(['"HOLDINGS"', '"Stock Options"', HEADER, *rows])
+    holdings = parse_ubs_holdings_text(text, date(2026, 12, 26))
+    return holdings, build_ubs_grants(holdings, list(orders), overrides or {}, BASE_YEAR)
+
+
+def test_holdings_header_price_and_value_columns_are_parsed() -> None:
+    holdings, _ = _derived(_row("D-1", "3/5/2020", "1,000", "600", today="1,200.00", avail="300"))
+    assert holdings.price == 10.0
+    assert (holdings.grants[0].todays_value, holdings.grants[0].available_value) == (1200.0, 300.0)
+    empty, _ = _derived(_row("D-2", "3/5/2020", "1,000", "600"))
+    assert (empty.grants[0].todays_value, empty.grants[0].available_value) == (None, None)
+
+
+def test_strike_is_derived_from_todays_value() -> None:
+    _, build = _derived(_row("D-1", "3/5/2020", "1,000", "600", today="1,200.00"))
+    row = build.rows[0]
+    assert (row.strike, row.strike_source) == (8.0, "derived from holdings value")
+    assert build.grants[0].strike == 8.0
+
+
+def test_derived_strike_falls_back_to_available_value_and_rounds_to_the_cent() -> None:
+    _, build = _derived(_row("D-1", "3/5/2020", "1,000", "700", avail="1,000.00"))
+    assert build.rows[0].strike == round(10 - 1000 / 700, 2)
+
+
+def test_lot_strike_beats_derived_and_a_mismatch_warns() -> None:
+    orders = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("D-1", 6.0, 10))]
+    _, build = _derived(_row("D-1", "3/5/2020", "1,000", "600", today="1,200.00"), orders=orders)
+    assert (build.rows[0].strike, build.rows[0].strike_source) == (6.0, "exercise order")
+    assert any("implied by the holdings value" in w for w in build.warnings)
+    agree = [_order("R1", date(2026, 5, 1), date(2026, 5, 1), _lot("D-1", 8.0, 10))]
+    _, quiet = _derived(_row("D-1", "3/5/2020", "1,000", "600", today="1,200.00"), orders=agree)
+    assert not any("implied by the holdings value" in w for w in quiet.warnings)
+
+
+def test_override_beats_derived_and_a_mismatch_warns() -> None:
+    row = _row("D-1", "3/5/2020", "1,000", "600", today="1,200.00")
+    _, build = _derived(row, overrides={"D-1": 7.0})
+    assert (build.rows[0].strike, build.rows[0].strike_source) == (7.0, "your entry")
+    assert any(
+        "saved strike 7" in w and "implied by the holdings value" in w for w in build.warnings
+    )
+
+
+@pytest.mark.parametrize(
+    ("outstanding", "today"),
+    [("0", "100.00"), ("600", "0.00"), ("600", "-5.00"), ("600", "6,000.00"), ("600", "7,000.00")],
+)
+def test_no_derived_strike_when_inputs_or_result_are_out_of_range(
+    outstanding: str, today: str
+) -> None:
+    _, build = _derived(_row("D-1", "3/5/2020", "1,000", outstanding, today=today))
+    assert all(r.strike_source != "derived from holdings value" for r in build.rows)
+    assert build.grants == ()
