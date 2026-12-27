@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 from engine.data_sources.resolver import GRANTS_KEY
 from engine.option_exercise_attribution import (
@@ -45,7 +46,8 @@ STRIKE_LOTS = "exercise order"
 STRIKE_OVERRIDE = "your entry"
 STRIKE_DERIVED = "derived from holdings value"
 STRIKE_UNKNOWN = "unknown"
-_DERIVED_TOLERANCE = 0.01  # a derived strike this close to another source is a match
+_CENT = Decimal("0.01")
+_DERIVED_TOLERANCE = _CENT  # strikes within a cent of each other agree
 
 # Normalized (upper-case alphanumerics) Status values read as exercisable, and
 # Type prefixes read as non-qualified options. Anything else is warned about.
@@ -105,27 +107,24 @@ def _normalized(value: str) -> str:
     return "".join(ch for ch in value.upper() if ch.isalnum())
 
 
-def _holdings_grant_id(
-    lot: UbsExerciseLot,
+def _latest_strike(lots: Mapping[float, date] | None) -> float | None:
+    return max(lots.items(), key=lambda item: item[1])[0] if lots else None
+
+
+def _final_strikes(
     holdings: UbsHoldings,
-    known: dict[str, str],
+    strikes: Mapping[str, Mapping[float, date]],
     overrides: Mapping[str, float],
-) -> str | None:
-    """The holdings grant a lot belongs to: its grant number first, then (as in
-    the exercise attribution) the grant year and strike. The holdings carry no
-    strike, so only a saved strike can stand in for it; more than one candidate
-    is never guessed at."""
-    gid, ambiguous, _ = resolve_grant_id(lot.grant_number, known)
-    if gid or ambiguous:
-        return gid
-    candidates = [
-        h.grant_id
-        for h in holdings.grants
-        if h.issue_date.year == lot.grant_date.year
-        and overrides.get(h.grant_id, 0.0) > 0
-        and abs(overrides[h.grant_id] - lot.grant_price) <= _STRIKE_TOLERANCE
-    ]
-    return candidates[0] if len(candidates) == 1 else None
+    derived: Mapping[str, float | None],
+) -> dict[str, float]:
+    """Per grant ID the strike that will be used: lot > saved entry > derived."""
+    final: dict[str, float] = {}
+    for h in holdings.grants:
+        lot = _latest_strike(strikes.get(h.grant_id))
+        pick = lot if lot is not None else (overrides.get(h.grant_id, 0.0) or derived[h.grant_id])
+        if pick:
+            final[h.grant_id] = float(pick)
+    return final
 
 
 def _scan_lots(
@@ -134,43 +133,81 @@ def _scan_lots(
     base_year: int,
     warnings: list[str],
     overrides: Mapping[str, float] | None = None,
+    derived: Mapping[str, float | None] | None = None,
 ) -> tuple[dict[str, int], dict[str, dict[float, date]]]:
     """Per grant ID: base-year shares already out of Outstanding, and the
-    strikes seen on lots (strike -> latest execution date)."""
+    strikes seen on lots (strike -> latest execution date).
+
+    A lot is attributed by its grant number first. The rest are attributed, as in
+    the exercise netting (``engine.option_exercise_attribution``), by grant year
+    and the grant's FINAL strike (lot > saved entry > derived), so the start-of-year
+    shares and the netting agree; more than one candidate is never guessed at.
+    """
     overrides = overrides or {}
+    derived = derived or {h.grant_id: None for h in holdings.grants}
     known = {_normalize_grant_id(g.grant_id): g.grant_id for g in holdings.grants}
     as_of = holdings.as_of
     exercised: dict[str, int] = {}
     strikes: dict[str, dict[float, date]] = {}
     unmatched: set[str] = set()
     late: set[str] = set()
+
+    def record(gid: str, order: UbsActivityOrder, lot: UbsExerciseLot) -> None:
+        seen = strikes.setdefault(gid, {})
+        price = round(lot.grant_price, 4)
+        seen[price] = max(order.execution_date, seen.get(price, order.execution_date))
+        if order.execution_date.year != base_year:
+            return
+        if as_of is not None and order.execution_date > as_of:
+            if gid not in late:
+                late.add(gid)
+                warnings.append(
+                    f"Grant {gid}: exercised after the holdings as-of date "
+                    f"{as_of.isoformat()} (order {order.reference_number}); those shares "
+                    "are not in Outstanding, so they are not added to the start-of-year shares."
+                )
+            return
+        exercised[gid] = exercised.get(gid, 0) + lot.execution_quantity
+
+    def unmatched_lot(order: UbsActivityOrder, lot: UbsExerciseLot) -> None:
+        if order.execution_date.year == base_year and lot.grant_number not in unmatched:
+            unmatched.add(lot.grant_number)
+            warnings.append(
+                f"UBS order {order.reference_number}: grant {lot.grant_number} is not "
+                "in the holdings file, so its exercised shares start no grant."
+            )
+
+    pending: list[tuple[UbsActivityOrder, UbsExerciseLot]] = []
     for order in orders:
-        in_year = order.execution_date.year == base_year
         for lot in order.lots:
-            gid = _holdings_grant_id(lot, holdings, known, overrides)
-            if gid is None:
-                if in_year and lot.grant_number not in unmatched:
-                    unmatched.add(lot.grant_number)
-                    warnings.append(
-                        f"UBS order {order.reference_number}: grant {lot.grant_number} is not "
-                        "in the holdings file, so its exercised shares start no grant."
-                    )
-                continue
-            seen = strikes.setdefault(gid, {})
-            price = round(lot.grant_price, 4)
-            seen[price] = max(order.execution_date, seen.get(price, order.execution_date))
-            if not in_year:
-                continue
-            if as_of is not None and order.execution_date > as_of:
-                if gid not in late:
-                    late.add(gid)
-                    warnings.append(
-                        f"Grant {gid}: exercised after the holdings as-of date "
-                        f"{as_of.isoformat()} (order {order.reference_number}); those shares "
-                        "are not in Outstanding, so they are not added to the start-of-year shares."
-                    )
-                continue
-            exercised[gid] = exercised.get(gid, 0) + lot.execution_quantity
+            gid, ambiguous, _ = resolve_grant_id(lot.grant_number, known)
+            if gid:
+                record(gid, order, lot)
+            elif ambiguous:
+                unmatched_lot(order, lot)
+            else:
+                pending.append((order, lot))
+
+    final = _final_strikes(holdings, strikes, overrides, derived)
+    live = {
+        h.grant_id
+        for h in holdings.grants
+        if h.grant_id in final
+        and h.outstanding + exercised.get(h.grant_id, 0) > 0
+        and h.issue_date.year + EXPIRY_YEARS_AFTER_ISSUE >= base_year
+    }
+    for order, lot in pending:
+        candidates = [
+            h.grant_id
+            for h in holdings.grants
+            if h.grant_id in live
+            and h.issue_date.year == lot.grant_date.year
+            and abs(final[h.grant_id] - lot.grant_price) <= _STRIKE_TOLERANCE
+        ]
+        if len(candidates) == 1:
+            record(candidates[0], order, lot)
+        else:
+            unmatched_lot(order, lot)
     return exercised, strikes
 
 
@@ -196,18 +233,56 @@ def _type_status_warnings(rows: Iterable[UbsHoldingsGrant]) -> list[str]:
     return out
 
 
-def derive_strike(h: UbsHoldingsGrant, price: float | None) -> float | None:
-    """The strike implied by the holdings value: P - value / Outstanding, to the cent.
+def _dec(amount: float) -> Decimal:
+    return Decimal(str(amount))
 
-    Today's Value is Outstanding x (P - strike); Available Value stands in when
-    Today's is empty. None unless Outstanding and the value are positive and the
-    result lies strictly between 0 and P.
+
+def derive_strike(h: UbsHoldingsGrant) -> float | None:
+    """The strike implied by the holdings value: P - Today's Value / Outstanding.
+
+    Today's Value is Outstanding x (P - strike) for the row's own header price P.
+    (Available Value covers only the vested part, so it is never used.) Rounded to
+    the cent, then None unless Outstanding and the value are positive and the
+    rounded strike lies strictly between 0 and P.
     """
-    value = h.todays_value if h.todays_value is not None else h.available_value
+    value, price = h.todays_value, h.price
     if price is None or price <= 0 or h.outstanding <= 0 or value is None or value <= 0:
         return None
-    derived = price - value / h.outstanding
-    return round(derived, 2) if 0 < derived < price else None
+    strike = (_dec(price) - _dec(value) / h.outstanding).quantize(_CENT, ROUND_HALF_UP)
+    return float(strike) if 0 < strike < _dec(price) else None
+
+
+def _differs(a: float, b: float) -> bool:
+    """True when two money amounts differ by MORE than one cent (exact decimal compare)."""
+    return abs(_dec(a) - _dec(b)) > _DERIVED_TOLERANCE
+
+
+def _strike_warnings(
+    grant_id: str,
+    lot: float | None,
+    override: float,
+    derived: float | None,
+    warnings: list[str],
+) -> None:
+    """Warn about every pair of strike sources that disagree, whichever one wins."""
+    if lot is not None and override > 0 and _differs(override, lot):
+        warnings.append(
+            f"Grant {grant_id}: the saved strike {override:g} differs from the "
+            f"strike {lot:g} on its exercise lots; the lot strike is used."
+        )
+    if derived is None:
+        return
+    if lot is not None and _differs(lot, derived):
+        warnings.append(
+            f"Grant {grant_id}: the strike {lot:g} on its exercise lots differs from "
+            f"the strike {derived:g} implied by the holdings value; the lot strike is used."
+        )
+    if override > 0 and _differs(override, derived):
+        used = "the lot strike is used" if lot is not None else "your entry is used"
+        warnings.append(
+            f"Grant {grant_id}: your saved strike {override:g} differs from the strike "
+            f"{derived:g} implied by the holdings value; {used}."
+        )
 
 
 def _pick_strike(
@@ -218,30 +293,18 @@ def _pick_strike(
     derived: float | None = None,
 ) -> tuple[float | None, str]:
     override = overrides.get(h.grant_id, 0.0)
+    lot: float | None = None
     if lot_strikes:
         if len(lot_strikes) > 1:
             warnings.append(
                 f"Grant {h.grant_id}: lots show different strikes {sorted(lot_strikes)}; "
                 "the most recent lot's strike is used."
             )
-        strike = max(lot_strikes.items(), key=lambda item: item[1])[0]
-        if override > 0 and abs(override - strike) > 0.005:
-            warnings.append(
-                f"Grant {h.grant_id}: the saved strike {override:g} differs from the "
-                f"strike {strike:g} on its exercise lots; the lot strike is used."
-            )
-        if derived is not None and abs(derived - strike) > _DERIVED_TOLERANCE:
-            warnings.append(
-                f"Grant {h.grant_id}: the strike {strike:g} on its exercise lots differs from "
-                f"the strike {derived:g} implied by the holdings value; the lot strike is used."
-            )
-        return strike, STRIKE_LOTS
+        lot = max(lot_strikes.items(), key=lambda item: item[1])[0]
+    _strike_warnings(h.grant_id, lot, override, derived, warnings)
+    if lot is not None:
+        return lot, STRIKE_LOTS
     if override > 0:
-        if derived is not None and abs(derived - override) > _DERIVED_TOLERANCE:
-            warnings.append(
-                f"Grant {h.grant_id}: your saved strike {override:g} differs from the strike "
-                f"{derived:g} implied by the holdings value; your entry is used."
-            )
         return float(override), STRIKE_OVERRIDE
     if derived is not None:
         return derived, STRIKE_DERIVED
@@ -267,7 +330,10 @@ def build_ubs_grants(
             "exercises made since then are not in its Outstanding, so the share counts are "
             f"stale. Import a holdings export from {base_year}."
         )
-    exercised, strikes = _scan_lots(holdings, orders, base_year, warnings, strike_overrides)
+    derived = {h.grant_id: derive_strike(h) for h in holdings.grants}
+    exercised, strikes = _scan_lots(
+        holdings, orders, base_year, warnings, strike_overrides, derived
+    )
 
     rows: list[UbsGrantRow] = []
     kept: list[UbsHoldingsGrant] = []
@@ -284,9 +350,8 @@ def build_ubs_grants(
             )
             continue
         kept.append(h)
-        derived = derive_strike(h, holdings.price)
         strike, source = _pick_strike(
-            h, strikes.get(h.grant_id), strike_overrides, warnings, derived
+            h, strikes.get(h.grant_id), strike_overrides, warnings, derived[h.grant_id]
         )
         if strike is None:
             warnings.append(

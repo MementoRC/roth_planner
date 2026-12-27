@@ -41,7 +41,9 @@ TODAYS_VALUE_HEADER = "Today's Value"  # matched by prefix: "Today's Value @P (U
 AVAILABLE_VALUE_HEADER = "Available Value"  # matched by prefix: "Available Value @P (USD)"
 OPTIONS_LABEL = "stock options"  # lower-cased substring of the block's label row
 
-_PRICE_RE = re.compile(r"@\s*\$?\s*([\d,]+(?:\.\d+)?)")
+_PRICE_RE = re.compile(
+    re.escape(TODAYS_VALUE_HEADER) + r"\s*@\s*\$?\s*(\d[\d,]*(?:\.\d+)?)(?:\s*\([A-Za-z]{3}\))?"
+)
 _FILE_DATE_RE = re.compile(r"UBS_Holdings_(\d{1,2})_(\d{1,2})_(\d{4})", re.IGNORECASE)
 
 
@@ -56,7 +58,8 @@ class UbsHoldingsGrant:
     award_type: str = ""
     status: str = ""
     todays_value: float | None = None  # "Today's Value @P": Outstanding x (P - strike)
-    available_value: float | None = None  # "Available Value @P": same, for the vested part
+    available_value: float | None = None  # "Available Value @P": vested part only; display
+    price: float | None = None  # P of this row's own "Today's Value @P (USD)" header
 
 
 @dataclass(frozen=True)
@@ -68,7 +71,6 @@ class UbsHoldings:
     warnings: tuple[str, ...] = ()
     statuses: tuple[str, ...] = ()  # distinct Status values seen, in file order
     award_types: tuple[str, ...] = ()  # distinct Type values seen, in file order
-    price: float | None = None  # the P in the "Today's Value @P (USD)" header names
 
 
 def as_of_from_filename(name: str) -> date | None:
@@ -98,24 +100,27 @@ def _parse_shares(raw: str) -> int | None:
 
 
 def _parse_money(raw: str) -> float | None:
+    """A money cell as a float; None when blank. Raises ValueError when malformed
+    or not finite -- a bad figure is never read as a blank."""
     cleaned = raw.strip().replace(",", "").replace("$", "")
     if not cleaned:
         return None
-    try:
-        value = float(cleaned)
-    except ValueError:
-        return None
-    return value if math.isfinite(value) else None
+    value = float(cleaned)
+    if not math.isfinite(value):
+        raise ValueError(f"not a finite amount: {raw!r}")
+    return value
 
 
 def _header_price(header: list[str]) -> float | None:
-    """The price P embedded in the "Today's/Available Value @P" header names."""
+    """The price P in the "Today's Value @P (USD)" header name, or None when that
+    header is missing, carries no price token or a malformed one."""
     for name in header:
-        if name.strip().startswith((TODAYS_VALUE_HEADER, AVAILABLE_VALUE_HEADER)):
-            match = _PRICE_RE.search(name)
-            price = _parse_money(match.group(1)) if match else None
-            if price is not None and price > 0:
-                return price
+        if name.strip().startswith(TODAYS_VALUE_HEADER):
+            match = _PRICE_RE.fullmatch(name.strip())
+            if match is None:
+                return None
+            price = _parse_money(match.group(1))
+            return price if price is not None and price > 0 else None
     return None
 
 
@@ -141,7 +146,30 @@ def _cell(row: list[str], cols: dict[str, int], name: str) -> str:
     return row[idx].strip() if idx is not None and idx < len(row) else ""
 
 
-def _grant_from_row(row: list[str], cols: dict[str, int]) -> UbsHoldingsGrant | None:
+def _row_values(
+    row: list[str], cols: dict[str, int], grant_id: str, warnings: list[str]
+) -> tuple[float | None, float | None]:
+    """Today's and Available Value of a row. A malformed Today's Value is warned
+    about (no strike is derived from it); a malformed Available one is display-only."""
+    raw = _cell(row, cols, TODAYS_VALUE_HEADER)
+    try:
+        todays = _parse_money(raw)
+    except ValueError:
+        todays = None
+        warnings.append(
+            f"Grant {grant_id}: Today's Value {raw!r} is not a valid amount, so no strike "
+            "is derived from the holdings value."
+        )
+    try:
+        available = _parse_money(_cell(row, cols, AVAILABLE_VALUE_HEADER))
+    except ValueError:
+        available = None
+    return todays, available
+
+
+def _grant_from_row(
+    row: list[str], cols: dict[str, int], price: float | None, warnings: list[str]
+) -> UbsHoldingsGrant | None:
     grant_id = _cell(row, cols, ID_HEADER)
     issue = _parse_date(_cell(row, cols, ISSUE_DATE_HEADER))
     if not grant_id or issue is None:
@@ -150,6 +178,7 @@ def _grant_from_row(row: list[str], cols: dict[str, int]) -> UbsHoldingsGrant | 
     outstanding = _parse_shares(_cell(row, cols, OUTSTANDING_HEADER))
     if granted is None or outstanding is None:
         return None
+    todays, available = _row_values(row, cols, grant_id, warnings)
     return UbsHoldingsGrant(
         grant_id=grant_id,
         issue_date=issue,
@@ -157,8 +186,9 @@ def _grant_from_row(row: list[str], cols: dict[str, int]) -> UbsHoldingsGrant | 
         outstanding=outstanding,
         award_type=_cell(row, cols, TYPE_HEADER),
         status=_cell(row, cols, STATUS_HEADER),
-        todays_value=_parse_money(_cell(row, cols, TODAYS_VALUE_HEADER)),
-        available_value=_parse_money(_cell(row, cols, AVAILABLE_VALUE_HEADER)),
+        todays_value=todays,
+        available_value=available,
+        price=price,
     )
 
 
@@ -193,16 +223,17 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
             continue
         if row[0].strip() == ID_HEADER:
             cols = _column_map(row)
-            price = _header_price(row) or price
+            price = _header_price(row)
             in_options = OPTIONS_LABEL in label
             options_header_seen = options_header_seen or in_options
             continue
         if row[0].strip() == "Source":  # the acquisition-date block's header
             in_options = False
             cols = {}
+            price = None
             continue
         if in_options:
-            grant = _grant_from_row(row, cols)
+            grant = _grant_from_row(row, cols, price, warnings)
             if grant is not None:
                 grants.append(grant)
 
@@ -218,5 +249,4 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
         warnings=tuple(warnings),
         statuses=tuple(dict.fromkeys(g.status for g in grants)),
         award_types=tuple(dict.fromkeys(g.award_type for g in grants)),
-        price=price,
     )

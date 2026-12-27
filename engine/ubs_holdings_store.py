@@ -43,7 +43,6 @@ def save_ubs_holdings(holdings: UbsHoldings) -> None:
         UBS_HOLDINGS,
         {
             "as_of": _iso(holdings.as_of),
-            "price": holdings.price,
             "grants": [
                 {
                     "grant_id": g.grant_id,
@@ -54,6 +53,7 @@ def save_ubs_holdings(holdings: UbsHoldings) -> None:
                     "status": g.status,
                     "todays_value": g.todays_value,
                     "available_value": g.available_value,
+                    "price": g.price,
                 }
                 for g in holdings.grants
             ],
@@ -78,13 +78,13 @@ def load_ubs_holdings() -> UbsHoldings | None:
                 status=str(g.get("status", "")),
                 todays_value=_opt_float(g.get("todays_value")),
                 available_value=_opt_float(g.get("available_value")),
+                price=_opt_float(g.get("price")),
             )
             for g in data["grants"]
         )
-        price = _opt_float(data.get("price"))
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise UbsHoldingsStoreError(f"The saved UBS holdings are malformed: {exc!r}") from exc
-    return UbsHoldings(grants=grants, as_of=as_of, price=price)
+    return UbsHoldings(grants=grants, as_of=as_of)
 
 
 def _opt_float(raw: str | float | None) -> float | None:

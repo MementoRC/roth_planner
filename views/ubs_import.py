@@ -253,25 +253,43 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
         f"{VESTED_CAPTION}"
     )
     for row in (r for r in build.rows if r.strike_source != STRIKE_LOTS):
-        _render_strike_editor(container, row.grant_id, row.strike)
+        _render_strike_editor(container, row.grant_id, row.strike, row.strike_source)
     for warning in build.warnings:
         container.warning(warning)
     return True
 
 
-def _render_strike_editor(container, grant_id: str, current: float | None) -> None:
+def strike_to_save(entered: float, current: float | None) -> float | None:
+    """The strike to save as the user's entry, or None when nothing was changed.
+
+    The editor is prefilled with the current strike (possibly derived from the
+    holdings value); saving it untouched must not turn that into "your entry".
+    """
+    if entered <= 0:
+        return None
+    if current is not None and round(entered, 2) == round(current, 2):
+        return None
+    return entered
+
+
+def _render_strike_editor(
+    container, grant_id: str, current: float | None, source: str = ""
+) -> None:
+    # Keyed on the current strike and its source, so a reimport resets the prefill.
+    suffix = f"{grant_id}_{source}_{current}"
     strike = container.number_input(
         f"Strike for grant {grant_id}",
         min_value=0.0,
         value=current or 0.0,
         step=1.0,
         format="%.2f",
-        key=f"ubs_strike_{grant_id}",
+        key=f"ubs_strike_{suffix}",
     )
-    clicked = container.button(f"Save strike for {grant_id}", key=f"ubs_strike_btn_{grant_id}")
-    if clicked and strike > 0:
+    clicked = container.button(f"Save strike for {grant_id}", key=f"ubs_strike_btn_{suffix}")
+    to_save = strike_to_save(strike, current)
+    if clicked and to_save is not None:
         try:
-            save_strike_override(grant_id, strike)
+            save_strike_override(grant_id, to_save)
         except CorruptDocumentError as exc:
             container.error(f"Strike not saved: {exc}")
         else:
