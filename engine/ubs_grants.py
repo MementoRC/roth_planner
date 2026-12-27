@@ -28,14 +28,8 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from engine.data_sources.resolver import GRANTS_KEY
-from engine.option_exercise_attribution import (
-    GrantRef,
-    _normalize_grant_id,
-    match_lot_to_grant,
-    resolve_grant_id,
-    strikes_match,
-)
-from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
+from engine.option_exercise_attribution import match_lot_to_grant, strikes_match
+from engine.ubs_activity_csv import UbsActivityOrder
 from engine.ubs_holdings_csv import UbsHoldings, UbsHoldingsGrant
 from models.grants import StockGrant
 from models.sourced import Provenance, Source, SourcedList
@@ -48,11 +42,6 @@ STRIKE_LOTS = "exercise order"
 STRIKE_OVERRIDE = "your entry"
 STRIKE_DERIVED = "derived from holdings value"
 STRIKE_UNKNOWN = "unknown"
-_MAX_PASSES = 10  # cap on the attribution fixed-point iteration (it shrinks, so it converges)
-_NO_CONVERGENCE_WARNING = (
-    "The exercise orders could not be attributed to the grants consistently, so no exercised "
-    "shares were added to the start-of-year shares; their income still counts as unattributed."
-)
 _CENT = Decimal("0.01")
 _DERIVED_TOLERANCE = _CENT  # strikes within a cent of each other agree
 
@@ -114,35 +103,17 @@ def _normalized(value: str) -> str:
     return "".join(ch for ch in value.upper() if ch.isalnum())
 
 
-def _latest_strike(lots: Mapping[float, date] | None) -> float | None:
-    return max(lots.items(), key=lambda item: item[1])[0] if lots else None
-
-
 @dataclass
 class _Scan:
-    """What the lots say: per grant ID the base-year shares already out of
-    Outstanding, the strikes seen on ID-matched lots (strike -> latest execution
-    date), and the warnings raised."""
+    """What the lots say, matched to the live grants by EXACT grant ID only: per
+    grant ID the base-year shares already out of Outstanding, the strikes seen on
+    its lots (strike -> latest execution date), the grants with a base-year lot,
+    and the warnings raised."""
 
     exercised: dict[str, int]
     strikes: dict[str, dict[float, date]]
+    matched: set[str]
     warnings: list[str]
-
-
-def _final_strikes(
-    grants: Sequence[UbsHoldingsGrant],
-    strikes: Mapping[str, Mapping[float, date]],
-    overrides: Mapping[str, float],
-    derived: Mapping[str, float | None],
-) -> dict[str, float]:
-    """Per grant ID the strike that will be used: lot > saved entry > derived."""
-    final: dict[str, float] = {}
-    for h in grants:
-        lot = _latest_strike(strikes.get(h.grant_id))
-        pick = lot if lot is not None else (overrides.get(h.grant_id, 0.0) or derived[h.grant_id])
-        if pick:
-            final[h.grant_id] = float(pick)
-    return final
 
 
 def _scan_lots(
@@ -150,66 +121,52 @@ def _scan_lots(
     orders: Sequence[UbsActivityOrder],
     base_year: int,
     as_of: date | None,
-    overrides: Mapping[str, float],
-    derived: Mapping[str, float | None],
 ) -> _Scan:
-    """Attribute every lot over the eligible *grants* (see ``build_ubs_grants``).
-
-    Lots are matched by grant number first; those strikes are then FROZEN with
-    the saved entries and derived strikes (lot > entry > derived). Only after
-    that does the shared rule ``match_lot_to_grant`` place the remaining
-    in-year lots by grant year and frozen strike, so matching never changes a
-    strike, and the start-of-year shares agree with the exercise netting.
-    """
-    scan = _Scan({}, {}, [])
-    known = {_normalize_grant_id(g.grant_id): g.grant_id for g in grants}
+    """Attribute every lot to a live grant by its exact grant ID (``match_lot_to_grant``,
+    the same rule the exercise netting uses). Matching depends on nothing else, so
+    one pass is enough. Only a lot priced above zero sets a strike."""
+    scan = _Scan({}, {}, set(), [])
+    ids = [h.grant_id for h in grants]
     unmatched: set[str] = set()
     late: set[str] = set()
-
-    def add_shares(gid: str, order: UbsActivityOrder, lot: UbsExerciseLot) -> None:
-        if order.execution_date.year != base_year:
-            return
-        if as_of is not None and order.execution_date > as_of:
-            if gid not in late:
-                late.add(gid)
-                scan.warnings.append(
-                    f"Grant {gid}: exercised after the holdings as-of date "
-                    f"{as_of.isoformat()} (order {order.reference_number}); those shares "
-                    "are not in Outstanding, so they are not added to the start-of-year shares."
-                )
-            return
-        scan.exercised[gid] = scan.exercised.get(gid, 0) + lot.execution_quantity
-
-    rest: list[tuple[UbsActivityOrder, UbsExerciseLot]] = []
+    zero_priced: set[str] = set()
     for order in orders:
+        in_year = order.execution_date.year == base_year
         for lot in order.lots:
-            gid, ambiguous, _ = resolve_grant_id(lot.grant_number, known)
-            if gid is None or ambiguous:
-                rest.append((order, lot))
+            gid, _ = match_lot_to_grant(lot, ids)
+            if gid is None:
+                if in_year and lot.grant_number not in unmatched:
+                    unmatched.add(lot.grant_number)
+                    scan.warnings.append(
+                        f"UBS order {order.reference_number}: grant {lot.grant_number} is not "
+                        "in the holdings file (grant IDs must match exactly), so its exercised "
+                        "shares start no grant and its income counts as unattributed."
+                    )
                 continue
-            seen = scan.strikes.setdefault(gid, {})
-            price = round(lot.grant_price, 4)
-            seen[price] = max(order.execution_date, seen.get(price, order.execution_date))
-            add_shares(gid, order, lot)
-
-    final = _final_strikes(grants, scan.strikes, overrides, derived)
-    refs = [
-        GrantRef(h.grant_id, h.issue_date.year, final[h.grant_id])
-        for h in grants
-        if h.grant_id in final
-    ]
-    for order, lot in rest:
-        if order.execution_date.year != base_year:
-            continue
-        key, _ = match_lot_to_grant(lot, refs, known)
-        if key is not None:
-            add_shares(key, order, lot)
-        elif lot.grant_number not in unmatched:
-            unmatched.add(lot.grant_number)
-            scan.warnings.append(
-                f"UBS order {order.reference_number}: grant {lot.grant_number} is not "
-                "in the holdings file, so its exercised shares start no grant."
-            )
+            if lot.grant_price > 0:
+                seen = scan.strikes.setdefault(gid, {})
+                price = round(lot.grant_price, 4)
+                seen[price] = max(order.execution_date, seen.get(price, order.execution_date))
+            elif gid not in zero_priced:
+                zero_priced.add(gid)
+                scan.warnings.append(
+                    f"Grant {gid}: an exercise lot has a zero or negative grant price; it is "
+                    "ignored for the strike (its shares and income still count)."
+                )
+            if not in_year:
+                continue
+            scan.matched.add(gid)
+            if as_of is not None and order.execution_date > as_of:
+                if gid not in late:
+                    late.add(gid)
+                    scan.warnings.append(
+                        f"Grant {gid}: exercised after the holdings as-of date "
+                        f"{as_of.isoformat()} (order {order.reference_number}); those shares "
+                        "are not in Outstanding, so they are not added to the start-of-year "
+                        "shares."
+                    )
+                continue
+            scan.exercised[gid] = scan.exercised.get(gid, 0) + lot.execution_quantity
     return scan
 
 
@@ -387,30 +344,11 @@ def build_ubs_grants(
                 f"before {base_year}; it is left out."
             )
 
-    # ONE attribution, over the grants the exercise netting will see: live,
-    # deduplicated, with shares and a strike. Repeat (freeze strikes -> attribute ->
-    # drop the grants left with no shares or no strike) until the candidate set
-    # equals the emitted grants, so a grant the netting cannot see never claims
-    # (or blocks) a lot. The set only shrinks, so this converges; the cap is a
-    # fail-safe that moves no shares and says so.
-    def scan_over(grants: Sequence[UbsHoldingsGrant]) -> _Scan:
-        return _scan_lots(grants, orders, base_year, holdings.as_of, strike_overrides, derived)
-
-    candidates = live
-    scan = scan_over(candidates)
-    for _ in range(_MAX_PASSES):
-        final = _final_strikes(candidates, scan.strikes, strike_overrides, derived)
-        eligible = [
-            h
-            for h in candidates
-            if h.grant_id in final and h.outstanding + scan.exercised.get(h.grant_id, 0) > 0
-        ]
-        if len(eligible) == len(candidates):
-            break
-        candidates = eligible
-        scan = scan_over(candidates)
-    else:
-        scan = _Scan({}, scan.strikes, [*scan.warnings, _NO_CONVERGENCE_WARNING])
+    # Lots match grants by exact ID only, so ONE pass attributes them; strikes and
+    # pruning never affect the matching. A grant left with no shares or no strike
+    # is not emitted, and the netting (which sees only the emitted grants) counts
+    # its lots as unattributed income -- the build warns about each such grant.
+    scan = _scan_lots(live, orders, base_year, holdings.as_of)
     warnings.extend(scan.warnings)
     exercised, strikes = scan.exercised, scan.strikes
 
@@ -445,7 +383,14 @@ def build_ubs_grants(
                 expiry_year=expiry,
             )
         )
-    warnings.extend(_type_status_warnings(kept))
+    emitted = {r.grant_id for r in rows if r.strike is not None}
+    for gid in sorted(scan.matched - emitted):
+        warnings.append(
+            f"Grant {gid}: its exercise orders are not applied to any grant (the grant has no "
+            "shares or no known strike), so their income counts as unattributed."
+        )
+    kept_ids = {h.grant_id for h in kept}
+    warnings.extend(_type_status_warnings([h for h in holdings.grants if h.grant_id in kept_ids]))
     grants = tuple(
         StockGrant(
             year=r.issue_date.year,

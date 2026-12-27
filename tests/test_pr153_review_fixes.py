@@ -73,15 +73,14 @@ GRANT_A = StockGrant(year=2019, strike=100.0, shares=1000, expiry_year=2030, gra
 # --- grant ID, then year + strike, in the holdings scan ----------------------
 
 
-def test_scan_lots_falls_back_to_year_and_saved_strike() -> None:
+def test_scan_lots_never_falls_back_to_year_and_strike() -> None:
     grants = (UbsHoldingsGrant("N-100", date(2019, 3, 5), 1000, 600),)
     holdings = UbsHoldings(grants, date(2026, 12, 26))
     order = _order("R1", date(YEAR, 5, 1), _lot("ZZZ999", 2019, 100.0, 400))
-    unsaved = build_ubs_grants(holdings, [order], {}, YEAR)
-    assert unsaved.rows[0].start_shares == 600  # no strike to match on: left unmatched
     saved = build_ubs_grants(holdings, [order], {"N-100": 100.0}, YEAR)
-    assert saved.rows[0].exercised_base_year == 400
-    assert saved.rows[0].start_shares == 1000
+    assert saved.rows[0].exercised_base_year == 0  # same year and strike, other ID: unmatched
+    assert saved.rows[0].start_shares == 600
+    assert any("ZZZ999" in w for w in saved.warnings)
 
 
 def test_holdings_older_than_the_base_year_warn() -> None:
