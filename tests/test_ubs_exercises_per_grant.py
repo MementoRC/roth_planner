@@ -88,26 +88,30 @@ def _hh(*grants: StockGrant) -> Household:
 # --- matching -------------------------------------------------------------
 
 
-def test_lot_matches_grant_by_id_with_tolerant_rules() -> None:
-    order = _order("R1", date(TAX_YEAR, 5, 1), _lot("111", 2019, 100.0, 400))
+def test_lot_matches_grant_by_its_exact_id() -> None:
+    order = _order("R1", date(TAX_YEAR, 5, 1), _lot("N000111", 2019, 100.0, 400))
     result = ubs_grant_exercises([order], [GRANT_LATE, GRANT_SOON], TAX_YEAR)
     assert result.shares_by_grant == {"N000111": 400}
     assert result.dollars_by_grant == {"N000111": pytest.approx(40_000.0)}
     assert result.warnings == ()
 
 
-def test_lot_falls_back_to_year_and_strike_when_grant_id_empty() -> None:
-    grant = StockGrant(year=2019, strike=100.0, shares=1000, expiry_year=2030)
-    order = _order("R1", date(TAX_YEAR, 5, 1), _lot("999999", 2019, 100.004, 250))
-    result = ubs_grant_exercises([order], [grant], TAX_YEAR)
-    assert result.shares_by_grant == {grant.key(): 250}
-    assert result.warnings == ()
-
-
-def test_lot_with_unmatched_id_uses_year_and_strike() -> None:
-    order = _order("R1", date(TAX_YEAR, 5, 1), _lot("777777", 2020, 130.0, 100))
+@pytest.mark.parametrize("number", ["111", "N0111", "n000111", "N-000111", "000111"])
+def test_a_near_miss_id_is_not_matched_even_with_the_same_year_and_strike(number: str) -> None:
+    order = _order("R1", date(TAX_YEAR, 5, 1), _lot(number, 2019, 100.0, 400))
     result = ubs_grant_exercises([order], [GRANT_LATE, GRANT_SOON], TAX_YEAR)
-    assert result.shares_by_grant == {"N000222": 100}
+    assert result.shares_by_grant == {}
+    assert result.unattributed_dollars > 0
+    assert len(result.warnings) == 1
+    assert number in result.warnings[0]
+
+
+def test_grants_without_an_id_never_take_a_lot() -> None:
+    grant = StockGrant(year=2019, strike=100.0, shares=1000, expiry_year=2030)
+    order = _order("R1", date(TAX_YEAR, 5, 1), _lot("999999", 2019, 100.0, 250))
+    result = ubs_grant_exercises([order], [grant], TAX_YEAR)
+    assert result.shares_by_grant == {}
+    assert result.unattributed_dollars > 0
 
 
 def test_unmatched_lot_warns_and_is_not_applied() -> None:
@@ -120,19 +124,7 @@ def test_unmatched_lot_warns_and_is_not_applied() -> None:
     assert "R1" in result.warnings[0]
 
 
-def test_ambiguous_year_and_strike_warns_and_is_not_applied() -> None:
-    twins = [
-        StockGrant(year=2019, strike=100.0, shares=500, expiry_year=2029),
-        StockGrant(year=2019, strike=100.0, shares=500, expiry_year=2030),
-    ]
-    order = _order("R1", date(TAX_YEAR, 5, 1), _lot("999999", 2019, 100.0, 100))
-    result = ubs_grant_exercises([order], twins, TAX_YEAR)
-    assert not result.shares_by_grant
-    assert result.unattributed_dollars > 0
-    assert "share its grant year and strike" in result.warnings[0]
-
-
-def test_ambiguous_grant_number_warns_and_is_not_applied() -> None:
+def test_a_partial_grant_number_is_not_applied_to_either_candidate() -> None:
     grants = [
         StockGrant(year=2019, strike=100.0, shares=500, expiry_year=2029, grant_id="AB12345"),
         StockGrant(year=2019, strike=100.0, shares=500, expiry_year=2030, grant_id="CD12345"),
@@ -141,7 +133,7 @@ def test_ambiguous_grant_number_warns_and_is_not_applied() -> None:
     result = ubs_grant_exercises([order], grants, TAX_YEAR)
     assert not result.shares_by_grant
     assert result.unattributed_dollars > 0
-    assert "several grants" in result.warnings[0]
+    assert "12345" in result.warnings[0]
 
 
 def test_other_year_orders_are_ignored() -> None:

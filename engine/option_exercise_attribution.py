@@ -18,14 +18,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
 from models.grants import StockGrant, aggregate_by_key
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 
-# A strike matches a lot's grant price within a cent.
-_STRIKE_TOLERANCE = 0.01
+# A strike matches a lot's grant price within a cent (inclusive).
+_STRIKE_TOLERANCE = Decimal("0.01")
 
 
 def _normalize_grant_id(gid: str) -> str:
@@ -170,30 +171,24 @@ class GrantExercises:
         )
 
 
-def _match_lot(
-    lot: UbsExerciseLot, grants: Sequence[StockGrant], known_norm: dict[str, str]
-) -> tuple[StockGrant | None, str]:
-    """The one grant *lot* belongs to, or ``(None, reason)``.
+def strikes_match(a: float, b: float) -> bool:
+    """True when two strikes are within one cent (inclusive), compared in Decimal."""
+    return abs(Decimal(str(a)) - Decimal(str(b))) <= _STRIKE_TOLERANCE
 
-    First the lot's grant number against ``grant_id`` (same tolerant rules as
-    the FinExtract remap); when that finds nothing, the grant year and strike
-    (within a cent). More than one candidate is never guessed at.
+
+def match_lot_to_grant(lot: UbsExerciseLot, grant_ids: Iterable[str]) -> tuple[str | None, str]:
+    """The grant ID *lot* belongs to, or ``(None, reason)``.
+
+    THE UBS attribution rule, shared by the holdings build (start-of-year shares)
+    and the exercise netting: the lot's grant number must EQUAL a grant's ID
+    (surrounding whitespace aside). No substring, no normalisation, no case
+    folding and no year/strike fallback -- a near miss is unattributed.
     """
-    gid, ambiguous, _ = resolve_grant_id(lot.grant_number, known_norm)
-    if gid:
-        return next(g for g in grants if g.grant_id == gid), ""
-    if ambiguous:
-        return None, f"its grant number matches several grants {sorted(ambiguous)}"
-    candidates = [
-        g
-        for g in grants
-        if g.year == lot.grant_date.year and abs(g.strike - lot.grant_price) <= _STRIKE_TOLERANCE
-    ]
-    if len(candidates) == 1:
-        return candidates[0], ""
-    if candidates:
-        return None, f"{len(candidates)} grants share its grant year and strike"
-    return None, "no grant has its grant number, or its grant year and strike"
+    number = lot.grant_number.strip()
+    for gid in grant_ids:
+        if number and gid.strip() == number:
+            return gid, ""
+    return None, "no grant has this exact grant number"
 
 
 def ubs_grant_exercises(
@@ -206,7 +201,8 @@ def ubs_grant_exercises(
     figures and named in a warning -- never dropped silently.
     """
     lots = aggregate_by_key(list(grants))
-    known_norm = known_grant_ids(lots)
+    grant_ids = [g.grant_id for g in lots if g.grant_id]
+    strikes_by_key = {g.key(): g.strike for g in lots}
     dollars: dict[str, float] = {}
     shares: dict[str, int] = {}
     warnings: list[str] = []
@@ -215,11 +211,26 @@ def ubs_grant_exercises(
         if order.execution_date.year != tax_year:
             continue
         for lot in order.lots:
-            grant, reason = _match_lot(lot, lots, known_norm)
+            key, reason = match_lot_to_grant(lot, grant_ids)
             # An underwater lot (sold below its strike) has no negative income:
             # it must never reduce the year's other option income.
             income = max(lot.bargain_element, 0.0)
-            if grant is None:
+            if key is not None and lot.grant_price <= 0:
+                # A zero/negative lot price would overstate the spread: use the
+                # grant's own resolved strike instead (no strike, no income).
+                strike = strikes_by_key.get(key, 0.0)
+                income = (
+                    max(lot.gross_proceeds - strike * lot.execution_quantity, 0.0)
+                    if strike > 0
+                    else 0.0
+                )
+                if strike <= 0:
+                    warnings.append(
+                        f"UBS order {order.reference_number}, grant {lot.grant_number}: the lot "
+                        "has no valid price and the grant has no valid strike, so its "
+                        f"{lot.execution_quantity:,} shares are counted but no income."
+                    )
+            if key is None:
                 unattributed += income
                 warnings.append(
                     f"UBS order {order.reference_number}, grant {lot.grant_number} "
@@ -228,7 +239,6 @@ def ubs_grant_exercises(
                     f"Its {income:,.2f} of income still counts in {tax_year}."
                 )
                 continue
-            key = grant.key()
             dollars[key] = dollars.get(key, 0.0) + income
             shares[key] = shares.get(key, 0) + lot.execution_quantity
     for grant in lots:

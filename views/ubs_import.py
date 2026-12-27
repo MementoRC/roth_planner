@@ -33,7 +33,7 @@ from engine.ubs_activity_store import (
     merge_ubs_orders,
     save_ubs_orders,
 )
-from engine.ubs_grants import EXPIRY_LABEL, STRIKE_UNKNOWN, VESTED_CAPTION, UbsGrantBuild
+from engine.ubs_grants import EXPIRY_LABEL, STRIKE_LOTS, VESTED_CAPTION, UbsGrantBuild
 from engine.ubs_history_csv import parse_ubs_history_text
 from engine.ubs_holdings_csv import as_of_from_filename, parse_ubs_holdings_text
 from engine.ubs_holdings_store import (
@@ -57,10 +57,13 @@ def import_holdings_text(name: str, text: str, today: date) -> tuple[bool, str]:
         return False, f"{name}: " + " ".join(parsed.warnings)
     save_ubs_holdings(parsed)
     dated = "" if as_of else " (as-of date taken from the upload date)"
-    return True, (
+    message = (
         f"Imported {len(parsed.grants)} option grant(s) from {name}, as of "
         f"{parsed.as_of.isoformat() if parsed.as_of else 'unknown'}{dated}."
     )
+    # A successful import still reports what it could not read (it is shown through
+    # the persistent notices, which outlive the rerun the import triggers).
+    return True, " ".join([message, *parsed.warnings])
 
 
 def import_history_text(name: str, text: str) -> tuple[bool, str]:
@@ -226,6 +229,8 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
         return False
     if not build.rows:
         container.info("The imported holdings hold no option grants with shares.")
+        for warning in build.warnings:
+            container.warning(warning)
         return True
     rows = [
         {
@@ -252,26 +257,53 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
         f"{base_year} (from your per-order CSVs). Grants are held for the household. "
         f"{VESTED_CAPTION}"
     )
-    for row in (r for r in build.rows if r.strike_source == STRIKE_UNKNOWN):
-        _render_strike_editor(container, row.grant_id)
+    for row in (r for r in build.rows if r.strike_source != STRIKE_LOTS):
+        _render_strike_editor(container, row.grant_id, row.strike, row.strike_source)
     for warning in build.warnings:
         container.warning(warning)
     return True
 
 
-def _render_strike_editor(container, grant_id: str) -> None:
+def strike_to_save(entered: float, current: float | None, edited: bool = False) -> float | None:
+    """The strike to save as the user's entry, or None when nothing was changed.
+
+    The editor is prefilled with the current strike (possibly derived from the
+    holdings value); saving it untouched must not turn that into "your entry".
+    A deliberate edit counts even when it rounds to the same cent: the widget is
+    *edited*, or the value differs from the prefill at full precision.
+    """
+    if entered <= 0:
+        return None
+    if edited or current is None or entered != current:
+        return entered
+    return None
+
+
+def _mark_edited(flag_key: str) -> None:
+    st.session_state[flag_key] = True
+
+
+def _render_strike_editor(
+    container, grant_id: str, current: float | None, source: str = ""
+) -> None:
+    # Keyed on the current strike and its source, so a reimport resets the prefill.
+    suffix = f"{grant_id}_{source}_{current}"
+    edited_key = f"ubs_strike_edited_{suffix}"
     strike = container.number_input(
         f"Strike for grant {grant_id}",
         min_value=0.0,
-        value=0.0,
+        value=current or 0.0,
         step=1.0,
         format="%.2f",
-        key=f"ubs_strike_{grant_id}",
+        key=f"ubs_strike_{suffix}",
+        on_change=_mark_edited,
+        args=(edited_key,),
     )
-    clicked = container.button(f"Save strike for {grant_id}", key=f"ubs_strike_btn_{grant_id}")
-    if clicked and strike > 0:
+    clicked = container.button(f"Save strike for {grant_id}", key=f"ubs_strike_btn_{suffix}")
+    to_save = strike_to_save(strike, current, bool(st.session_state.get(edited_key)))
+    if clicked and to_save is not None:
         try:
-            save_strike_override(grant_id, strike)
+            save_strike_override(grant_id, to_save)
         except CorruptDocumentError as exc:
             container.error(f"Strike not saved: {exc}")
         else:
