@@ -831,6 +831,78 @@ def test_a_zero_priced_lot_nets_its_shares_but_does_not_set_the_strike() -> None
     assert netted.shares_by_grant == {"D-1": 5}
 
 
+def test_grant_ids_are_canonical_once_so_padded_repeats_merge_into_one_grant() -> None:
+    padded = UbsHoldingsGrant(
+        " D-1 ", date(2017, 3, 5), 500, 100, "NQO", "Vested", 500.0, price=10.0
+    )
+    plain = UbsHoldingsGrant("D-1", date(2017, 3, 5), 500, 200, "NQO", "Vested", 1000.0, price=10.0)
+    assert padded.grant_id == "D-1"
+    orders = _orders(_lot("D-1", 5.0, 3))
+    build = build_ubs_grants(
+        UbsHoldings((padded, plain), date(2026, 12, 26)), orders, {}, BASE_YEAR
+    )
+    assert [(r.grant_id, r.outstanding, r.exercised_base_year) for r in build.rows] == [
+        ("D-1", 300, 3)
+    ]
+
+
+def test_a_zero_priced_lot_takes_its_income_from_the_grants_resolved_strike() -> None:
+    from engine.option_exercise_attribution import ubs_grant_exercises
+
+    orders = _orders(_lot("D-1", 0.0, 5))  # gross 500
+    _, build = _derived(_row("D-1", "3/5/2017", "1,000", "600", today="1,200.00"), orders=orders)
+    netted = ubs_grant_exercises(orders, list(build.grants), BASE_YEAR)
+    assert netted.shares_by_grant == {"D-1": 5}
+    assert netted.dollars_by_grant == {"D-1": pytest.approx(500.0 - 8.0 * 5)}
+
+
+def test_a_zero_priced_lot_of_a_grant_without_a_valid_strike_counts_shares_not_income() -> None:
+    from engine.option_exercise_attribution import ubs_grant_exercises
+    from models.grants import StockGrant
+
+    grant = StockGrant(year=2017, strike=0.0, shares=1000, expiry_year=2027, grant_id="D-1")
+    orders = _orders(_lot("D-1", 0.0, 5))
+    netted = ubs_grant_exercises(orders, [grant], BASE_YEAR)
+    assert netted.shares_by_grant == {"D-1": 5}
+    assert netted.dollars_by_grant == {"D-1": 0.0}
+    assert any("D-1" in w and "no valid strike" in w for w in netted.warnings)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_a_non_finite_saved_value_or_price_is_rejected_never_aborts_the_build(bad: float) -> None:
+    on_value = UbsHoldingsGrant("N-1", date(2020, 1, 1), 5, 5, todays_value=bad, price=10.0)
+    on_price = UbsHoldingsGrant("N-2", date(2020, 1, 1), 5, 5, todays_value=20.0, price=bad)
+    build = build_ubs_grants(
+        UbsHoldings((on_value, on_price), date(2026, 12, 26)), [], {}, BASE_YEAR
+    )
+    assert {r.strike_source for r in build.rows} == {"unknown"}
+    assert any("N-1" in w and "not a finite" in w for w in build.warnings)
+    assert any("N-2" in w and "not a finite" in w for w in build.warnings)
+
+
+def test_the_build_warnings_show_even_when_every_grant_is_pruned(monkeypatch) -> None:
+    import types
+
+    import views.ubs_import as ubs_import
+
+    _, build = _derived(_row("D-1", "3/5/2017", "100", "0", today="abc"))
+    assert build.rows == ()
+    build = ubs_import.UbsGrantBuild(build.rows, build.grants, ("kept warning",), build.as_of)
+    shown: list[tuple[str, str]] = []
+
+    class _Box:
+        def info(self, text: str) -> None:
+            shown.append(("info", text))
+
+        def warning(self, text: str) -> None:
+            shown.append(("warning", text))
+
+    state = {ubs_import.BUILD_KEY: build}
+    monkeypatch.setattr(ubs_import, "st", types.SimpleNamespace(session_state=state))
+    assert ubs_import.render_ubs_grants_table(_Box(), BASE_YEAR)
+    assert ("warning", "kept warning") in shown
+
+
 def test_type_and_status_are_checked_on_every_row_of_a_repeated_id() -> None:
     first = _row("D-2", "3/5/2017", "500", "100", today="500.00")
     second = _row("D-2", "3/5/2017", "500", "200", today="1,000.00").replace("Vested", "Weird")

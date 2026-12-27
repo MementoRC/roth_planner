@@ -22,6 +22,7 @@ Pure functions, no Streamlit, no I/O.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
@@ -182,6 +183,13 @@ def _merge_repeated_ids(
     merged: list[UbsHoldingsGrant] = []
     derived: dict[str, float | None] = {}
     for gid, group in groups.items():
+        if any(
+            v is not None and not math.isfinite(v) for h in group for v in (h.price, h.todays_value)
+        ):
+            warnings.append(
+                f"Grant {gid}: a saved holdings price or Today's Value is not a finite number, "
+                "so no strike is derived from it."
+            )
         if len({h.issue_date for h in group}) > 1:
             warnings.append(
                 f"Grant {gid} appears more than once with a different issue date; it is left out."
@@ -245,7 +253,9 @@ def derive_strike(h: UbsHoldingsGrant) -> float | None:
     rounded strike lies strictly between 0 and P.
     """
     value, price = h.todays_value, h.price
-    if price is None or price <= 0 or h.outstanding <= 0 or value is None or value <= 0:
+    if price is None or value is None or not (math.isfinite(price) and math.isfinite(value)):
+        return None  # missing, or a saved NaN/inf: rejected before any Decimal operation
+    if price <= 0 or h.outstanding <= 0 or value <= 0:
         return None
     try:
         strike = (_dec(price) - _dec(value) / h.outstanding).quantize(_CENT, ROUND_HALF_UP)

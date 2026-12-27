@@ -202,6 +202,7 @@ def ubs_grant_exercises(
     """
     lots = aggregate_by_key(list(grants))
     grant_ids = [g.grant_id for g in lots if g.grant_id]
+    strikes_by_key = {g.key(): g.strike for g in lots}
     dollars: dict[str, float] = {}
     shares: dict[str, int] = {}
     warnings: list[str] = []
@@ -214,6 +215,21 @@ def ubs_grant_exercises(
             # An underwater lot (sold below its strike) has no negative income:
             # it must never reduce the year's other option income.
             income = max(lot.bargain_element, 0.0)
+            if key is not None and lot.grant_price <= 0:
+                # A zero/negative lot price would overstate the spread: use the
+                # grant's own resolved strike instead (no strike, no income).
+                strike = strikes_by_key.get(key, 0.0)
+                income = (
+                    max(lot.gross_proceeds - strike * lot.execution_quantity, 0.0)
+                    if strike > 0
+                    else 0.0
+                )
+                if strike <= 0:
+                    warnings.append(
+                        f"UBS order {order.reference_number}, grant {lot.grant_number}: the lot "
+                        "has no valid price and the grant has no valid strike, so its "
+                        f"{lot.execution_quantity:,} shares are counted but no income."
+                    )
             if key is None:
                 unattributed += income
                 warnings.append(

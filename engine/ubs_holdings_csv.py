@@ -63,6 +63,11 @@ class UbsHoldingsGrant:
     available_value: float | None = None  # "Available Value @P": vested part only; display
     price: float | None = None  # P of this row's own "Today's Value @P (USD)" header
 
+    def __post_init__(self) -> None:
+        # The grant ID is canonical from here on (grouping, matching, emission and the
+        # netting all see the same string): surrounding whitespace is stripped ONCE.
+        object.__setattr__(self, "grant_id", self.grant_id.strip())
+
 
 @dataclass(frozen=True)
 class UbsHoldings:

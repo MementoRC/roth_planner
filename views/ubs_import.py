@@ -229,6 +229,8 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
         return False
     if not build.rows:
         container.info("The imported holdings hold no option grants with shares.")
+        for warning in build.warnings:
+            container.warning(warning)
         return True
     rows = [
         {
