@@ -150,7 +150,10 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
             continue
         if _is_label(row):
             label = row[0].strip().lower()
-            in_options = False
+            # Real exports carry ONE shared header row above every section label;
+            # an options label that follows an already-seen header opens the block.
+            in_options = bool(cols) and OPTIONS_LABEL in label
+            options_header_seen = options_header_seen or in_options
             continue
         if row[0].strip() == ID_HEADER:
             cols = _column_map(row)
@@ -159,6 +162,7 @@ def parse_ubs_holdings_text(text: str, as_of: date | None = None) -> UbsHoldings
             continue
         if row[0].strip() == "Source":  # the acquisition-date block's header
             in_options = False
+            cols = {}
             continue
         if in_options:
             grant = _grant_from_row(row, cols)

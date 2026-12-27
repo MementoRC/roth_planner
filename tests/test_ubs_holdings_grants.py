@@ -135,6 +135,40 @@ def test_holdings_without_options_block_warns() -> None:
     assert any("No Stock Options block" in w for w in parsed.warnings)
 
 
+# The export UBS really produces: ONE shared header row near the top, then the
+# section label rows (the header is NOT repeated under each label).
+HEADER_FIRST_TEXT = "\n".join(
+    [
+        '"HOLDINGS"',
+        '"Filtered by - Issue Date: All, Outstanding: Include 0 Outstanding",,,,,,,,',
+        HEADER,
+        '"TOTAL","","","","9,999.00","9,999.00","","",""',
+        '"Awards",,,,,,,,',
+        '"Restricted Stock Awards/Units",,,,,,,,',
+        _row("R-1", "1/2/2022", "50.00", "50.00", "RSU"),
+        '"SUBTOTAL","","","","50.00","50.00","","",""',
+        "",
+        '"Stock Options",,,,,,,,',
+        _row("N-100", "3/5/2017", "1,000.00", "600.00"),
+        _row("N-200", "4/6/2019", "2,000.00", "1,000.00"),
+        '"SUBTOTAL","","","","3,000.00","1,600.00","","",""',
+        "",
+        '"Filtered by - Acquisition Date: All, Shares Available: Include",,,,,,,',
+        '"Source","Acquisition Date (m/d/yyyy)","Shares Available","Shares Unavailable","Action"',
+        '"ESPP","1/1/2024","10.00","0.00",""',
+        '"Employee Stock Purchase Plan",,,,',
+        _row("E-1", "2/2/2024", "7.00", "7.00", "ESPP"),
+        "",
+    ]
+)
+
+
+def test_holdings_with_one_shared_header_row_parses_the_options_block() -> None:
+    parsed = parse_ubs_holdings_text(HEADER_FIRST_TEXT, date(2026, 12, 26))
+    assert [g.grant_id for g in parsed.grants] == ["N-100", "N-200"]
+    assert parsed.warnings == ()
+
+
 def test_holdings_as_of_from_file_name() -> None:
     assert as_of_from_filename("UBS_Holdings_12_26_2026.csv") == date(2026, 12, 26)
     assert as_of_from_filename("UBS_Holdings_12_26_2026 (1).csv") == date(2026, 12, 26)

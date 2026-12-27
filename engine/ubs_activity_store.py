@@ -36,6 +36,22 @@ class UbsActivityStoreError(CorruptDocumentError):
     """
 
 
+def merge_ubs_orders(
+    existing: Sequence[UbsActivityOrder], new: Sequence[UbsActivityOrder]
+) -> list[UbsActivityOrder]:
+    """Merge *new* orders into *existing*, deduped by ``reference_number``.
+
+    Never a wholesale replace: each CSV export holds exactly ONE order, and a
+    browser's repeated downloads (``name.csv``, ``name (1).csv``, ...) parse to
+    DISTINCT orders, so dropping earlier ones would understate the STCG
+    correction. A *new* order sharing an *existing* order's reference number
+    wins, as a corrected re-upload of the same order.
+    """
+    merged = {o.reference_number: o for o in existing}
+    merged.update({o.reference_number: o for o in new})
+    return list(merged.values())
+
+
 def _lot_to_dict(lot: UbsExerciseLot) -> dict[str, Any]:
     data = asdict(lot)
     data["grant_date"] = lot.grant_date.isoformat()
