@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
 from engine.ubs_activity_store import UbsActivityStoreError
 from models.ytd_income import YTDSnapshot
+from views import ubs_import as ubs_import_mod
 from views.ytd_income._partials import _sync_scan as sync_scan_mod
 
 # ---------------------------------------------------------------------------
@@ -191,6 +192,7 @@ class TestUploadParseMergeSave:
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(sync_scan_mod, "st", mock_st))
+            stack.enter_context(patch.object(ubs_import_mod, "st", mock_st))
             stack.enter_context(
                 patch.object(sync_scan_mod, "load_ubs_orders", return_value=existing)
             )
@@ -207,7 +209,7 @@ class TestUploadParseMergeSave:
 
 class TestBadCsvDoesNotPoisonGoodOnes:
     def test_bad_file_reported_good_file_still_saved(self) -> None:
-        mock_st, _state = _mock_st(
+        mock_st, state = _mock_st(
             session_extra={"instance_owner": "you"},
             uploaded_files=[
                 _FakeUploadedFile("bad.csv", "not,a,valid,ubs,export\n"),
@@ -218,6 +220,7 @@ class TestBadCsvDoesNotPoisonGoodOnes:
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(sync_scan_mod, "st", mock_st))
+            stack.enter_context(patch.object(ubs_import_mod, "st", mock_st))
             stack.enter_context(patch.object(sync_scan_mod, "load_ubs_orders", return_value=[]))
             mock_save = stack.enter_context(patch.object(sync_scan_mod, "save_ubs_orders"))
             _patch_recompute_path(stack)
@@ -225,9 +228,89 @@ class TestBadCsvDoesNotPoisonGoodOnes:
                 ledger={"koinly": {}, "brokerage": {}}, identity_set=True
             )
 
-        errors = [c.args[0] for c in mock_st.error.call_args_list]
-        assert any("bad.csv" in e for e in errors), errors
+        # The import succeeded, so the page reruns: the error is queued, not drawn.
+        queued = state[ubs_import_mod.NOTICES_KEY]
+        assert any(k == "error" and "bad.csv" in t and "not recognised" in t for k, t in queued)
+        mock_st.rerun.assert_called_once()
 
         mock_save.assert_called_once()
         saved_refs = {o.reference_number for o in mock_save.call_args.args[0]}
         assert saved_refs == {"FA-GOOD"}
+
+
+class TestNoticesSurviveTheRerun:
+    def test_queued_notices_are_shown_on_the_next_run_once(self) -> None:
+        mock_st, state = _mock_st()
+        ubs_import_mod.stash_notices(state, [("error", "x.csv: not recognised (why).")])
+
+        with patch.object(ubs_import_mod, "st", mock_st):
+            ubs_import_mod.show_pending_notices()
+            ubs_import_mod.show_pending_notices()
+
+        assert [c.args[0] for c in mock_st.error.call_args_list] == ["x.csv: not recognised (why)."]
+        assert state[ubs_import_mod.NOTICES_KEY] == []
+
+
+_HOLDINGS_CSV = "\n".join(
+    [
+        '"HOLDINGS"',
+        '"ID","Issue Date (m/d/yyyy)","Type","Status","Granted","Outstanding"',
+        '"Stock Options",,,,,',
+        '"N-1","3/5/2017","NQO","Vested","100.00","60.00"',
+        "",
+    ]
+)
+_HISTORY_CSV = "\n".join(
+    [
+        "ACTIVITY",
+        '"Entry Date(m/d/yyyy)","Exercise Quantity","Reference Number"',
+        '"3/15/2026","40","FA-1"',
+        "",
+    ]
+)
+
+
+class TestOneBoxDetectsEveryKind:
+    def test_each_file_is_routed_by_its_detected_kind(self) -> None:
+        captured: list[list] = []
+
+        def take_orders(orders):
+            captured.append(orders)
+            return [("success", "orders stored")]
+
+        with (
+            patch.object(
+                ubs_import_mod, "import_holdings_text", return_value=(True, "grants saved")
+            ) as holdings,
+            patch.object(
+                ubs_import_mod, "import_history_text", return_value=(True, "history saved")
+            ) as history,
+        ):
+            notices, saved = ubs_import_mod.import_option_exercise_files(
+                [
+                    ("h.csv", _HOLDINGS_CSV.encode()),
+                    ("o.csv", _order_csv("FA-1").encode()),
+                    ("x.csv", _HISTORY_CSV.encode()),
+                    ("junk.csv", b"not,a,ubs,file\n"),
+                ],
+                take_orders,
+                date(2026, 12, 26),
+            )
+
+        holdings.assert_called_once()
+        history.assert_called_once()
+        assert [[o.reference_number for o in orders] for orders in captured] == [["FA-1"]]
+        texts = [t for _, t in notices]
+        assert any("h.csv: detected as grants/holdings" in t for t in texts)
+        assert any("o.csv: detected as exercise order" in t for t in texts)
+        assert any("x.csv: detected as exercise history" in t for t in texts)
+        assert any("junk.csv: not recognised" in t for t in texts)
+        assert saved is True
+
+    def test_an_unrecognised_file_alone_saves_nothing(self) -> None:
+        notices, saved = ubs_import_mod.import_option_exercise_files(
+            [("junk.csv", b"not,a,ubs,file\n")], lambda _orders: [], date(2026, 12, 26)
+        )
+        assert saved is False
+        assert notices[0][0] == "error"
+        assert "junk.csv: not recognised" in notices[0][1]

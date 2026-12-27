@@ -2,7 +2,7 @@ import functools
 import hashlib
 import logging
 from collections.abc import Callable, MutableMapping, Sequence
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any, NamedTuple
 
 import streamlit as st
@@ -72,15 +72,13 @@ from engine.ssa_statement_pdf import (
     statement_age_notice,
 )
 from engine.store import CorruptStoreError
-from engine.ubs_activity_csv import (
-    KIND_ORDER,
-    UbsActivityOrder,
-    UbsActivityParseError,
-    classify_ubs_csv_text,
-    federal_withholding,
-    parse_ubs_activity_text,
+from engine.ubs_activity_csv import UbsActivityOrder, federal_withholding
+from engine.ubs_activity_store import (
+    UbsActivityStoreError,
+    load_ubs_orders,
+    merge_ubs_orders,
+    save_ubs_orders,
 )
-from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders, save_ubs_orders
 from engine.ubs_exercise_ytd import (
     apply_ubs_exercise_income,
     correct_ubs_option_basis,
@@ -99,7 +97,7 @@ from views._shared import (
     run_uploaded_scan,
 )
 from views._store_transaction import store_transaction
-from views.ubs_import import render_ubs_holdings_import, route_other_export
+from views.ubs_import import render_option_exercise_import
 
 
 def _persist_statement_folder_on_edit() -> None:
@@ -443,22 +441,7 @@ def _apply_ubs_correction(
     return warnings
 
 
-def _merge_ubs_orders(
-    existing: Sequence[UbsActivityOrder], new: Sequence[UbsActivityOrder]
-) -> list[UbsActivityOrder]:
-    """Merge *new* UBS orders into *existing*, deduped by
-    ``reference_number`` -- never a wholesale replace. Each CSV export holds
-    exactly ONE order, and a browser's repeated re-downloads land as
-    ``name.csv``, ``name (1).csv``, ``name (2).csv``, which parse to
-    DISTINCT orders (see ``engine.ubs_activity_csv``'s module docstring) --
-    losing previously-uploaded orders here would silently understate the
-    STCG correction. A *new* order sharing an *existing* order's
-    ``reference_number`` wins, treated as a corrected re-upload of the same
-    order.
-    """
-    merged = {o.reference_number: o for o in existing}
-    merged.update({o.reference_number: o for o in new})
-    return list(merged.values())
+_merge_ubs_orders = merge_ubs_orders
 
 
 # Session keys _write_scan_result changes, put back if its transaction rolls back.
@@ -1003,55 +986,36 @@ def _render_ubs_csv_uploader(*, ledger: PdfLedger, identity_set: bool) -> None:
     correction/exercise-income takes effect without requiring a separate
     "Scan folder" or "Apply to YTD snapshot" click.
     """
-    st.markdown("##### Import UBS option-exercise CSVs")
-    st.caption(
-        'Upload UBS "ACTIVITY" CSV exports for NQO same-day-sale exercises -- '
-        "corrects the double-counted short-term capital gain in your brokerage "
-        "statement and records the ordinary exercise income separately. One "
-        "order per file; re-uploading the same order is safe, it replaces "
-        "itself rather than duplicating."
-    )
-    uploaded = st.file_uploader(
-        "UBS ACTIVITY CSV exports",
-        type=["csv"],
-        accept_multiple_files=True,
-        key="ubs_csv_upload",
-    )
-    if not identity_set:
-        st.caption(
-            "Importing is unavailable until this planner instance has an "
+    render_option_exercise_import(
+        "ubs_csv_upload",
+        lambda orders: _import_ubs_orders(orders, ledger),
+        caption=(
+            "Corrects the double-counted short-term capital gain in your brokerage "
+            "statement and records the ordinary exercise income separately. One "
+            "order per file; re-uploading the same order is safe, it replaces "
+            "itself rather than duplicating."
+        ),
+        button_key="import_ubs_csv_btn",
+        blocked_reason=(
+            None
+            if identity_set
+            else "Importing is unavailable until this planner instance has an "
             "owner — set it in **Review Changes**."
-        )
-    import_clicked = st.button(
-        "Import UBS CSV(s)", key="import_ubs_csv_btn", disabled=not identity_set
+        ),
     )
-    if not (import_clicked and uploaded):
-        return
 
-    new_orders: list[UbsActivityOrder] = []
-    failed = 0
-    for f in uploaded:
-        try:
-            text = f.getvalue().decode()
-            try:
-                new_orders.append(parse_ubs_activity_text(text))
-            except UbsActivityParseError:
-                kind = classify_ubs_csv_text(text)
-                if kind == KIND_ORDER:
-                    raise
-                # A holdings or history export among the order files: route it.
-                ok, message = route_other_export(f.name, text, kind, date.today())
-                (st.info if ok else st.error)(message)
-        except UbsActivityParseError as exc:
-            st.error(f"{f.name}: {exc}")
-            failed += 1
-        except UnicodeDecodeError as exc:
-            st.error(f"{f.name}: could not read as text: {exc}")
-            failed += 1
 
-    if not new_orders:
-        st.warning(f"No valid UBS CSV order parsed (0 of {len(uploaded)} file(s)).")
-        return
+def _import_ubs_orders(
+    new_orders: list[UbsActivityOrder], ledger: PdfLedger
+) -> list[tuple[str, str]]:
+    """Merge *new_orders* into the stored ones and recompute the YTD snapshot.
+
+    Returns the (kind, text) notices describing the outcome.
+    """
+    notices: list[tuple[str, str]] = []
+
+    def say(kind: str, text: str) -> None:
+        notices.append((kind, text))
 
     # One transaction (spec §2): the merged orders and the recomputed YTD
     # snapshot are saved together or not at all. A corrupt store must stop the
@@ -1074,38 +1038,38 @@ def _render_ubs_csv_uploader(*, ledger: PdfLedger, identity_set: bool) -> None:
             st.session_state.ytd_snapshot = snap
             save_ytd_snapshot(snap)
     except UbsActivityStoreError as exc:
-        st.error(
-            f"UBS CSV(s) not imported: the stored UBS exercise data is unreadable ({exc}). "
+        say(
+            "error",
+            f"Exercise orders not imported: the stored exercise data is unreadable ({exc}). "
             "Importing now would overwrite the orders already stored. Repair or move "
-            "that file, then import again."
+            "that file, then import again.",
         )
-        return
+        return notices
 
     # Only after the commit: the checkbox write cannot be rolled back.
     _manual_entry_kept_explicit = not auto_deselect_manual_entry(st.session_state)
     total_bargain = sum(o.bargain_element for o in merged)
     total_withholding = sum(federal_withholding(o) for o in merged)
-    st.success(
+    say(
+        "success",
         md_dollars(
-            f"Imported {len(new_orders)} of {len(uploaded)} file(s) ({failed} failed). "
-            f"Now storing {len(merged)} UBS exercise order(s): "
+            f"Imported {len(new_orders)} exercise order(s); now storing {len(merged)}: "
             f"bargain element {fmt_dollars(total_bargain)}, "
             f"federal withholding {fmt_dollars(total_withholding)}."
-        )
+        ),
     )
 
     if _manual_entry_kept_explicit:
-        st.caption(
+        say(
+            "caption",
             "Manual entry stayed ON — you turned it on yourself, so this "
-            "import did not switch you back to synced-data display."
+            "import did not switch you back to synced-data display.",
         )
     for warning in ubs_warnings:
-        st.warning(warning)
-    # WARN, NEVER BLOCK: the writes above already completed -- this only
-    # withholds the immediate rerun so a fired warning survives to be seen,
-    # same idiom as _apply_ubs_correction's other call sites.
-    if not ubs_warnings:
-        st.rerun()
+        say("warning", warning)
+    # WARN, NEVER BLOCK: the writes above already completed; the warnings travel
+    # with the notices and survive the rerun the caller triggers.
+    return notices
 
 
 def render_ytd_finextract_sync(hh: Household) -> None:
@@ -1321,11 +1285,10 @@ def render_sync_scan_partial(hh: Household) -> ScanRenderContext:
         identity_set=identity_set,
     )
 
-    # UBS ACTIVITY CSV uploader -- sibling of the PDF uploader above, its own
+    # Option Exercise CSV uploader -- sibling of the PDF uploader above, its own
     # store (engine.ubs_activity_store), never touches "statement_by_account".
+    # One box also takes the grants/holdings and exercise-history exports.
     _render_ubs_csv_uploader(ledger=ledger, identity_set=identity_set)
-    # The option grants themselves (HOLDINGS CSV) and the history cross-check.
-    render_ubs_holdings_import("ytd")
 
     # Section 2 (statement review + Apply-to-YTD-snapshot, Koinly summary) is
     # NOT rendered here -- it is returned to the caller to render, see

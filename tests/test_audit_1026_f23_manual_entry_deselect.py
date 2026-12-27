@@ -10,6 +10,7 @@ from engine.pdf_import import PdfImportResult
 from engine.store import StoreUnavailableError
 from tests import test_sync_scan_ira_statements as ira_tests
 from tests import test_ubs_csv_uploader as ubs_tests
+from views import ubs_import as ubs_import_mod
 from views.ytd_income._partials import _sync_scan as sync_scan_mod
 
 
@@ -71,6 +72,7 @@ def _ubs_st() -> tuple:
 def _ubs_import(mock_st, save_ytd) -> None:
     with (
         patch.object(sync_scan_mod, "st", mock_st),
+        patch.object(ubs_import_mod, "st", mock_st),
         patch.object(sync_scan_mod, "load_ubs_orders", return_value=[]),
         patch.object(sync_scan_mod, "save_ubs_orders"),
         patch.object(sync_scan_mod, "save_ytd_snapshot", save_ytd),
@@ -90,7 +92,8 @@ def test_a_rolled_back_ubs_import_keeps_manual_entry_on(store):
 
 def test_a_committed_ubs_import_turns_manual_entry_off(store):
     mock_st, state = _ubs_st()
-    _ubs_import(mock_st, _ok)  # a UBS warning is returned, so no rerun fires
+    with pytest.raises(ira_tests._RerunError):  # a committed import reruns the page
+        _ubs_import(mock_st, _ok)
     assert state["ytd_manual_entry"] is False
 
 

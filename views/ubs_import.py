@@ -10,13 +10,29 @@ return a message, so they work without a Streamlit script run.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, MutableMapping
 from datetime import date
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
 from engine.store import CorruptDocumentError
-from engine.ubs_activity_csv import KIND_HISTORY, KIND_HOLDINGS
+from engine.ubs_activity_csv import (
+    KIND_HISTORY,
+    KIND_HOLDINGS,
+    KIND_ORDER,
+    UbsActivityOrder,
+    UbsActivityParseError,
+    classify_ubs_csv_text,
+    parse_ubs_activity_text,
+)
+from engine.ubs_activity_store import (
+    UbsActivityStoreError,
+    load_ubs_orders,
+    merge_ubs_orders,
+    save_ubs_orders,
+)
 from engine.ubs_grants import EXPIRY_LABEL, STRIKE_UNKNOWN, VESTED_CAPTION, UbsGrantBuild
 from engine.ubs_history_csv import parse_ubs_history_text
 from engine.ubs_holdings_csv import as_of_from_filename, parse_ubs_holdings_text
@@ -57,6 +73,34 @@ def import_history_text(name: str, text: str) -> tuple[bool, str]:
     return True, f"Stored {count} option-exercise entries from {name} for the cross-check."
 
 
+_KIND_LABELS = {KIND_HOLDINGS: "grants/holdings", KIND_HISTORY: "exercise history"}
+
+NOTICES_KEY = "_ubs_import_notices"
+"""Session-state key for (kind, text) messages that must outlive a ``st.rerun()``;
+``kind`` is the name of an ``st`` display call (success, info, warning, error, caption)."""
+
+
+def stash_notices(state: MutableMapping[str, Any], notices: Iterable[tuple[str, str]]) -> None:
+    """Queue *notices* in *state* so the next script run shows them."""
+    pending = state.get(NOTICES_KEY)
+    state[NOTICES_KEY] = [*(pending if isinstance(pending, list) else []), *notices]
+
+
+def pop_notices(state: MutableMapping[str, Any]) -> list[tuple[str, str]]:
+    """Take (and clear) the notices queued by :func:`stash_notices`."""
+    pending = state.get(NOTICES_KEY)
+    if not isinstance(pending, list) or not pending:
+        return []
+    state[NOTICES_KEY] = []
+    return pending
+
+
+def show_pending_notices() -> None:
+    """Render the notices queued before the last rerun."""
+    for kind, text in pop_notices(st.session_state):
+        getattr(st, kind)(text)
+
+
 def route_other_export(name: str, text: str, kind: str, today: date) -> tuple[bool, str]:
     """Import a holdings or history export found among per-order files."""
     if kind == KIND_HOLDINGS:
@@ -66,36 +110,113 @@ def route_other_export(name: str, text: str, kind: str, today: date) -> tuple[bo
     return False, f"{name}: not a holdings or history export."
 
 
-def render_ubs_holdings_import(key: str) -> None:
-    """Uploader for the UBS HOLDINGS CSV and the activity HISTORY CSV."""
-    st.markdown("##### Import UBS holdings CSV")
-    st.caption(
-        "Your option grants come from the UBS HOLDINGS export (file name "
-        "UBS_Holdings_MM_DD_YYYY.csv); a new import replaces the previous one. "
-        "The activity history CSV is only a cross-check of your per-order exercise files."
-    )
-    holdings = st.file_uploader("UBS holdings CSV", type=["csv"], key=f"{key}_holdings")
-    if st.button("Import UBS holdings CSV", key=f"{key}_holdings_btn") and holdings:
+Notice = tuple[str, str]
+OrderImporter = Callable[[list[UbsActivityOrder]], list[Notice]]
+
+_CSV_HELP = (
+    "Drop your exported CSVs here (grants/holdings, exercise orders, exercise history); "
+    "each file is detected automatically."
+)
+
+
+def _notice_failed(notices: Iterable[Notice]) -> bool:
+    return any(kind == "error" for kind, _ in notices)
+
+
+def import_option_exercise_files(
+    files: Iterable[tuple[str, bytes]], import_orders: OrderImporter, today: date
+) -> tuple[list[Notice], bool]:
+    """Detect each file with ``classify_ubs_csv_text`` and import it as what it is.
+
+    Returns the per-file notices (each names the kind detected, or "not
+    recognised") plus whether anything was saved. One bad file never blocks
+    the others. Exercise orders are collected and handed to *import_orders*
+    together, since they are merged and saved in one step.
+    """
+    notices: list[Notice] = []
+    orders: list[UbsActivityOrder] = []
+    saved = False
+    for name, raw in files:
         try:
-            ok, message = import_holdings_text(
-                holdings.name, holdings.getvalue().decode("utf-8-sig"), date.today()
-            )
-        except (UnicodeDecodeError, CorruptDocumentError) as exc:
-            ok, message = False, f"{holdings.name}: could not be imported ({exc})"
-        (st.success if ok else st.error)(message)
+            text = raw.decode("utf-8-sig")
+            kind = classify_ubs_csv_text(text)
+            if kind == KIND_ORDER:
+                orders.append(parse_ubs_activity_text(text))
+                notices.append(("info", f"{name}: detected as exercise order."))
+                continue
+            ok, message = route_other_export(name, text, kind, today)
+        except (UnicodeDecodeError, UbsActivityParseError, CorruptDocumentError) as exc:
+            notices.append(("error", f"{name}: not recognised ({exc})."))
+            continue
+        label = _KIND_LABELS[kind]
         if ok:
-            st.rerun()
-    history = st.file_uploader(
-        "UBS activity history CSV (cross-check)", type=["csv"], key=f"{key}_history"
+            notices.append(("success", f"{name}: detected as {label}. {message}"))
+        else:
+            notices.append(("error", f"{name}: detected as {label}, not imported. {message}"))
+        saved = saved or ok
+    if orders:
+        order_notices = import_orders(orders)
+        notices.extend(order_notices)
+        saved = saved or not _notice_failed(order_notices)
+    return notices, saved
+
+
+def save_orders_only(orders: list[UbsActivityOrder]) -> list[Notice]:
+    """Merge *orders* into the stored ones without touching the YTD snapshot."""
+    try:
+        merged = merge_ubs_orders(load_ubs_orders(), orders)
+        save_ubs_orders(merged)
+    except UbsActivityStoreError as exc:
+        return [("error", f"Exercise orders not imported: the stored data is unreadable ({exc}).")]
+    return [
+        (
+            "success",
+            f"Now storing {len(merged)} exercise order(s); the YTD import applies them "
+            "to this year's income.",
+        )
+    ]
+
+
+def render_option_exercise_import(
+    key: str,
+    import_orders: OrderImporter,
+    *,
+    caption: str | None = None,
+    button_key: str | None = None,
+    blocked_reason: str | None = None,
+) -> None:
+    """The one upload box for grants/holdings, exercise-order and exercise-history CSVs.
+
+    Messages are queued in session state before the rerun a successful import
+    triggers, then shown on the next run (the rerun would otherwise wipe them).
+    """
+    show_pending_notices()
+    st.markdown("##### Import option exercise CSVs")
+    if caption:
+        st.caption(caption)
+    uploaded = st.file_uploader(
+        "Option Exercise CSVs",
+        type=["csv"],
+        accept_multiple_files=True,
+        key=key,
+        help=_CSV_HELP,
     )
-    if st.button("Import UBS history CSV", key=f"{key}_history_btn") and history:
-        try:
-            ok, message = import_history_text(history.name, history.getvalue().decode("utf-8-sig"))
-        except (UnicodeDecodeError, CorruptDocumentError) as exc:
-            ok, message = False, f"{history.name}: could not be imported ({exc})"
-        (st.success if ok else st.error)(message)
-        if ok:
-            st.rerun()
+    if blocked_reason:
+        st.caption(blocked_reason)
+    clicked = st.button(
+        "Import CSV(s)", key=button_key or f"{key}_btn", disabled=bool(blocked_reason)
+    )
+    if not (clicked and uploaded):
+        return
+    notices, saved = import_option_exercise_files(
+        [(f.name, f.getvalue()) for f in uploaded], import_orders, date.today()
+    )
+    if not saved:
+        for kind, text in notices:
+            getattr(st, kind)(text)
+        return
+    stash_notices(st.session_state, notices)
+    st.rerun()
 
 
 def render_ubs_grants_table(container, base_year: int) -> bool:
@@ -104,7 +225,7 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
     if build is None:
         return False
     if not build.rows:
-        container.info("The imported UBS holdings hold no option grants with shares.")
+        container.info("The imported holdings hold no option grants with shares.")
         return True
     rows = [
         {

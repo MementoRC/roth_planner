@@ -88,11 +88,6 @@ EXPECTED_WIDGET_KEYS = frozenset(
         # uploader immediately above, same both-environments rendering.
         "ubs_csv_upload",
         "import_ubs_csv_btn",
-        # UBS HOLDINGS / activity HISTORY CSV uploaders (option grants source)
-        "ytd_holdings",
-        "ytd_holdings_btn",
-        "ytd_history",
-        "ytd_history_btn",
         # Data bridge tab
         "gen_keypair",
         "_v2_privkey_input",
@@ -245,10 +240,6 @@ _PDF_SECTION_KEYS = frozenset(
         "ytd_sync_btn",
         "ubs_csv_upload",
         "import_ubs_csv_btn",
-        "ytd_holdings",
-        "ytd_holdings_btn",
-        "ytd_history",
-        "ytd_history_btn",
     }
 )
 

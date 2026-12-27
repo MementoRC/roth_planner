@@ -48,16 +48,20 @@ def _text_args(mock_fn) -> list[str]:
 
 
 def test_ubs_import_message_escapes_dollars():
+    from views import ubs_import
     from views.ytd_income._partials import _sync_scan
 
     st = MagicMock()
     st.session_state = _State()
-    st.file_uploader.return_value = [SimpleNamespace(name="order.csv", getvalue=lambda: b"x")]
+    st.file_uploader.return_value = [
+        SimpleNamespace(name="order.csv", getvalue=lambda: b"ACTIVITY\n")
+    ]
     st.button.return_value = True
     order = SimpleNamespace(reference_number="R-1", bargain_element=3_600.0)
     with (
         patch.object(_sync_scan, "st", st),
-        patch.object(_sync_scan, "parse_ubs_activity_text", return_value=order),
+        patch.object(ubs_import, "st", st),
+        patch.object(ubs_import, "parse_ubs_activity_text", return_value=order),
         patch.object(_sync_scan, "load_ubs_orders", return_value=[]),
         patch.object(_sync_scan, "save_ubs_orders"),
         patch.object(_sync_scan, "federal_withholding", return_value=792.0),
@@ -67,7 +71,9 @@ def test_ubs_import_message_escapes_dollars():
     ):
         _sync_scan._render_ubs_csv_uploader(ledger={}, identity_set=True)
 
-    (msg,) = _text_args(st.success)
+    # The success message is queued for the rerun that follows the import.
+    queued = st.session_state["_ubs_import_notices"]
+    msg = " ".join(text for kind, text in queued if kind == "success")
     assert "bargain element \\$3,600" in msg
     assert "federal withholding \\$792" in msg
 

@@ -17,7 +17,11 @@ import streamlit as st
 
 from config.scalar_registry import normalize_ticker, scalar_default
 from models.household import Household
-from views.ubs_import import render_ubs_grants_table, render_ubs_holdings_import
+from views.ubs_import import (
+    render_option_exercise_import,
+    render_ubs_grants_table,
+    save_orders_only,
+)
 
 from ._clamp import clamp as _clamp
 
@@ -71,9 +75,9 @@ def render_options_partial(hh: Household, container) -> None:
     """
     container.subheader("Stock Grants")
     if not render_ubs_grants_table(container, hh.base_year):
-        container.info("No UBS holdings imported: import the UBS holdings CSV to load your grants.")
+        container.info("No grants imported: import your grants/holdings CSV to load your grants.")
         if hh.grants:
-            container.caption("Grants currently on file (not from a UBS holdings import):")
+            container.caption("Grants currently on file (not from a holdings import):")
             container.dataframe(
                 pd.DataFrame(
                     [
@@ -90,7 +94,7 @@ def render_options_partial(hh: Household, container) -> None:
                 hide_index=True,
                 width="stretch",
             )
-    render_ubs_holdings_import("options")
+    render_option_exercise_import("options_option_exercise_csvs", save_orders_only)
 
 
 def render_stock_price_widget(container) -> None:

@@ -34,6 +34,7 @@ from engine.tax_return_pdf import Form1040Record
 from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
 from engine.ubs_activity_store import UbsActivityStoreError
 from models.ytd_income import YTDSnapshot
+from views import ubs_import as ubs_import_mod
 from views.ytd_income._partials import _sync_scan as sync_scan_mod
 
 
@@ -379,10 +380,12 @@ class TestCorruptUbsStoreIsNotOverwritten:
         mock_st, _ = _mock_st(clicks={"import_ubs_csv_btn"})
         upload = MagicMock()
         upload.name = "order.csv"
+        upload.getvalue.return_value = b"ACTIVITY\n"
         mock_st.file_uploader.return_value = [upload]
         with (
             patch.object(sync_scan_mod, "st", mock_st),
-            patch.object(sync_scan_mod, "parse_ubs_activity_text", return_value=_order("R4")),
+            patch.object(ubs_import_mod, "st", mock_st),
+            patch.object(ubs_import_mod, "parse_ubs_activity_text", return_value=_order("R4")),
             patch.object(
                 sync_scan_mod,
                 "load_ubs_orders",
