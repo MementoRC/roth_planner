@@ -33,6 +33,7 @@ from engine.option_exercise_attribution import (
     _normalize_grant_id,
     match_lot_to_grant,
     resolve_grant_id,
+    strikes_match,
 )
 from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
 from engine.ubs_holdings_csv import UbsHoldings, UbsHoldingsGrant
@@ -47,6 +48,11 @@ STRIKE_LOTS = "exercise order"
 STRIKE_OVERRIDE = "your entry"
 STRIKE_DERIVED = "derived from holdings value"
 STRIKE_UNKNOWN = "unknown"
+_MAX_PASSES = 10  # cap on the attribution fixed-point iteration (it shrinks, so it converges)
+_NO_CONVERGENCE_WARNING = (
+    "The exercise orders could not be attributed to the grants consistently, so no exercised "
+    "shares were added to the start-of-year shares; their income still counts as unattributed."
+)
 _CENT = Decimal("0.01")
 _DERIVED_TOLERANCE = _CENT  # strikes within a cent of each other agree
 
@@ -219,14 +225,18 @@ def _merge_repeated_ids(
     merged: list[UbsHoldingsGrant] = []
     derived: dict[str, float | None] = {}
     for gid, group in groups.items():
-        strikes = {s for s in (derive_strike(h) for h in group) if s is not None}
-        spread = max(strikes) - min(strikes) if strikes else 0.0
-        if len({h.issue_date for h in group}) > 1 or _differs(spread, 0.0):
+        if len({h.issue_date for h in group}) > 1:
             warnings.append(
-                f"Grant {gid} appears more than once with a different issue date or "
-                "holdings-implied strike; it is left out."
+                f"Grant {gid} appears more than once with a different issue date; it is left out."
             )
             continue
+        strikes = {s for s in (derive_strike(h) for h in group) if s is not None}
+        if strikes and not strikes_match(min(strikes), max(strikes)):
+            warnings.append(
+                f"Grant {gid} appears more than once with conflicting strikes implied by the "
+                "holdings values; the holdings-implied strike is not used."
+            )
+            strikes = set()
         derived[gid] = min(strikes) if strikes else None
         if len(group) == 1:
             merged.append(group[0])
@@ -378,21 +388,29 @@ def build_ubs_grants(
             )
 
     # ONE attribution, over the grants the exercise netting will see: live,
-    # deduplicated, with shares and a strike. A grant that ends up with neither is
-    # dropped and the lots are attributed again over the rest, so a grant the
-    # netting cannot see never claims (or blocks) a lot.
+    # deduplicated, with shares and a strike. Repeat (freeze strikes -> attribute ->
+    # drop the grants left with no shares or no strike) until the candidate set
+    # equals the emitted grants, so a grant the netting cannot see never claims
+    # (or blocks) a lot. The set only shrinks, so this converges; the cap is a
+    # fail-safe that moves no shares and says so.
     def scan_over(grants: Sequence[UbsHoldingsGrant]) -> _Scan:
         return _scan_lots(grants, orders, base_year, holdings.as_of, strike_overrides, derived)
 
-    scan = scan_over(live)
-    final = _final_strikes(live, scan.strikes, strike_overrides, derived)
-    seen = [
-        h
-        for h in live
-        if h.grant_id in final and h.outstanding + scan.exercised.get(h.grant_id, 0) > 0
-    ]
-    if len(seen) != len(live):
-        scan = scan_over(seen)
+    candidates = live
+    scan = scan_over(candidates)
+    for _ in range(_MAX_PASSES):
+        final = _final_strikes(candidates, scan.strikes, strike_overrides, derived)
+        eligible = [
+            h
+            for h in candidates
+            if h.grant_id in final and h.outstanding + scan.exercised.get(h.grant_id, 0) > 0
+        ]
+        if len(eligible) == len(candidates):
+            break
+        candidates = eligible
+        scan = scan_over(candidates)
+    else:
+        scan = _Scan({}, scan.strikes, [*scan.warnings, _NO_CONVERGENCE_WARNING])
     warnings.extend(scan.warnings)
     exercised, strikes = scan.exercised, scan.strikes
 

@@ -834,7 +834,7 @@ def test_a_repeated_grant_id_with_conflicting_issue_dates_is_excluded_and_warned
     second = _row("D-2", "3/5/2018", "500", "200", today="1,000.00")
     _, build = _derived(first, second)
     assert build.rows == ()
-    assert any("D-2" in w and "more than once" in w for w in build.warnings)
+    assert any("D-2" in w and "issue date" in w for w in build.warnings)
 
 
 def test_a_zero_outstanding_grant_with_a_saved_strike_takes_a_pre_snapshot_lot() -> None:
@@ -881,6 +881,71 @@ def test_start_minus_netted_equals_outstanding_for_every_grant_in_a_mixed_fixtur
     assert netted.unattributed_dollars == 0
     for row in build.rows:
         assert row.start_shares - netted.shares_by_grant.get(row.grant_id, 0) == row.outstanding
+
+
+def _cascade() -> tuple[list[str], list[UbsActivityOrder], dict[str, float]]:
+    """Dropping zero-Outstanding A lets historical lot L1 resolve to B alone, which
+    moves B's strike off lot L2; B is then omitted, yet it blocked lot L3."""
+    rows = [
+        _row("A12345", "3/5/2017", "100", "0"),
+        _row("B12345", "3/5/2017", "100", "0"),
+        _row("C-1", "3/5/2017", "1,000", "100"),
+    ]
+    orders = [
+        _order("R0", date(2025, 5, 1), date(2025, 5, 1), _lot("12345", 30.0, 9)),
+        _order(
+            "R1", date(2026, 5, 1), date(2026, 5, 1), _lot("ZZZ2", 25.0, 4), _lot("ZZZ3", 30.0, 6)
+        ),
+    ]
+    return rows, orders, {"A12345": 20.0, "B12345": 25.0, "C-1": 30.0}
+
+
+def test_attribution_reaches_a_fixed_point_so_netting_sees_the_emitted_grants() -> None:
+    from engine.option_exercise_attribution import ubs_grant_exercises
+
+    rows, orders, overrides = _cascade()
+    _, build = _derived(*rows, orders=orders, overrides=overrides)
+    assert {g.grant_id for g in build.grants} == {"C-1"}
+    netted = ubs_grant_exercises(orders, list(build.grants), BASE_YEAR)
+    for row in build.rows:
+        assert row.start_shares - netted.shares_by_grant.get(row.grant_id, 0) == row.outstanding
+    assert build.rows[0].exercised_base_year == 6
+
+
+def test_an_attribution_that_does_not_converge_moves_no_shares_and_warns(monkeypatch) -> None:
+    import engine.ubs_grants as ubs_grants
+
+    monkeypatch.setattr(ubs_grants, "_MAX_PASSES", 1)
+    rows, orders, overrides = _cascade()
+    _, build = _derived(*rows, orders=orders, overrides=overrides)
+    assert all(r.exercised_base_year == 0 for r in build.rows)
+    assert any("consistent" in w for w in build.warnings)
+
+
+def test_conflicting_derived_strikes_on_repeated_rows_defer_to_the_order_strike() -> None:
+    first = _row("D-2", "3/5/2017", "500", "100", today="500.00")  # derived 5.00
+    second = _row("D-2", "3/5/2017", "500", "200", today="1,200.00")  # derived 4.00
+    orders = _orders(_lot("D-2", 5.0, 3))
+    _, build = _derived(first, second, orders=orders)
+    row = build.rows[0]
+    assert (row.outstanding, row.strike, row.strike_source) == (300, 5.0, "exercise order")
+    assert any("D-2" in w and "conflicting" in w for w in build.warnings)
+    _, entry = _derived(first, second, overrides={"D-2": 6.0})
+    assert (entry.rows[0].strike, entry.rows[0].strike_source) == (6.0, "your entry")
+    _, none = _derived(first, second)
+    assert (none.rows[0].outstanding, none.rows[0].strike_source) == (300, "unknown")
+    assert none.grants == ()
+
+
+def test_repeated_rows_one_cent_apart_keep_the_grant() -> None:
+    header = _header("Today's Value @200.00 (USD)", "Available Value @200.00 (USD)")
+    first = _row("D-2", "3/5/2020", "500", "600", today="60,000.00")  # derived 100.00
+    second = _row("D-2", "3/5/2020", "500", "600", today="59,994.00")  # derived 100.01
+    _, build = _derived(first, second, header=header)
+    assert [(r.grant_id, r.strike_source) for r in build.rows] == [
+        ("D-2", "derived from holdings value")
+    ]
+    assert not any("conflicting" in w for w in build.warnings)
 
 
 @pytest.mark.parametrize("bad", ["12$34", "1,,00", "1,23", "1.2.3", "--5", "1 000"])
