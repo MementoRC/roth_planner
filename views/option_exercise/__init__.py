@@ -27,6 +27,7 @@ from engine.data_status import compute_exercise_completeness
 from engine.exercise_schedule_store import clear_exercise_schedule, save_exercise_schedule
 from models.exercise_schedule import ExerciseSchedule
 from models.household import Household
+from views._exercised import effective_household, exercised_this_year, show_exercise_warnings
 from views._style import render_page_header
 from views.optimizer_panel import render_exercise_half
 from views.option_exercise._partials import (
@@ -60,6 +61,8 @@ def render(hh: Household) -> None:
     if _completeness.issues:
         st.caption(f"⚠️ {_completeness.issues[0].detail}")
 
+    show_exercise_warnings(hh)
+
     render_exercise_half(hh)
 
     if all(g.expiry_year < hh.base_year for g in hh.grants):
@@ -82,7 +85,9 @@ def _prep(
     expiry year from the COMMITTED hh.stock_price_now — those synthetic entries
     are not user overrides and must not shadow the confirmed price/growth set in Setup.
     """
-    schedule = hh.effective_schedule()
+    # Seeded net of this year's exercises (idempotent when hh is already the
+    # effective household), so the grid never offers shares that are gone.
+    schedule = effective_household(hh).effective_schedule()
     years = list(range(hh.base_year, max(g.expiry_year for g in hh.grants) + 1))
     explicit_schedule = (
         hh.exercise_schedule
@@ -101,6 +106,10 @@ def _render_tabs(hh: Household) -> None:
             hh, years, explicit_schedule, explicit_price_years
         )
         norm = render_grid_partial(hh, years, schedule)
+        if exercised_this_year(hh).shares_by_grant:
+            st.caption(
+                "Shares you've already exercised this year are filled in from your UBS import."
+            )
         render_validate_save_partial(hh, norm, price_by_year, effective_base, effective_growth)
     with tab2:
-        render_review_partial(hh, years, norm, price_by_year)
+        render_review_partial(hh, years, norm, price_by_year, exercised_this_year(hh))

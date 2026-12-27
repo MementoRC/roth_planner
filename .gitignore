@@ -65,6 +65,9 @@ Thumbs.db
 .demo_mode
 .instance_owner.json
 .ubs_activity_cache.json
+.ubs_holdings_cache.json
+.ubs_strike_overrides.json
+.ubs_history_cache.json
 .account_attribution.json
 .claude/
 .mcp.json

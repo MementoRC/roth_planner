@@ -171,25 +171,6 @@ class TestIssue97KeptSavedCaption:
         assert "sync again" in note.lower()
         assert kept_saved_note(None, "grants") is None
 
-    def test_setup_grants_table_shows_caption(self):
-        def app():
-            import streamlit as st
-
-            from engine.portfolio_sync.shapes import EquityGrant, PortfolioSnapshot
-            from models.household import Household
-            from views.setup._partials._options import render_options_partial
-
-            st.session_state["portfolio_snapshot"] = PortfolioSnapshot(
-                equity_grants=[EquityGrant("G-1", "NQO", "2021-02-01", 10, 10, 100.0)],
-                kept_saved=["grants"],
-            )
-            render_options_partial(Household(), st)
-
-        at = AppTest.from_function(app).run()
-        assert not at.exception
-        captions = [c.value for c in at.caption]
-        assert any("grants" in c and "sync again" in c.lower() for c in captions), captions
-
     def test_portfolio_shares_section_shows_caption(self):
         def app():
             from engine.portfolio_sync.shapes import PortfolioSnapshot

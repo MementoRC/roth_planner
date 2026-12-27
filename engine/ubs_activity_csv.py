@@ -402,6 +402,38 @@ def load_ubs_activity_csv(path: Path) -> UbsActivityOrder:
     return parse_ubs_activity_text(path.read_text())
 
 
+KIND_ORDER = "order"
+KIND_HOLDINGS = "holdings"
+KIND_HISTORY = "history"
+
+_HOLDINGS_TITLE = "HOLDINGS"
+_HISTORY_EXERCISE_COLUMN = "Exercise Quantity"
+_HISTORY_ENTRY_COLUMN = "Entry Date(m/d/yyyy)"  # no space, unlike the per-order header
+
+
+def classify_ubs_csv_text(text: str) -> str:
+    """Which UBS export *text* is: ``"holdings"``, ``"history"`` or ``"order"``.
+
+    Per-order and history files share the "ACTIVITY" title (never used here)
+    and a "Reference Number" header, so the history file is told apart ONLY by
+    its option-exercise header row: one row holding both "Entry Date(m/d/yyyy)"
+    and "Exercise Quantity". A holdings file's first row is "HOLDINGS".
+    Anything else is treated as a per-order file, so the per-order parser
+    still reports what is wrong with it.
+    """
+    try:
+        rows = [r for r in csv.reader(io.StringIO(text.lstrip("\ufeff"))) if r]
+    except csv.Error:
+        return KIND_ORDER
+    if rows and rows[0][0].strip() == _HOLDINGS_TITLE:
+        return KIND_HOLDINGS
+    for row in rows:
+        cells = [c.strip() for c in row]
+        if _HISTORY_ENTRY_COLUMN in cells and _HISTORY_EXERCISE_COLUMN in cells:
+            return KIND_HISTORY
+    return KIND_ORDER
+
+
 @dataclass(frozen=True)
 class UbsActivityScanResult:
     """Outcome of scanning a folder of UBS ACTIVITY CSV exports.
@@ -410,11 +442,14 @@ class UbsActivityScanResult:
     the batch, but it must never vanish either. Every per-file failure is
     reported in :attr:`errors` as ``(filename, reason)`` so a caller can say
     "3 of 4 files imported, 1 failed: ..." instead of quietly importing less
-    than the user put in the folder.
+    than the user put in the folder. Holdings and history exports found in the
+    folder are not orders and are not errors: they are listed in
+    :attr:`other_files` as ``(filename, kind)`` for the caller to route.
     """
 
     orders: tuple[UbsActivityOrder, ...] = ()
     errors: tuple[tuple[str, str], ...] = ()
+    other_files: tuple[tuple[str, str], ...] = ()
 
 
 def load_ubs_activity_folder(folder: Path) -> UbsActivityScanResult:
@@ -441,9 +476,15 @@ def load_ubs_activity_folder(folder: Path) -> UbsActivityScanResult:
     """
     orders: dict[str, UbsActivityOrder] = {}
     errors: list[tuple[str, str]] = []
+    other: list[tuple[str, str]] = []
     for csv_path in sorted(folder.glob("*.csv")):
         try:
-            order = load_ubs_activity_csv(csv_path)
+            text = csv_path.read_text(encoding="utf-8-sig")
+            kind = classify_ubs_csv_text(text)
+            if kind != KIND_ORDER:
+                other.append((csv_path.name, kind))
+                continue
+            order = parse_ubs_activity_text(text)
         except UbsActivityParseError as exc:
             errors.append((csv_path.name, str(exc)))
             continue
@@ -451,7 +492,9 @@ def load_ubs_activity_folder(folder: Path) -> UbsActivityScanResult:
             errors.append((csv_path.name, f"could not read file: {exc}"))
             continue
         orders.setdefault(order.reference_number, order)
-    return UbsActivityScanResult(orders=tuple(orders.values()), errors=tuple(errors))
+    return UbsActivityScanResult(
+        orders=tuple(orders.values()), errors=tuple(errors), other_files=tuple(other)
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,11 @@ from dataclasses import dataclass, field, replace
 
 from engine.aca import aca_ceiling_magi, is_pre_medicare_age, present_household_ages
 from engine.irmaa import irmaa_tier1_threshold
+from engine.option_exercise_attribution import (
+    GrantExercises,
+    exercises_from_ytd,
+    household_with_exercised,
+)
 from engine.scenario import run_no_conversion, run_scenario
 from engine.scenario_autofill import (
     auto_fill_12,
@@ -217,33 +222,66 @@ def _top_up_to_floor(
     schedule: ExerciseSchedule,
     remaining: dict[str, int],
     committed: dict[int, float],
+    exercised_shares: Mapping[str, int] | None = None,
+    unattributed: float = 0.0,
 ) -> None:
     """Raise ``year``'s scheduled option income to at least ``floor`` -- income
     already realized this year, which a year-total schedule must contain.
 
-    Grants named in ``floor_by_grant`` (grant key -> realized spread $) are
-    topped up to their own realized amount first; any shortfall left goes to
-    the soonest-expiring in-the-money grants. Share counts round UP, so the
-    floor is met (over by less than one share's spread).
+    Grants named in ``exercised_shares`` (grant key -> shares already
+    exercised) get exactly those shares into the year first, so ``remaining``
+    no longer counts them for the later years or the expiry deadline. Grants
+    named only in ``floor_by_grant`` (grant key -> realized spread $) are
+    topped up to their own realized amount; any shortfall left goes to the
+    soonest-expiring in-the-money grants. Dollar share counts round UP, so
+    the floor is met (over by less than one share's spread).
     """
+    exercised = exercised_shares or {}
 
-    def _add(grant: StockGrant, dollars: float) -> None:
+    def _add_shares(grant: StockGrant, n: int, per_share: float) -> None:
         key = grant.key()
-        per_share = grant.per_share_spread(price)
-        if dollars <= 0 or per_share <= 0 or remaining[key] <= 0 or year > grant.expiry_year:
+        n = min(remaining[key], n)
+        if n <= 0:
             return
-        n = min(remaining[key], math.ceil(dollars / per_share))
         schedule.set_shares(key, year, schedule.shares(key, year) + n)
         schedule.set_price(year, price)
         committed[year] += per_share * n
         remaining[key] -= n
 
+    def _add(grant: StockGrant, dollars: float) -> None:
+        per_share = grant.per_share_spread(price)
+        if dollars <= 0 or per_share <= 0 or year > grant.expiry_year:
+            return
+        _add_shares(grant, math.ceil(dollars / per_share), per_share)
+
     for grant in grants:
-        realized = floor_by_grant.get(grant.key(), 0.0)
-        already = grant.per_share_spread(price) * schedule.shares(grant.key(), year)
+        key = grant.key()
+        if key in exercised:
+            # Exact shares exercised: valid even when the stock is now at or
+            # below the strike, so no spread test and no expiry-year test.
+            need = exercised[key] - schedule.shares(key, year)
+            _add_shares(grant, need, grant.per_share_spread(price))
+            continue
+        realized = floor_by_grant.get(key, 0.0)
+        already = grant.per_share_spread(price) * schedule.shares(key, year)
         _add(grant, realized - already)
+
+    target = floor
+    if exercised:
+        # Dollars the per-grant data already accounts for are not spread again.
+        attributed_keys = set(floor_by_grant) | set(exercised)
+        attributed = sum(floor_by_grant.get(k, 0.0) for k in attributed_keys)
+        placed = sum(
+            g.per_share_spread(price) * schedule.shares(g.key(), year)
+            for g in grants
+            if g.key() in attributed_keys
+        )
+        target = placed + max(floor - attributed, 0.0)
+    # ``committed`` already holds the unattributed dollars (seeded by the
+    # caller), so the target must too or the spread would come up short.
+    target += unattributed
     for grant in sorted(grants, key=lambda g: g.expiry_year):
-        _add(grant, floor - committed[year])
+        _add(grant, target - committed[year])
 
 
 def _build_candidate_schedule(
@@ -255,6 +293,8 @@ def _build_candidate_schedule(
     *,
     option_income_floor: float = 0.0,
     floor_by_grant: Mapping[str, float] | None = None,
+    exercised_shares: Mapping[str, int] | None = None,
+    unattributed_dollars: float = 0.0,
 ) -> tuple[ExerciseSchedule, list[int]]:
     """Spread each grant's exercises across [base_year, expiry] filling to each
     year's ordinary-income room, then FORCE all remaining shares into the grant's
@@ -269,6 +309,12 @@ def _build_candidate_schedule(
     in base_year (ytd.nqo_exercise_ytd, and per grant key when known); the base
     year is topped up to it after the room fill (see _top_up_to_floor). Floor
     shares are not flagged over-ceiling: that income is already realized.
+    ``exercised_shares`` (grant key -> shares already exercised this year, from
+    the UBS import) are placed in the base year exactly, which is how they leave
+    ``remaining`` for the later years and the expiry deadline.
+    ``unattributed_dollars``: exercised income no grant could be matched to. It
+    is base-year option income (the household's base ordinary income excludes
+    it), so it is committed in the base year before any room is filled.
     """
     schedule = ExerciseSchedule()
     over_ceiling_years: list[int] = []
@@ -285,6 +331,8 @@ def _build_candidate_schedule(
 
     for year in range(base_year, last_year + 1):
         committed.setdefault(year, 0.0)
+        if year == base_year:
+            committed[year] += max(unattributed_dollars, 0.0)
         for grant in sorted(grants, key=lambda g: g.expiry_year):
             rem = remaining[grant.key()]
             if rem <= 0 or year < base_year or year > grant.expiry_year:
@@ -328,7 +376,9 @@ def _build_candidate_schedule(
                 committed[year] += per_share * n
                 remaining[grant.key()] -= n
 
-        if year == base_year and option_income_floor > 0.0:
+        # Already-exercised shares leave ``remaining`` even when their dollars
+        # are zero (an underwater lot): they are independent of the dollar floor.
+        if year == base_year and (option_income_floor > 0.0 or exercised_shares):
             _top_up_to_floor(
                 grants,
                 year,
@@ -338,8 +388,20 @@ def _build_candidate_schedule(
                 schedule,
                 remaining,
                 committed,
+                exercised_shares,
+                max(unattributed_dollars, 0.0),
             )
 
+    # Carry the actual exercised dollars (and the unattributed ones) so scoring
+    # prices the base year at what was really realized, not the projected spread.
+    floors = floor_by_grant or {}
+    schedule.actual_year = base_year
+    schedule.actual_exercised = {
+        key: (n, float(floors[key]))
+        for key, n in (exercised_shares or {}).items()
+        if n > 0 and key in floors
+    }
+    schedule.unattributed_dollars = max(unattributed_dollars, 0.0)
     return schedule, over_ceiling_years
 
 
@@ -536,8 +598,13 @@ def optimize_exercises(
     discount_rate: float = 0.0,
     terminal_tax_rate: float = DEFAULT_TERMINAL_IRA_TAX_RATE,
     net_inv_income: float = 0.0,
+    exercised: GrantExercises | None = None,
 ) -> OptimizerResult:
     """Solve for the exercise schedule minimizing the ranking score.
+
+    ``exercised``: options already exercised this tax year per grant (UBS
+    import); defaults to what ``ytd`` carries. It applies even when ``ytd`` is
+    None (the "Include this year's actuals" toggle off).
 
     Sweeps each ceiling strategy, scores option-schedule + auto-filled
     conversions with ``run_scenario``, includes the current plan as a
@@ -561,19 +628,34 @@ def optimize_exercises(
         raise ValueError(f"discount_rate must be greater than -1, got {discount_rate}")
     if ceilings is None:
         ceilings = DEFAULT_CEILINGS
+    realized = exercised if exercised is not None else exercises_from_ytd(ytd)
+    # Every schedule (candidates and the "current" baseline alike) is read net
+    # of what was already exercised this year, so they compare like with like.
+    hh = household_with_exercised(hh, realized)
     base = _base_projection_detail(hh, end_age=end_age, ytd=ytd, net_inv_income=net_inv_income)
     cpi = hh.cpi_assumption
     # Redesign PR 4a: option income already realized this year is a floor on
     # the base year's year-total schedule. Per-grant attribution comes from
     # the transient ytd._option_exercises_by_grant (grant_id -> spread $) set by
     # engine/portfolio_sync/exercises.py; it is not a dataclass field.
-    option_floor = ytd.nqo_exercise_ytd if ytd is not None else 0.0
-    realized_by_id = getattr(ytd, "_option_exercises_by_grant", None) or {}
-    floor_by_grant = {
-        g.key(): float(realized_by_id[g.grant_id])
-        for g in aggregate_by_key(hh.grants)
-        if g.grant_id and g.grant_id in realized_by_id
-    }
+    # D1: options already exercised this year (UBS import) count in the base
+    # year and leave the remaining shares whether or not ``ytd`` is passed;
+    # the floor is the larger of the two, so the same dollars are never added
+    # twice when both describe them.
+    # Dollars of lots no grant matched are added by the schedule itself
+    # (ExerciseSchedule.unattributed_dollars), so they come out of the ytd
+    # figure here -- toggle on never counts them twice.
+    ytd_floor = ytd.nqo_exercise_ytd if ytd is not None else 0.0
+    # Clamped: an underwater lot can carry a negative bargain element.
+    option_floor = max(ytd_floor - realized.unattributed_dollars, realized.total_dollars, 0.0)
+    floor_by_grant: dict[str, float] = {}
+    exercised_shares: dict[str, int] = {}
+    for g in aggregate_by_key(hh.grants):
+        key = g.key()
+        if key in realized.dollars_by_grant:
+            floor_by_grant[key] = float(realized.dollars_by_grant[key])
+        if key in realized.shares_by_grant:
+            exercised_shares[key] = min(int(realized.shares_by_grant[key]), g.shares)
 
     # Issue #543: the user's saved per-year price overrides win over the
     # projection, so candidates are priced like the baseline (effective_schedule).
@@ -600,6 +682,8 @@ def optimize_exercises(
             price_for_year,
             option_income_floor=option_floor,
             floor_by_grant=floor_by_grant,
+            exercised_shares=exercised_shares,
+            unattributed_dollars=realized.unattributed_dollars,
         )
         magi_fn = None
         if strategy in _MAGI_STRATEGIES:

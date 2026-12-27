@@ -23,10 +23,12 @@ from engine.exercise_optimizer import (
     optimize_exercises,
 )
 from engine.exercise_schedule_store import save_exercise_schedule
+from engine.option_exercise_attribution import GrantExercises
 from engine.scenario_types import ConversionPlan
 from models.exercise_schedule import ExerciseSchedule, explicit_price_overrides
 from models.household import Household
 from models.ytd_income import YTDSnapshot
+from views._exercised import exercised_this_year
 from views._format import fmt_dollars
 from views.conversion_state import clear_conversion_widgets
 from views.setup._state import autosave_user_defaults
@@ -153,14 +155,20 @@ def _current_plan() -> ConversionPlan:
     )
 
 
-def _signature(hh: Household, ytd: YTDSnapshot | None, plan: ConversionPlan) -> tuple:
+def _signature(
+    hh: Household,
+    ytd: YTDSnapshot | None,
+    plan: ConversionPlan,
+    exercised: GrantExercises | None = None,
+) -> tuple:
     """Inputs that change the optimizer's answer: the whole household (any
     Profile edit -- balances, ages, price, filing status, grants, exercise
     schedule -- moves it; Household is a plain dataclass, so its repr covers
     every field), actuals (``repr`` covers every field, including by_owner),
     the current plan (the baseline candidate), the optimizer settings
-    (discount and terminal tax rates) and the manual NII estimate (#591). A
-    stale result must never be displayed or Applied.
+    (discount and terminal tax rates), the manual NII estimate (#591) and the
+    options already exercised this year per grant (transient, so ``repr(ytd)``
+    cannot show them). A stale result must never be displayed or Applied.
 
     Each half takes it once, before anything runs: the optimizer can migrate
     keys on ``hh.exercise_schedule`` in place (effective_schedule()), so a
@@ -174,12 +182,13 @@ def _signature(hh: Household, ytd: YTDSnapshot | None, plan: ConversionPlan) -> 
         tuple(sorted(plan.spouse_qcds.items())),
         optimizer_settings(),
         manual_nii(),
+        repr(exercised),
     )
 
 
 def _render_signature(hh: Household) -> tuple:
     hh.effective_schedule()  # run its idempotent in-place key migration first
-    return _signature(hh, _projection_ytd(), _current_plan())
+    return _signature(hh, _projection_ytd(), _current_plan(), exercised_this_year(hh))
 
 
 def current_result(hh: Household, sig: tuple | None = None) -> OptimizerResult | None:
@@ -203,6 +212,7 @@ def _run_optimizer(hh: Household, sig: tuple) -> None:
         discount_rate=discount_rate,
         terminal_tax_rate=terminal_tax_rate,
         net_inv_income=manual_nii(),
+        exercised=exercised_this_year(hh),
     )
     st.session_state[SIG_KEY] = sig
 

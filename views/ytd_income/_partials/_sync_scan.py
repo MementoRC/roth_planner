@@ -2,7 +2,7 @@ import functools
 import hashlib
 import logging
 from collections.abc import Callable, MutableMapping, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, NamedTuple
 
 import streamlit as st
@@ -73,8 +73,10 @@ from engine.ssa_statement_pdf import (
 )
 from engine.store import CorruptStoreError
 from engine.ubs_activity_csv import (
+    KIND_ORDER,
     UbsActivityOrder,
     UbsActivityParseError,
+    classify_ubs_csv_text,
     federal_withholding,
     parse_ubs_activity_text,
 )
@@ -97,6 +99,7 @@ from views._shared import (
     run_uploaded_scan,
 )
 from views._store_transaction import store_transaction
+from views.ubs_import import render_ubs_holdings_import, route_other_export
 
 
 def _persist_statement_folder_on_edit() -> None:
@@ -1029,7 +1032,16 @@ def _render_ubs_csv_uploader(*, ledger: PdfLedger, identity_set: bool) -> None:
     failed = 0
     for f in uploaded:
         try:
-            new_orders.append(parse_ubs_activity_text(f.getvalue().decode()))
+            text = f.getvalue().decode()
+            try:
+                new_orders.append(parse_ubs_activity_text(text))
+            except UbsActivityParseError:
+                kind = classify_ubs_csv_text(text)
+                if kind == KIND_ORDER:
+                    raise
+                # A holdings or history export among the order files: route it.
+                ok, message = route_other_export(f.name, text, kind, date.today())
+                (st.info if ok else st.error)(message)
         except UbsActivityParseError as exc:
             st.error(f"{f.name}: {exc}")
             failed += 1
@@ -1312,6 +1324,8 @@ def render_sync_scan_partial(hh: Household) -> ScanRenderContext:
     # UBS ACTIVITY CSV uploader -- sibling of the PDF uploader above, its own
     # store (engine.ubs_activity_store), never touches "statement_by_account".
     _render_ubs_csv_uploader(ledger=ledger, identity_set=identity_set)
+    # The option grants themselves (HOLDINGS CSV) and the history cross-check.
+    render_ubs_holdings_import("ytd")
 
     # Section 2 (statement review + Apply-to-YTD-snapshot, Koinly summary) is
     # NOT rendered here -- it is returned to the caller to render, see

@@ -134,7 +134,8 @@ class TestRecordSnapshotCandidatesEmptyGrants:
     A snapshot that never reported grant data at all (equity_grants == [])
     must continue to record nothing."""
 
-    def test_snapshot_with_all_grants_exercised_still_records_empty_candidate(self) -> None:
+    def test_snapshot_grants_are_no_longer_recorded(self) -> None:
+        """G1: grants come from the UBS holdings import, not FinExtract."""
         snap = PortfolioSnapshot(
             equity_grants=[
                 EquityGrant(
@@ -142,7 +143,7 @@ class TestRecordSnapshotCandidatesEmptyGrants:
                     grant_type="NQO",
                     grant_date="2019-01-01",
                     shares_granted=1000,
-                    outstanding=0,  # fully exercised -> merges to []
+                    outstanding=500,
                     current_value=0.0,
                 )
             ],
@@ -150,16 +151,14 @@ class TestRecordSnapshotCandidatesEmptyGrants:
         )
         store = CandidateStore()
 
-        record_snapshot_candidates(store, snap, {}, FIXED_DT)
+        record_snapshot_candidates(store, snap, FIXED_DT)
 
-        grants_candidates = store.candidates_for(GRANTS_KEY)
-        assert len(grants_candidates) == 1
-        assert grants_candidates[0].value == []
+        assert store.candidates_for(GRANTS_KEY) == []
 
     def test_snapshot_with_no_grant_data_records_nothing(self) -> None:
         snap = PortfolioSnapshot(equity_grants=[], server_available=True)
         store = CandidateStore()
 
-        record_snapshot_candidates(store, snap, {}, FIXED_DT)
+        record_snapshot_candidates(store, snap, FIXED_DT)
 
         assert store.candidates_for(GRANTS_KEY) == []

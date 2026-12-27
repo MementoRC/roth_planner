@@ -14,6 +14,8 @@ from dataclasses import dataclass
 
 import streamlit as st
 
+from models.household import Household
+from views._exercised import effective_household, holdings_missing_notice
 from views._shared import NAV_KEY, _go_to
 from views.ytd_drafts import DRAFT_KEY, has_unsaved
 
@@ -112,6 +114,34 @@ def route_target(page_id: str) -> Callable[..., None]:
     """Import and return the render callable for *page_id*."""
     module_path, attr = ROUTES[page_id].split(":")
     return getattr(importlib.import_module(module_path), attr)
+
+
+# Pages that project the household forward. Only these get the effective
+# household (option schedule net of this year's exercises, owner decision D1);
+# data, profile, import, backup and review pages edit and save the RAW one.
+NETTED_PAGES: frozenset[str] = frozenset(
+    {
+        "room",
+        "overview",
+        "conversions",
+        "control",
+        "options",
+        "sweet",
+        "rmd",
+        "aca",
+        "location",
+        "compare",
+    }
+)
+
+
+def render_routed_page(page_id: str, hh: Household) -> None:
+    """Render *page_id*: projection pages (``NETTED_PAGES``) get the effective
+    household, every other page the raw one. A projection page without a
+    holdings import warns that this year's exercises are not counted."""
+    if page_id in NETTED_PAGES and (notice := holdings_missing_notice(hh)):
+        st.warning(notice)
+    route_target(page_id)(effective_household(hh) if page_id in NETTED_PAGES else hh)
 
 
 def resolve_page(value: object) -> str:

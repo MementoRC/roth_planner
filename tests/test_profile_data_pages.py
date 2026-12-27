@@ -135,7 +135,7 @@ def test_holdings_with_snapshot_shows_portfolio_sections():
 
 def test_holdings_has_exactly_one_grants_table():
     at = _run(PAGE_FUNCS["holdings"], with_snapshot=True)
-    grant_tables = [d for d in at.dataframe if "grant_id" in d.value.columns]
+    grant_tables = [d for d in at.dataframe if "Grant ID" in d.value.columns]
     assert len(grant_tables) == 1
 
 

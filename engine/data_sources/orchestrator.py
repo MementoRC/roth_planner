@@ -301,7 +301,7 @@ def resolve_for_app(
         # keeps the UNKNOWN baseline.
         default_fields: frozenset[str] = frozenset()
         if snap is not None and getattr(snap, "server_available", False):
-            apply_snapshot_overwrite(base, snap, strikes)
+            apply_snapshot_overwrite(base, snap)
         else:
             default_fields = seed_default_fields(base)
         committed_json = migrate_committed(base, recorded_at, default_fields=default_fields)
@@ -326,7 +326,7 @@ def resolve_for_app(
 
     dropped: list[tuple[int, int]] = []
     if snap is not None and getattr(snap, "server_available", False):
-        dropped = record_snapshot_candidates(store, snap, strikes, recorded_at)
+        record_snapshot_candidates(store, snap, recorded_at)
     elif snap is not None and getattr(snap, "imported_from_bundle", False):
         # audit-1008 F-06: an imported snapshot never has server_available,
         # so its grants were silently ignored here.

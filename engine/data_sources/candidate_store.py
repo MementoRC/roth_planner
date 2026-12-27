@@ -29,7 +29,7 @@ from engine.store import CorruptDocumentError, CorruptStoreError, Store, get_sto
 from engine.store.namespaces import CANDIDATE_STORE
 from models.grants import StockGrant
 from models.legacy_keys import migrate_legacy_keys
-from models.sourced import Provenance
+from models.sourced import Provenance, Source
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +208,9 @@ class CandidateStore:
             store._data[field_key] = {
                 source: Candidate.from_json(c) for source, c in bucket.items()
             }
+        # Option grants now come from the UBS holdings import: a FinExtract grant
+        # candidate saved before that change is retired when the store is read.
+        store.discard_source("grants", Source.FINEXTRACT_LIVE)
         return store
 
     def save(self) -> None:

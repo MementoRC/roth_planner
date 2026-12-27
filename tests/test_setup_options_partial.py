@@ -91,7 +91,7 @@ def test_options_partial_renders_without_exception_when_nothing_pending() -> Non
     at = AppTest.from_function(_render_options_with_pending, kwargs={"pending": set()})
     at.run()
     assert not at.exception
-    assert any("No grants loaded" in i.value for i in at.info)
+    assert any("No UBS holdings imported" in i.value for i in at.info)
 
 
 def test_options_partial_does_not_render_stock_price_now_card_even_when_pending() -> None:

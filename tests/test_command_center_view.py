@@ -278,7 +278,8 @@ def test_command_center_confirm_stock_price_now_syncs_the_aliased_session_key() 
 
 
 def _seed_pending_grants() -> None:
-    """Committed 1 grant/UNKNOWN + a FINEXTRACT_LIVE 2-grant candidate list."""
+    """Committed 1 grant/UNKNOWN + a BUNDLE 2-grant candidate list (FinExtract no
+    longer supplies grants, so a stored FINEXTRACT_LIVE one is retired on load)."""
     import dataclasses
 
     from models.grants import StockGrant
@@ -300,7 +301,7 @@ def _seed_pending_grants() -> None:
     store.record_candidate(
         GRANTS_KEY,
         candidate_grants,
-        Provenance(Source.FINEXTRACT_LIVE, _RECORDED_AT, "live sync"),
+        Provenance(Source.BUNDLE, _RECORDED_AT, "bundle import"),
     )
     store.save()
     ChoiceMap().save()
@@ -316,7 +317,7 @@ def test_command_center_shows_pending_grants_candidate() -> None:
 
     assert not at.exception
     rendered_text = "\n".join(m.value for m in at.markdown) + "\n".join(c.value for c in at.caption)
-    assert "2 grants" in rendered_text  # the FINEXTRACT_LIVE candidate value
+    assert "2 grants" in rendered_text  # the BUNDLE candidate value
     assert "1 grants" in rendered_text  # the currently-committed value
 
 
@@ -340,7 +341,7 @@ def test_command_center_confirm_grants_commits_candidate_list() -> None:
     choices = ChoiceMap.load()
     choice = choices.get(GRANTS_KEY)
     assert choice is not None
-    assert choice.source == Source.FINEXTRACT_LIVE
+    assert choice.source == Source.BUNDLE
 
 
 def _seed_pending_prior_year_magi_2024() -> None:

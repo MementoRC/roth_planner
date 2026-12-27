@@ -938,10 +938,9 @@ class TestSnapshotIngest:
 
     def test_apply_snapshot_overwrite_matches_derivations(self) -> None:
         snap = self._make_snap()
-        strikes = {"2019": 98.0}
         hh = Household()
 
-        apply_snapshot_overwrite(hh, snap, strikes)
+        apply_snapshot_overwrite(hh, snap)
 
         assert hh.your_ira == 500_000.0
         assert not isinstance(hh.your_ira, SourcedValue)
@@ -953,18 +952,14 @@ class TestSnapshotIngest:
         # views._shared._sync_market_quote_source). apply_snapshot_overwrite
         # must leave it at the Household default, untouched.
         assert hh.stock_price_now == Household().stock_price_now
-        assert hh.grants == [
-            StockGrant(year=2019, strike=98.0, shares=1000, expiry_year=2029, grant_id="G1")
-        ]
+        # Option grants come from the UBS holdings import, never from FinExtract.
+        assert hh.grants == Household().grants
 
     def test_record_snapshot_candidates_records_finextract_live(self) -> None:
         snap = self._make_snap()
-        strikes = {"2019": 98.0}
         store = CandidateStore()
 
-        dropped = record_snapshot_candidates(store, snap, strikes, FIXED_DT)
-
-        assert dropped == [(2021, 200)]
+        record_snapshot_candidates(store, snap, FIXED_DT)
 
         your_ira_candidates = store.candidates_for("your_ira")
         assert len(your_ira_candidates) == 1
@@ -981,12 +976,8 @@ class TestSnapshotIngest:
         # source for this field.
         assert store.candidates_for("stock_price_now") == []
 
-        grants_candidates = store.candidates_for("grants")
-        assert len(grants_candidates) == 1
-        assert grants_candidates[0].value == [
-            StockGrant(year=2019, strike=98.0, shares=1000, expiry_year=2029, grant_id="G1")
-        ]
-        assert grants_candidates[0].prov.source == Source.FINEXTRACT_LIVE
+        # ...and never a grants candidate (UBS holdings import is the source).
+        assert store.candidates_for("grants") == []
 
 
 class TestOrchestrator:

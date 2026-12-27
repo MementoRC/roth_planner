@@ -308,7 +308,7 @@ if _pdf_records:
 st.sidebar.title("🎯 Roth Planner")
 st.sidebar.markdown("---")
 
-from views.navigation import label_of, render_sidebar_nav, route_target  # noqa: E402
+from views.navigation import label_of, render_routed_page, render_sidebar_nav  # noqa: E402
 
 page = render_sidebar_nav()
 
@@ -354,6 +354,9 @@ from engine.data_sources.snapshot_ingest import (  # noqa: E402
     snapshot_carries_portfolio_data,
 )
 from engine.exercise_schedule_store import load_exercise_schedule  # noqa: E402
+from engine.store import CorruptDocumentError  # noqa: E402
+from engine.ubs_grants import sourced_grants, without_grants_review  # noqa: E402
+from engine.ubs_holdings_store import load_ubs_grant_build  # noqa: E402
 from models.household import (  # noqa: E402
     GrowthProfile,
     Household,
@@ -410,7 +413,10 @@ def _current_pending_review() -> set[str]:
         return published
     if committed_json is not None:
         apply_committed(base, committed_json)
-    return set(resolve(base, store, choices).pending_review)
+    return without_grants_review(
+        resolve(base, store, choices).pending_review,
+        st.session_state.get("_ubs_grant_build"),
+    )
 
 
 def _render_pending_badge(pending: set[str]) -> None:
@@ -697,6 +703,24 @@ def get_household() -> Household:
             "upload or .user_defaults.json) so they appear in the planner."
         )
 
+    # Option grants come from the imported UBS holdings export (FinExtract no
+    # longer writes them); without an import the committed grants stay.
+    st.session_state["_ubs_grant_build"] = None
+    try:
+        ubs_build = load_ubs_grant_build(hh.base_year)
+    except CorruptDocumentError as exc:
+        st.error(f"UBS option grants could not be loaded: {exc}")
+        ubs_build = None
+    if ubs_build is not None:
+        hh.grants = sourced_grants(ubs_build)
+        # Only these grants are start-of-year counts, so only they are netted.
+        hh.grants_from_ubs_holdings = True
+        st.session_state["_ubs_grant_build"] = ubs_build
+        # A bundle grants candidate must not read as pending beside them.
+        st.session_state["_pending_review"] = without_grants_review(
+            st.session_state.get("_pending_review") or (), ubs_build
+        )
+
     hh.exercise_schedule = load_exercise_schedule()
 
     return apply_single_filer(hh)
@@ -709,7 +733,7 @@ def _route_and_badge() -> None:
     # body halts the script; overwritten with the post-body count below.
     _render_pending_badge(set(st.session_state.get("_pending_review") or ()))
     try:
-        route_target(page)(hh)
+        render_routed_page(page, hh)
     except StoreError as exc:
         st.error(store_error_message(exc))
         # Counted as this run's banner, so the pending recompute below adds none.

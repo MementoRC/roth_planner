@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from engine.option_exercise_attribution import GrantExercises, household_with_exercised
 from engine.room_lines import (
     LINE_KEYS,
     HarvestSizing,
@@ -291,15 +292,27 @@ def _actual_income_lines(ytd: YTDSnapshot | None) -> list[StackLine]:
     ]
 
 
-def _option_lines(yr: YearResult, forced_plan: float, ytd: YTDSnapshot | None) -> list[StackLine]:
+def _option_lines(
+    yr: YearResult,
+    forced_plan: float,
+    ytd: YTDSnapshot | None,
+    exercised: GrantExercises | None = None,
+    hh: Household | None = None,
+) -> list[StackLine]:
     """Forced (grant-expiry) exercises fill first; the rest is discretionary.
 
-    DISPLAY rule only: just the total nqo_exercise_ytd is persisted, not the per-grant
-    split. done + max(plan - done, 0) == max(plan, done), the engine's bounded option income.
+    DISPLAY rule only. With per-grant exercised data (UBS import) only the grants
+    that expire this year count as forced done; otherwise the persisted total
+    nqo_exercise_ytd is split forced-first.
+    done + max(plan - done, 0) == max(plan, done), the engine's bounded option income.
     """
     disc_plan = yr.option_income - forced_plan
     nqo = 0.0 if ytd is None else max(ytd.nqo_exercise_ytd, 0.0)
     forced_done = min(nqo, forced_plan)
+    if exercised is not None and hh is not None and exercised.dollars_by_grant:
+        expiring = {g.key() for g in hh.grants if g.expiry_year == yr.year}
+        expiring_done = sum(v for k, v in exercised.dollars_by_grant.items() if k in expiring)
+        forced_done = min(forced_done, expiring_done)
     disc_done = nqo - forced_done
     return [
         StackLine(
@@ -359,6 +372,7 @@ def _stack_lines(
     forced_plan: float,
     plan: ConversionPlan | None,
     ytd: YTDSnapshot | None,
+    exercised: GrantExercises | None = None,
 ) -> tuple[StackLine, ...]:
     """The labelled income stack for one row; ``forced_plan`` is the grant-expiry option income."""
     lines = [
@@ -374,7 +388,7 @@ def _stack_lines(
         *_actual_income_lines(ytd),
         *_dividend_lines(yr, ytd),
         *_capital_gain_lines(ytd),
-        *_option_lines(yr, forced_plan, ytd),
+        *_option_lines(yr, forced_plan, ytd, exercised, hh),
         _conversion_line(hh, yr, plan, ytd),
     ]
     return tuple(lines)
@@ -413,6 +427,7 @@ def _row(
     plan: ConversionPlan | None = None,
     ytd: YTDSnapshot | None = None,
     opening_basis: float | None = None,
+    exercised: GrantExercises | None = None,
 ) -> IncomeControlYear:
     """One window row. ``ytd`` only for the base year; ``opening_basis`` is the
     brokerage basis at the start of the year (None when unknown)."""
@@ -425,7 +440,7 @@ def _row(
         yr, limits, rooms, embedded_gain=embedded, cpi=hh.cpi_assumption, ytd=ytd
     )
     forced = forced_exercise(hh, yr.year, yr.option_income)
-    lines = _stack_lines(hh, yr, forced, plan, ytd)
+    lines = _stack_lines(hh, yr, forced, plan, ytd, exercised)
     conversion = _full_year_of(lines, "conversion", yr.your_conversion + yr.spouse_conversion)
     room_without_conversion = (
         ltcg_room_without(yr, limits, conversion, hh.cpi_assumption, ytd)
@@ -463,8 +478,16 @@ def build_income_control(
     plan_label: str,
     ytd: YTDSnapshot | None = None,
     net_inv_income: float = 0.0,
+    exercised: GrantExercises | None = None,
 ) -> IncomeControlResult:
-    """Run the scenario ONCE and turn the decision-window rows into room rows."""
+    """Run the scenario ONCE and turn the decision-window rows into room rows.
+
+    ``exercised``: options already exercised this tax year per grant (UBS
+    import). Applies whatever ``ytd`` is: the default schedule is netted of
+    those shares and their income sits in the base year (owner decision D1).
+    """
+    if exercised is not None:
+        hh = household_with_exercised(hh, exercised)
     start, end = window_bounds(hh)
     if end < start:
         return IncomeControlResult((), start, end, plan_label)
@@ -481,7 +504,7 @@ def build_income_control(
         yr = by_year.get(y)
         if yr is None:
             continue
-        rows.append(_row(hh, yr, plan, ytd if y == start else None, opening_basis))
+        rows.append(_row(hh, yr, plan, ytd if y == start else None, opening_basis, exercised))
         if opening_basis is not None:
             opening_basis = yr.brokerage_basis
     return IncomeControlResult(tuple(rows), start, end, plan_label)

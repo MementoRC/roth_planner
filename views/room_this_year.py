@@ -17,6 +17,7 @@ from engine.exercise_optimizer import OptimizedPlan, optimize_exercises
 from engine.exercise_schedule_store import save_exercise_schedule
 from engine.headroom import HeadroomResult, compute_headroom
 from engine.irmaa import irmaa_payment_year
+from engine.option_exercise_attribution import GrantExercises
 from engine.scenario_types import ConversionPlan
 from engine.this_year import (
     IncomeStack,
@@ -34,6 +35,7 @@ from engine.this_year import (
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 from views import optimizer_panel
+from views._exercised import exercised_this_year, show_exercise_warnings, ytd_with_exercised
 from views._format import fmt_dollars, fmt_pct
 from views._shared import edit_link_button
 from views._style import render_page_header
@@ -213,7 +215,12 @@ def _current_plan() -> ConversionPlan:
     )
 
 
-def _signature(hh: Household, ytd: YTDSnapshot | None, plan: ConversionPlan) -> tuple:
+def _signature(
+    hh: Household,
+    ytd: YTDSnapshot | None,
+    plan: ConversionPlan,
+    exercised: GrantExercises | None = None,
+) -> tuple:
     """Inputs that change the split: the whole household (any Profile edit --
     balances, ages, price, filing status, grants, exercise schedule -- moves
     it; Household is a plain dataclass, so its repr covers every field),
@@ -233,6 +240,7 @@ def _signature(hh: Household, ytd: YTDSnapshot | None, plan: ConversionPlan) -> 
         tuple(sorted(plan.spouse_qcds.items())),
         optimizer_panel.optimizer_settings(),
         optimizer_panel.manual_nii(),
+        repr(exercised),  # transient per-grant data: repr(ytd) cannot show it
     )
 
 
@@ -244,7 +252,7 @@ def _current_result(sig: tuple) -> RoomResult | None:
 
 
 def _run(hh: Household, sig: tuple) -> None:
-    ytd = _actuals()
+    ytd = ytd_with_exercised(_actuals(), hh)
     current = _current_plan()
     discount_rate, terminal_tax_rate = optimizer_panel.optimizer_settings()
     nii = optimizer_panel.manual_nii()
@@ -255,6 +263,7 @@ def _run(hh: Household, sig: tuple) -> None:
         discount_rate=discount_rate,
         terminal_tax_rate=terminal_tax_rate,
         net_inv_income=nii,
+        exercised=exercised_this_year(hh),
     ).best
     split = summarize_this_year(hh, ytd, best, current_plan=current, net_inv_income=nii)
     lookahead: RmdLookahead | None = None
@@ -461,9 +470,12 @@ def render(hh: Household) -> None:
         "year's actuals from This Year's Income whether or not \"Include this "
         "year's actuals\" is on."
     )
+    show_exercise_warnings(hh)
     ytd = _actuals()
     hh.effective_schedule()  # run its idempotent in-place key migration first
-    sig = _signature(hh, ytd, _current_plan())  # before anything can touch hh
+    sig = _signature(
+        hh, ytd, _current_plan(), exercised_this_year(hh)
+    )  # before anything can touch hh
     headroom = compute_headroom(
         hh,
         ytd if ytd is not None else YTDSnapshot(tax_year=hh.base_year),

@@ -103,7 +103,11 @@ HOUSEHOLD = "household"
 # (engine/portfolio_sync/exercises.py: per-grant spread and sale info). They are
 # transient by design -- never saved -- but every copy helper below carries them,
 # because dataclasses.replace() drops non-field attributes (audit-1008 F-87).
-TRANSIENT_ATTRS: tuple[str, ...] = ("_option_exercises_by_grant", "_option_exercises_sale_info")
+TRANSIENT_ATTRS: tuple[str, ...] = (
+    "_option_exercises_by_grant",
+    "_option_exercises_sale_info",
+    "_option_exercised_shares_by_grant",
+)
 # Two amounts closer than half a cent are the same entered value.
 _SAME_VALUE = 0.005
 

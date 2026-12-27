@@ -6,6 +6,12 @@ from typing import TYPE_CHECKING, Any
 
 import requests  # type: ignore[import-untyped]
 
+from engine.option_exercise_attribution import (
+    _grant_id_substring_match,  # noqa: F401  (re-exported via engine.portfolio_sync)
+    _normalize_grant_id,  # noqa: F401  (re-exported via engine.portfolio_sync)
+    remap_grant_ids,
+    stash_exercises,
+)
 from models.ytd_income import YTDSnapshot
 
 if TYPE_CHECKING:
@@ -245,59 +251,6 @@ def fetch_option_exercises_with_cache(
     return fetch_option_exercises(tax_year=tax_year)
 
 
-def _normalize_grant_id(gid: str) -> str:
-    """Normalize grant_id for tolerant matching: strip whitespace, uppercase, drop non-alphanumeric."""
-    if not gid:
-        return ""
-    return "".join(ch for ch in str(gid).strip().upper() if ch.isalnum())
-
-
-def _grant_id_substring_match(
-    raw_norm: str, known_norm: dict[str, str]
-) -> tuple[str | None, list[str]]:
-    """Bidirectional substring match for grant_id prefix/suffix mismatches.
-
-    Handles cases like UBS 'grant_number=123456' vs FinExtract
-    'equity_awards.grant_id=N0000123456' (numeric core same, alpha-zero
-    prefix differs). Matches the household grant_id whose normalized form
-    contains (or is contained in) raw_norm, scoring candidates by the length
-    of the KNOWN grant_id itself (``len(norm)``) so the genuinely longest
-    household grant_id wins — NOT ``max(len(norm), len(raw_norm))``, which is
-    constant across all candidates whenever raw_norm is the longer string
-    (e.g. a custodian raw grant_number containing multiple known grant_ids as
-    substrings) and so degenerates to picking whichever candidate is first in
-    dict-iteration order (audit-0720 M7).
-
-    Skips matches when EITHER side is shorter than 3 chars (too risky).
-
-    Returns ``(matched_grant_id, ambiguous_grant_ids)``. ``matched_grant_id``
-    is ``None`` when there is no match, OR when two-or-more DISTINCT
-    household grant_ids genuinely tie for the longest match — that tie is
-    real ambiguity, not a "longest match", so the caller must not silently
-    attribute; ``ambiguous_grant_ids`` lists the tied candidates in that case
-    so the caller can warn.
-    """
-    if not raw_norm or len(raw_norm) < 3:
-        return None, []
-    best_len = -1
-    best_originals: list[str] = []
-    for norm, original in known_norm.items():
-        if not norm or len(norm) < 3:
-            continue
-        if raw_norm in norm or norm in raw_norm:
-            score = len(norm)
-            if score > best_len:
-                best_len = score
-                best_originals = [original]
-            elif score == best_len and original not in best_originals:
-                best_originals.append(original)
-    if len(best_originals) == 1:
-        return best_originals[0], []
-    if len(best_originals) > 1:
-        return None, best_originals
-    return None, []
-
-
 def apply_option_exercises(
     ytd: YTDSnapshot,
     exercises: OptionExercisesSnapshot,
@@ -318,46 +271,9 @@ def apply_option_exercises(
         return ytd
     ytd.set_owned(owner, nqo_exercise_ytd=exercises.total_spread)
     if hh and hh.grants:
-        # Build normalized lookup: normalized_id -> household grant_id
-        known_norm: dict[str, str] = {}
-        for g in hh.grants:
-            gid_val = getattr(g, "grant_id", None)
-            if gid_val:
-                known_norm[_normalize_grant_id(str(gid_val))] = str(gid_val)
-        # Remap by_grant_id keys to household format where a normalized match exists
-        remapped: dict[str, float] = {}
-        for raw_gid, spread in exercises.by_grant_id.items():
-            if raw_gid in known_norm.values():
-                # Literal match — use raw_gid as-is
-                remapped[raw_gid] = remapped.get(raw_gid, 0.0) + spread
-                continue
-            norm = _normalize_grant_id(raw_gid)
-            if norm and norm in known_norm:
-                household_gid = known_norm[norm]
-                remapped[household_gid] = remapped.get(household_gid, 0.0) + spread
-                continue
-            # Tier 3: bidirectional substring match (handles prefix/suffix mismatches)
-            fallback, ambiguous = _grant_id_substring_match(norm, known_norm)
-            if fallback:
-                remapped[fallback] = remapped.get(fallback, 0.0) + spread
-            elif ambiguous:
-                # Two-or-more distinct household grant_ids genuinely tie for
-                # the longest substring match — do NOT silently guess; keep
-                # the raw key and warn (audit-0720 M7).
-                remapped[raw_gid] = remapped.get(raw_gid, 0.0) + spread
-                exercises.warnings.append(
-                    f"grant_id {raw_gid} ambiguously matches multiple household "
-                    f"grants {sorted(ambiguous)} (normalized: {norm}); not "
-                    "attributed to any single grant"
-                )
-            else:
-                # Genuinely unmatched — keep raw key and warn
-                remapped[raw_gid] = remapped.get(raw_gid, 0.0) + spread
-                exercises.warnings.append(
-                    f"grant_id {raw_gid} not matched in household grants (normalized: {norm})"
-                )
-        exercises.by_grant_id = remapped
+        exercises.by_grant_id = remap_grant_ids(
+            exercises.by_grant_id, hh.grants, exercises.warnings
+        )
     # Stash for consumption by views; not dataclass fields to avoid breaking save/load
-    ytd._option_exercises_by_grant = dict(exercises.by_grant_id)  # type: ignore[attr-defined]  # noqa: SLF001
-    ytd._option_exercises_sale_info = dict(exercises.sale_info_by_grant)  # type: ignore[attr-defined]  # noqa: SLF001
+    stash_exercises(ytd, exercises.by_grant_id, exercises.sale_info_by_grant)
     return ytd

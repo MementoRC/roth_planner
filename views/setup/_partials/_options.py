@@ -16,9 +16,8 @@ import pandas as pd
 import streamlit as st
 
 from config.scalar_registry import normalize_ticker, scalar_default
-from engine.portfolio_sync.portfolio import kept_saved_note
 from models.household import Household
-from views.portfolio import render_grants_pending_caption
+from views.ubs_import import render_ubs_grants_table, render_ubs_holdings_import
 
 from ._clamp import clamp as _clamp
 
@@ -36,11 +35,8 @@ def render_options_partial(hh: Household, container) -> None:
     (redesign PR 3b), rather than under Options. See
     ``render_stock_price_widget``'s docstring for the rationale.
 
-    Note: ``hh`` parameter is unused in this function's body; it is retained
-    for interface parity with ``render_household_partial`` and
-    ``render_accounts_partial``, which do use their ``hh`` argument. This
-    consistency enables uniform ``(hh, container)`` call signatures across
-    all Setup-domain partials for Task 8's shell composition.
+    The grants come from the UBS HOLDINGS CSV import (see ``engine.ubs_grants``),
+    not FinExtract; ``hh`` supplies the base year and the grants on file.
 
     Unlike ``render_household_partial``/``render_accounts_partial``, this
     partial takes no ``owner`` argument — grants are household-level, not
@@ -74,36 +70,27 @@ def render_options_partial(hh: Household, container) -> None:
     pre-existing behaviors, unchanged here.
     """
     container.subheader("Stock Grants")
-    snap = st.session_state.get("portfolio_snapshot")
-    grants = snap.equity_grants if snap is not None else []
-    if not grants:
-        container.info("No grants loaded.")
-    else:
-        rows = [
-            {
-                "grant_id": g.grant_id,
-                "type": g.grant_type,
-                "grant_date": g.grant_date,
-                "shares_granted": g.shares_granted,
-                "outstanding": g.outstanding,
-                "current_value": g.current_value,
-            }
-            for g in grants
-        ]
-        container.dataframe(
-            pd.DataFrame(rows),
-            hide_index=True,
-            width="stretch",
-            column_config={
-                "current_value": st.column_config.NumberColumn("Current Value", format="$%,.0f"),
-            },
-        )
-        render_grants_pending_caption(container)
-        container.caption("Grants are held for the household, not per person — all are shown here.")
-    # Issue #97: the last sync kept the saved grants; say so until one fetches them.
-    note = kept_saved_note(snap, "grants")
-    if note:
-        container.caption(f":warning: {note}")
+    if not render_ubs_grants_table(container, hh.base_year):
+        container.info("No UBS holdings imported: import the UBS holdings CSV to load your grants.")
+        if hh.grants:
+            container.caption("Grants currently on file (not from a UBS holdings import):")
+            container.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Grant ID": g.grant_id,
+                            "Grant year": g.year,
+                            "Strike": g.strike,
+                            "Shares": g.shares,
+                            "Expiry": g.expiry_year,
+                        }
+                        for g in hh.grants
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+    render_ubs_holdings_import("options")
 
 
 def render_stock_price_widget(container) -> None:
