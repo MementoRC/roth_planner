@@ -778,10 +778,158 @@ def test_saving_an_untouched_prefill_does_not_create_an_entry() -> None:
     from views.ubs_import import strike_to_save
 
     assert strike_to_save(8.0, 8.0) is None
-    assert strike_to_save(8.001, 8.0) is None
     assert strike_to_save(0.0, 8.0) is None
     assert strike_to_save(9.5, 8.0) == 9.5
     assert strike_to_save(9.5, None) == 9.5
+
+
+def test_a_deliberate_edit_is_saved_even_when_it_rounds_to_the_same_cent() -> None:
+    from views.ubs_import import strike_to_save
+
+    assert strike_to_save(8.004, 8.0) == 8.004  # differs at full precision
+    assert strike_to_save(8.0, 8.0, edited=True) == 8.0  # the widget was edited
+
+
+# --- single lot attribution for the holdings build and the netting ----------------
+
+
+def _orders(*lots: UbsExerciseLot) -> list[UbsActivityOrder]:
+    return [_order("R1", date(2026, 5, 1), date(2026, 5, 1), *lots)]
+
+
+def test_two_lots_within_a_cent_of_a_derived_strike_are_counted_once_each() -> None:
+    from engine.option_exercise_attribution import ubs_grant_exercises
+
+    orders = _orders(_lot("ZZZ1", 7.991, 5), _lot("ZZZ2", 8.009, 7))
+    row = _row("D-1", "3/5/2017", "1,000", "600", today="1,200.00")  # derived 8.00
+    _, build = _derived(row, orders=orders)
+    got = build.rows[0]
+    assert (got.exercised_base_year, got.start_shares) == (12, 612)
+    assert (got.strike, got.strike_source) == (8.0, "derived from holdings value")  # frozen
+    netted = ubs_grant_exercises(orders, list(build.grants), BASE_YEAR)
+    assert netted.shares_by_grant == {"D-1": 12}
+
+
+def test_an_expired_row_cannot_claim_a_lot_by_id_substring() -> None:
+    old = _row("N0012345", "3/5/2010", "1,000", "100")  # expired in 2020
+    live = _row("D-1", "3/5/2017", "1,000", "600", today="1,200.00")
+    _, build = _derived(old, live, orders=_orders(_lot("12345", 99.0, 5)))
+    assert [r.grant_id for r in build.rows] == ["D-1"]
+    assert any("12345" in w and "not in the holdings" in w for w in build.warnings)
+    assert build.rows[0].exercised_base_year == 0
+
+
+def test_a_repeated_grant_id_is_merged_and_an_exercise_added_once() -> None:
+    first = _row("D-2", "3/5/2017", "500", "100", today="500.00")
+    second = _row("D-2", "3/5/2017", "500", "200", today="1,000.00")
+    _, build = _derived(first, second, orders=_orders(_lot("D-2", 5.0, 3)))
+    assert [r.grant_id for r in build.rows] == ["D-2"]
+    row = build.rows[0]
+    assert (row.granted, row.outstanding, row.exercised_base_year) == (1000, 300, 3)
+    assert (row.start_shares, row.strike) == (303, 5.0)
+
+
+def test_a_repeated_grant_id_with_conflicting_issue_dates_is_excluded_and_warned() -> None:
+    first = _row("D-2", "3/5/2017", "500", "100", today="500.00")
+    second = _row("D-2", "3/5/2018", "500", "200", today="1,000.00")
+    _, build = _derived(first, second)
+    assert build.rows == ()
+    assert any("D-2" in w and "more than once" in w for w in build.warnings)
+
+
+def test_a_zero_outstanding_grant_with_a_saved_strike_takes_a_pre_snapshot_lot() -> None:
+    from engine.option_exercise_attribution import ubs_grant_exercises
+
+    orders = _orders(_lot("ZZZ3", 30.0, 4))
+    _, build = _derived(_row("Z-0", "3/5/2017", "100", "0"), orders=orders, overrides={"Z-0": 30.0})
+    assert [(r.grant_id, r.exercised_base_year, r.start_shares) for r in build.rows] == [
+        ("Z-0", 4, 4)
+    ]
+    assert ubs_grant_exercises(orders, list(build.grants), BASE_YEAR).shares_by_grant == {"Z-0": 4}
+
+
+def test_strikes_a_cent_apart_match_in_the_netting() -> None:
+    from engine.option_exercise_attribution import ubs_grant_exercises
+    from models.grants import StockGrant
+
+    grant = StockGrant(year=2017, strike=100.0, shares=1000, expiry_year=2027, grant_id="G-1")
+    orders = _orders(_lot("ZZZ999", 100.01, 10))
+    assert ubs_grant_exercises(orders, [grant], BASE_YEAR).shares_by_grant == {"G-1": 10}
+
+
+def test_start_minus_netted_equals_outstanding_for_every_grant_in_a_mixed_fixture() -> None:
+    from engine.option_exercise_attribution import ubs_grant_exercises
+
+    rows = [
+        _row("D-1", "3/5/2017", "1,000", "600", today="1,200.00"),  # derived 8.00
+        _row("N-100", "3/5/2017", "1,000", "400"),  # strike from its own lot
+        _row("Z-0", "3/5/2017", "100", "0"),  # zero Outstanding, saved strike
+        _row("D-2", "3/5/2017", "500", "100", today="500.00"),  # repeated ID, derived 5.00
+        _row("D-2", "3/5/2017", "500", "200", today="1,000.00"),
+        _row("EXPIRED1", "3/5/2010", "100", "100"),
+    ]
+    orders = _orders(
+        _lot("ZZZ1", 7.991, 5),
+        _lot("ZZZ2", 8.009, 7),
+        _lot("N-100", 50.0, 10),
+        _lot("ZZZ3", 30.0, 4),
+        _lot("D-2", 5.0, 3),
+    )
+    _, build = _derived(*rows, orders=orders, overrides={"Z-0": 30.0})
+    assert {g.grant_id for g in build.grants} == {"D-1", "N-100", "Z-0", "D-2"}
+    netted = ubs_grant_exercises(orders, list(build.grants), BASE_YEAR)
+    assert netted.unattributed_dollars == 0
+    for row in build.rows:
+        assert row.start_shares - netted.shares_by_grant.get(row.grant_id, 0) == row.outstanding
+
+
+@pytest.mark.parametrize("bad", ["12$34", "1,,00", "1,23", "1.2.3", "--5", "1 000"])
+def test_a_misplaced_symbol_or_grouping_is_invalid_not_normalised(bad: str) -> None:
+    holdings, build = _derived(_row("D-1", "3/5/2020", "1,000", "600", today=bad))
+    assert holdings.grants[0].todays_value is None
+    assert any("D-1" in w and "Today's Value" in w for w in holdings.warnings)
+    assert build.rows[0].strike_source == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("good", "value"), [("$1,200.00", 1200.0), ("1,234.56", 1234.56), ("90", 90.0)]
+)
+def test_a_well_formed_money_token_parses(good: str, value: float) -> None:
+    holdings, _ = _derived(_row("D-1", "3/5/2020", "1,000", "600", today=good))
+    assert holdings.grants[0].todays_value == value
+    assert not any("Today's Value" in w for w in holdings.warnings)
+
+
+def test_a_whitespace_only_cell_is_blank_not_an_error() -> None:
+    holdings, _ = _derived(_row("D-1", "3/5/2020", "1,000", "600", today="   "))
+    assert holdings.grants[0].todays_value is None
+    assert not any("Today's Value" in w for w in holdings.warnings)
+
+
+def test_a_badly_grouped_header_price_is_rejected() -> None:
+    header = _header("Today's Value @1,,00 (USD)")
+    holdings, _ = _derived(_row("D-1", "3/5/2020", "1,000", "600", today="1,200.00"), header=header)
+    assert holdings.grants[0].price is None
+
+
+def test_oversized_inputs_never_raise() -> None:
+    huge = UbsHoldingsGrant("H-1", date(2020, 1, 1), 5, 1, todays_value=1.0, price=1e300)
+    build = build_ubs_grants(UbsHoldings((huge,), date(2026, 12, 26)), [], {}, BASE_YEAR)
+    assert build.rows[0].strike_source == "unknown"
+    holdings, _ = _derived(_row("D-1", "3/5/2020", "1,000", "600", today="9" * 400))
+    assert holdings.grants[0].todays_value is None
+    assert any("Today's Value" in w for w in holdings.warnings)
+
+
+def test_a_successful_holdings_import_keeps_its_warnings(tmp_path) -> None:
+    from views.ubs_import import import_holdings_text
+
+    text = "\n".join(
+        ['"HOLDINGS"', '"Stock Options"', HEADER, _row("D-1", "3/5/2020", "1", "6", today="abc")]
+    )
+    ok, message = import_holdings_text("UBS_Holdings_12_26_2026.csv", text, date(2026, 12, 27))
+    assert ok
+    assert "Today's Value" in message
 
 
 def test_lot_strike_beats_derived_and_a_mismatch_warns() -> None:

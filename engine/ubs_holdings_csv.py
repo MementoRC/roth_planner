@@ -41,8 +41,10 @@ TODAYS_VALUE_HEADER = "Today's Value"  # matched by prefix: "Today's Value @P (U
 AVAILABLE_VALUE_HEADER = "Available Value"  # matched by prefix: "Available Value @P (USD)"
 OPTIONS_LABEL = "stock options"  # lower-cased substring of the block's label row
 
+_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+"
+_MONEY_RE = re.compile(rf"-?\$?(?:{_AMOUNT})")
 _PRICE_RE = re.compile(
-    re.escape(TODAYS_VALUE_HEADER) + r"\s*@\s*\$?\s*(\d[\d,]*(?:\.\d+)?)(?:\s*\([A-Za-z]{3}\))?"
+    re.escape(TODAYS_VALUE_HEADER) + rf"\s*@\s*(\$?(?:{_AMOUNT}))(?:\s*\([A-Za-z]{{3}}\))?"
 )
 _FILE_DATE_RE = re.compile(r"UBS_Holdings_(\d{1,2})_(\d{1,2})_(\d{4})", re.IGNORECASE)
 
@@ -100,12 +102,19 @@ def _parse_shares(raw: str) -> int | None:
 
 
 def _parse_money(raw: str) -> float | None:
-    """A money cell as a float; None when blank. Raises ValueError when malformed
-    or not finite -- a bad figure is never read as a blank."""
-    cleaned = raw.strip().replace(",", "").replace("$", "")
-    if not cleaned:
+    """A money cell as a float; None only for a whitespace-only cell. Raises
+    ValueError when the token is malformed (checked BEFORE any normalising: an
+    optional sign and ``$``, correct comma grouping, optional decimals) or too
+    large -- a bad figure is never read as a blank."""
+    token = raw.strip()
+    if not token:
         return None
-    value = float(cleaned)
+    if _MONEY_RE.fullmatch(token) is None:
+        raise ValueError(f"not a valid amount: {raw!r}")
+    try:
+        value = float(token.replace(",", "").replace("$", ""))
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"not a valid amount: {raw!r}") from exc
     if not math.isfinite(value):
         raise ValueError(f"not a finite amount: {raw!r}")
     return value
@@ -119,7 +128,10 @@ def _header_price(header: list[str]) -> float | None:
             match = _PRICE_RE.fullmatch(name.strip())
             if match is None:
                 return None
-            price = _parse_money(match.group(1))
+            try:
+                price = _parse_money(match.group(1))
+            except ValueError:
+                return None
             return price if price is not None and price > 0 else None
     return None
 

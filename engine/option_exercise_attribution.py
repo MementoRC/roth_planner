@@ -18,14 +18,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
 from models.grants import StockGrant, aggregate_by_key
 from models.household import Household
 from models.ytd_income import YTDSnapshot
 
-# A strike matches a lot's grant price within a cent.
-_STRIKE_TOLERANCE = 0.01
+# A strike matches a lot's grant price within a cent (inclusive).
+_STRIKE_TOLERANCE = Decimal("0.01")
 
 
 def _normalize_grant_id(gid: str) -> str:
@@ -170,27 +171,43 @@ class GrantExercises:
         )
 
 
-def _match_lot(
-    lot: UbsExerciseLot, grants: Sequence[StockGrant], known_norm: dict[str, str]
-) -> tuple[StockGrant | None, str]:
-    """The one grant *lot* belongs to, or ``(None, reason)``.
+@dataclass(frozen=True)
+class GrantRef:
+    """What lot attribution needs of a grant: its key, grant year and (frozen) strike."""
 
-    First the lot's grant number against ``grant_id`` (same tolerant rules as
-    the FinExtract remap); when that finds nothing, the grant year and strike
-    (within a cent). More than one candidate is never guessed at.
+    key: str
+    year: int
+    strike: float
+
+
+def strikes_match(a: float, b: float) -> bool:
+    """True when two strikes are within one cent (inclusive), compared in Decimal."""
+    return abs(Decimal(str(a)) - Decimal(str(b))) <= _STRIKE_TOLERANCE
+
+
+def match_lot_to_grant(
+    lot: UbsExerciseLot, grants: Sequence[GrantRef], known_norm: dict[str, str]
+) -> tuple[str | None, str]:
+    """The key of the one grant *lot* belongs to, or ``(None, reason)``.
+
+    THE attribution rule, shared by the holdings build (start-of-year shares)
+    and the exercise netting. First the lot's grant number against the grants'
+    ids (same tolerant rules as the FinExtract remap); when that finds nothing,
+    the grant year and strike (within a cent, against the grants' FINAL
+    strikes). More than one candidate is never guessed at.
     """
     gid, ambiguous, _ = resolve_grant_id(lot.grant_number, known_norm)
     if gid:
-        return next(g for g in grants if g.grant_id == gid), ""
+        return gid, ""
     if ambiguous:
         return None, f"its grant number matches several grants {sorted(ambiguous)}"
     candidates = [
         g
         for g in grants
-        if g.year == lot.grant_date.year and abs(g.strike - lot.grant_price) <= _STRIKE_TOLERANCE
+        if g.year == lot.grant_date.year and strikes_match(g.strike, lot.grant_price)
     ]
     if len(candidates) == 1:
-        return candidates[0], ""
+        return candidates[0].key, ""
     if candidates:
         return None, f"{len(candidates)} grants share its grant year and strike"
     return None, "no grant has its grant number, or its grant year and strike"
@@ -207,6 +224,7 @@ def ubs_grant_exercises(
     """
     lots = aggregate_by_key(list(grants))
     known_norm = known_grant_ids(lots)
+    refs = [GrantRef(g.key(), g.year, g.strike) for g in lots]
     dollars: dict[str, float] = {}
     shares: dict[str, int] = {}
     warnings: list[str] = []
@@ -215,11 +233,11 @@ def ubs_grant_exercises(
         if order.execution_date.year != tax_year:
             continue
         for lot in order.lots:
-            grant, reason = _match_lot(lot, lots, known_norm)
+            key, reason = match_lot_to_grant(lot, refs, known_norm)
             # An underwater lot (sold below its strike) has no negative income:
             # it must never reduce the year's other option income.
             income = max(lot.bargain_element, 0.0)
-            if grant is None:
+            if key is None:
                 unattributed += income
                 warnings.append(
                     f"UBS order {order.reference_number}, grant {lot.grant_number} "
@@ -228,7 +246,6 @@ def ubs_grant_exercises(
                     f"Its {income:,.2f} of income still counts in {tax_year}."
                 )
                 continue
-            key = grant.key()
             dollars[key] = dollars.get(key, 0.0) + income
             shares[key] = shares.get(key, 0) + lot.execution_quantity
     for grant in lots:

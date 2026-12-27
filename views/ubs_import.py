@@ -57,10 +57,13 @@ def import_holdings_text(name: str, text: str, today: date) -> tuple[bool, str]:
         return False, f"{name}: " + " ".join(parsed.warnings)
     save_ubs_holdings(parsed)
     dated = "" if as_of else " (as-of date taken from the upload date)"
-    return True, (
+    message = (
         f"Imported {len(parsed.grants)} option grant(s) from {name}, as of "
         f"{parsed.as_of.isoformat() if parsed.as_of else 'unknown'}{dated}."
     )
+    # A successful import still reports what it could not read (it is shown through
+    # the persistent notices, which outlive the rerun the import triggers).
+    return True, " ".join([message, *parsed.warnings])
 
 
 def import_history_text(name: str, text: str) -> tuple[bool, str]:
@@ -259,17 +262,23 @@ def render_ubs_grants_table(container, base_year: int) -> bool:
     return True
 
 
-def strike_to_save(entered: float, current: float | None) -> float | None:
+def strike_to_save(entered: float, current: float | None, edited: bool = False) -> float | None:
     """The strike to save as the user's entry, or None when nothing was changed.
 
     The editor is prefilled with the current strike (possibly derived from the
     holdings value); saving it untouched must not turn that into "your entry".
+    A deliberate edit counts even when it rounds to the same cent: the widget is
+    *edited*, or the value differs from the prefill at full precision.
     """
     if entered <= 0:
         return None
-    if current is not None and round(entered, 2) == round(current, 2):
-        return None
-    return entered
+    if edited or current is None or entered != current:
+        return entered
+    return None
+
+
+def _mark_edited(flag_key: str) -> None:
+    st.session_state[flag_key] = True
 
 
 def _render_strike_editor(
@@ -277,6 +286,7 @@ def _render_strike_editor(
 ) -> None:
     # Keyed on the current strike and its source, so a reimport resets the prefill.
     suffix = f"{grant_id}_{source}_{current}"
+    edited_key = f"ubs_strike_edited_{suffix}"
     strike = container.number_input(
         f"Strike for grant {grant_id}",
         min_value=0.0,
@@ -284,9 +294,11 @@ def _render_strike_editor(
         step=1.0,
         format="%.2f",
         key=f"ubs_strike_{suffix}",
+        on_change=_mark_edited,
+        args=(edited_key,),
     )
     clicked = container.button(f"Save strike for {grant_id}", key=f"ubs_strike_btn_{suffix}")
-    to_save = strike_to_save(strike, current)
+    to_save = strike_to_save(strike, current, bool(st.session_state.get(edited_key)))
     if clicked and to_save is not None:
         try:
             save_strike_override(grant_id, to_save)
