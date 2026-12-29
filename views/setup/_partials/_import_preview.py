@@ -13,6 +13,7 @@ planner was mirrored first ("Your data" / "Spouse data").
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import streamlit as st
@@ -58,11 +59,40 @@ def _change_lines(writes: dict[str, tuple[Any, Any]]) -> list[str]:
     return lines
 
 
-def render_v4_slot_picker() -> str:
+def v4_slot_key(token: str) -> str:
+    """The v4 slot picker's widget key, one per uploaded file (*token* is its digest)."""
+    return f"import_v4_slot|{token}"
+
+
+def remember_key(token: str) -> str:
+    """The "Remember this planner" checkbox's widget key, one per uploaded file."""
+    return f"remember_planner|{token}"
+
+
+def render_remember_choice(token: str) -> bool:
+    """Opt-in to remembering a source that was only preselected; off unless ticked."""
+    return bool(
+        st.checkbox(
+            "Remember this planner",
+            value=False,
+            key=remember_key(token),
+            help="Next time a file from this planner is uploaded, preselect the source above.",
+        )
+    )
+
+
+def render_double_count_warnings(warnings: Sequence[str]) -> None:
+    """Non-blocking notes about statements that may be counted twice. Nothing is removed."""
+    for text in warnings:
+        st.warning(text)
+
+
+def render_v4_slot_picker(token: str = "") -> str:
     """Absolute slot picker for a legacy v4 file, which cannot declare its own slot.
 
     Defaults to Spouse (the user's rule for legacy files); "Your slot" is how a
-    user restores their own backup.
+    user restores their own backup. Keyed per uploaded file (*token*), so
+    replacing the file starts from the default whatever the browser resends.
     """
     st.caption(
         "This is an older (v4) file. It does not say whose data it holds, so "
@@ -72,7 +102,7 @@ def render_v4_slot_picker() -> str:
         "Import this file into",
         list(_V4_SLOT_LABELS),
         index=0,
-        key="import_v4_slot",
+        key=v4_slot_key(token),
         format_func=_V4_SLOT_LABELS.__getitem__,
     )
     return str(choice)

@@ -132,11 +132,11 @@ class TestPreviewCaption:
         assert any(expected in c for c in captions), captions
 
     def test_caption_does_not_depend_on_this_instance_identity(self, bridge_env: dict) -> None:
-        """What the file declares is fixed; its slots read relative to the viewer's role."""
+        """Its slots read relative to the viewer's role; an own backup is exported by "You"."""
         expected = {
-            "you": "This file was exported by **Spouse** and contains: Your data, Spouse data",
-            "spouse": "This file was exported by **Spouse** and contains: Spouse data, Your data",
-            None: "This file was exported by **Spouse** and contains: Your data, Spouse data",
+            "you": "This file was exported by **You** and contains: Your data, Spouse data",
+            "spouse": "This file was exported by **You** and contains: Spouse data, Your data",
+            None: "This file was exported by **You** and contains: Your data, Spouse data",
         }
         for owner in ("you", "spouse", None):
             at = _app(owner=owner)
@@ -256,20 +256,20 @@ class TestSlotControls:
     def test_v4_picker_defaults_to_spouse(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _v4())
-        picker = at.radio(key="import_v4_slot")
+        picker = _widget(at.radio, "import_v4_slot")
         assert picker.value == "spouse"
         assert picker.index == 0
 
     def test_v4_picker_offers_restoring_own_backup(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _v4())
-        options = at.radio(key="import_v4_slot").options
+        options = _widget(at.radio, "import_v4_slot").options
         assert options == ["Spouse's slot", "Your slot — restore my own backup"]
 
     def test_v4_picker_absent_for_v5(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _two_slot_from_spouse())
-        assert not any(r.key == "import_v4_slot" for r in at.radio)
+        assert not any((r.key or "").startswith("import_v4_slot") for r in at.radio)
 
     def test_no_pc_role_widget(self, bridge_env: dict) -> None:
         at = _app()

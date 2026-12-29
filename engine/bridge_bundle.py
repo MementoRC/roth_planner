@@ -1,6 +1,8 @@
 """Pure build/parse/apply for the consolidated .enc data bridge. No Streamlit imports."""
 
 import copy
+import hashlib
+import json
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
@@ -417,50 +419,65 @@ def _swap_prefix(key: Any) -> Any:
     return key
 
 
-def _swap_owner_field(entry: Any) -> Any:
-    if isinstance(entry, dict) and "owner" in entry:
-        entry["owner"] = _swap_slot(entry["owner"])
+def _swap_owner_field(entry: Any, key: str = "owner") -> Any:
+    if isinstance(entry, dict) and key in entry:
+        entry[key] = _swap_slot(entry[key])
     return entry
 
 
-def _swap_event_owner(entry: Any) -> Any:
+# Shapes the swap cannot undo by itself: an ownerless income event, a flat-string
+# override and an override object with no owner all name an implicit "you", so
+# their mirror must name an owner explicitly. The first mirror records which
+# ones it changed in the payload's ``_mirror_undo`` entry, and the second reads
+# it, so mirroring twice restores the exact input.
+_UNDO_KEY = "_mirror_undo"
+_UNDO_VERSION = 1
+
+
+def _digest(payload: Any) -> str:
+    try:
+        text = json.dumps(payload, sort_keys=True, default=repr, separators=(",", ":"))
+    except TypeError:
+        text = repr(payload)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _swap_event_owner(entry: Any, ownerless: list[int] | None, index: int) -> None:
     """Swap an income event's owner; an omitted one is the implicit "you", so it becomes explicit."""
-    if isinstance(entry, dict):
-        entry["owner"] = _swap_slot(entry.get("owner", "you"))
-    return entry
+    if not isinstance(entry, dict):
+        return
+    if "owner" not in entry and ownerless is not None:
+        ownerless.append(index)
+    entry["owner"] = _swap_slot(entry.get("owner", "you"))
 
 
-# Marks a mirrored account override whose input was not a nested object with an
-# owner, so mirroring it back restores the exact input shape.
-_SHAPE_MARK = "_mirror_shape"
-
-
-def _swap_override(entry: Any) -> Any:
-    """Swap one account-type override's owner, keeping its form and extra fields.
+def _swap_override(entry: Any, account_id: str, shapes: dict[str, str] | None) -> Any:
+    """Swap one account-type override's owner, keeping extra fields.
 
     A flat string ("trad_ira") means owner "you"; its mirror must name the new
-    owner, so it becomes a nested object carrying a shape mark that the second
-    mirror uses to restore the string (likewise for an object with no owner).
+    owner, so it becomes a nested object (likewise an object with no owner);
+    *shapes* records which, for the second mirror.
     """
     if isinstance(entry, str):
-        return {"type": entry, "owner": "spouse", _SHAPE_MARK: "flat"}
+        if shapes is not None:
+            shapes[account_id] = "flat"
+        return {"type": entry, "owner": "spouse"}
     if not isinstance(entry, dict):
         return entry
-    mark = entry.get(_SHAPE_MARK)
-    swapped = _swap_slot(entry.get("owner", "you"))
-    if mark == "flat" and swapped == "you" and set(entry) == {"type", "owner", _SHAPE_MARK}:
+    if "owner" not in entry and shapes is not None:
+        shapes[account_id] = "no_owner"
+    return {**entry, "owner": _swap_slot(entry.get("owner", "you"))}
+
+
+def _restore_override(entry: Any, shape: Any) -> Any:
+    if shape == "flat" and isinstance(entry, dict) and isinstance(entry.get("type"), str):
         return entry["type"]
-    out = {k: v for k, v in entry.items() if k != _SHAPE_MARK}
-    if mark == "no_owner" and swapped == "you":
-        out.pop("owner", None)
-        return out
-    out["owner"] = swapped
-    if "owner" not in entry:
-        out[_SHAPE_MARK] = "no_owner"
-    return out
+    if shape == "no_owner" and isinstance(entry, dict):
+        return {k: v for k, v in entry.items() if k != "owner"}
+    return entry
 
 
-def _mirror_slot(slot: Any) -> Any:
+def _mirror_slot(slot: Any, ownerless: list[int] | None) -> Any:
     if not isinstance(slot, dict):
         return slot
     scalars = slot.get("setup_scalars")
@@ -470,12 +487,12 @@ def _mirror_slot(slot: Any) -> Any:
     if isinstance(ytd, dict):
         events = ytd.get("income_events")
         if isinstance(events, list):
-            for event in events:
-                _swap_event_owner(event)
+            for index, event in enumerate(events):
+                _swap_event_owner(event, ownerless, index)
     return slot
 
 
-def _mirror_records(records: Any) -> Any:
+def _mirror_records(records: Any, shapes: dict[str, str] | None) -> Any:
     if not isinstance(records, dict):
         return records
     portfolio = records.get("portfolio")
@@ -491,8 +508,69 @@ def _mirror_records(records: Any) -> Any:
     overrides = records.get("account_type_overrides")
     if isinstance(overrides, dict):
         for account_id, entry in list(overrides.items()):
-            overrides[account_id] = _swap_override(entry)
+            overrides[account_id] = _swap_override(entry, account_id, shapes)
     return records
+
+
+def _mirror_joint(joint: Any) -> Any:
+    """Swap the person references inside the household section."""
+    if not isinstance(joint, dict):
+        return joint
+    _swap_owner_field(joint.get("survivor"), "who_dies")
+    inherited = joint.get("inherited_iras")
+    if isinstance(inherited, list):
+        for ira in inherited:
+            _swap_owner_field(ira)
+    return joint
+
+
+def _swap_all(
+    out: dict, ownerless: dict[str, list[int]] | None, shapes: dict[str, str] | None
+) -> None:
+    if "exported_by" in out:
+        out["exported_by"] = _swap_slot(out["exported_by"])
+    slots = out.get("slots")
+    if isinstance(slots, dict):
+        mirrored: dict = {}
+        for name, slot in slots.items():
+            new_name = _swap_slot(name)
+            found: list[int] | None = [] if ownerless is not None else None
+            mirrored[new_name] = _mirror_slot(slot, found)
+            if found and ownerless is not None:
+                ownerless[str(new_name)] = found
+        out["slots"] = mirrored
+    if "records" in out:
+        out["records"] = _mirror_records(out["records"], shapes)
+    if "joint" in out:
+        out["joint"] = _mirror_joint(out["joint"])
+
+
+def _own_undo(payload: dict) -> dict | None:
+    """The undo record of a payload this module mirrored, else None.
+
+    Only a record whose checksum matches the rest of the payload counts, so a
+    file that merely carries a field of that name is never mistaken for one.
+    """
+    record = payload.get(_UNDO_KEY)
+    if not isinstance(record, dict) or record.get("version") != _UNDO_VERSION:
+        return None
+    rest = {k: v for k, v in payload.items() if k != _UNDO_KEY}
+    return record if record.get("check") == _digest(rest) else None
+
+
+def _restore_shapes(out: dict, record: dict) -> None:
+    slots = out.get("slots")
+    for new_name, indices in (record.get("ownerless") or {}).items():
+        slot = slots.get(_swap_slot(new_name)) if isinstance(slots, dict) else None
+        events = ((slot or {}).get("ytd") or {}).get("income_events")
+        for index in indices:
+            if isinstance(events, list) and isinstance(events[index], dict):
+                events[index].pop("owner", None)
+    overrides = (out.get("records") or {}).get("account_type_overrides")
+    if isinstance(overrides, dict):
+        for account_id, shape in (record.get("shapes") or {}).items():
+            if account_id in overrides:
+                overrides[account_id] = _restore_override(overrides[account_id], shape)
 
 
 def mirror_bundle(bundle: dict) -> dict:
@@ -500,21 +578,40 @@ def mirror_bundle(bundle: dict) -> dict:
 
     Swaps everything keyed by person: the slot names, the ``your_``/``spouse_``
     prefix of each slot's scalars, ``exported_by``, income-event owners,
-    ``records.portfolio`` owners, the ledger's per-owner keys and the
-    ``account_type_overrides`` owners (grants and per-slot YTD marks ride in
-    their slot, so the slot swap carries them). ``household`` owners, ``joint``
-    and personal strings inside records (account holder names, owner keys) are
-    left alone, as is ``instance_id``. ``mirror_bundle(mirror_bundle(b)) == b``;
-    the input is never mutated.
+    ``records.portfolio`` owners, the ledger's per-owner keys, the
+    ``account_type_overrides`` owners and the person references inside
+    ``joint`` (``survivor.who_dies``, ``inherited_iras[*].owner``; grants and
+    per-slot YTD marks ride in their slot, so the slot swap carries them).
+    ``household`` owners, other ``joint`` values and personal strings inside
+    records (account holder names, owner keys) are left alone, as is
+    ``instance_id``. The input is never mutated.
+
+    ``mirror_bundle(mirror_bundle(b)) == b`` for any payload, unknown fields
+    included. The mirror carries a ``_mirror_undo`` entry (what it had to make
+    explicit, plus a checksum); mirroring a payload that carries a valid one
+    undoes it. A payload with an unrelated field of that name has it set aside
+    in the record and put back by the second mirror.
     """
     out = copy.deepcopy(bundle)
-    if "exported_by" in out:
-        out["exported_by"] = _swap_slot(out["exported_by"])
-    slots = out.get("slots")
-    if isinstance(slots, dict):
-        out["slots"] = {_swap_slot(name): _mirror_slot(slot) for name, slot in slots.items()}
-    if "records" in out:
-        out["records"] = _mirror_records(out["records"])
+    record = _own_undo(out)
+    if record is not None:
+        del out[_UNDO_KEY]
+        _swap_all(out, None, None)
+        _restore_shapes(out, record)
+        if "displaced" in record:
+            out[_UNDO_KEY] = record["displaced"]
+        return out
+    displaced = {"displaced": out.pop(_UNDO_KEY)} if _UNDO_KEY in out else {}
+    ownerless: dict[str, list[int]] = {}
+    shapes: dict[str, str] = {}
+    _swap_all(out, ownerless, shapes)
+    out[_UNDO_KEY] = {
+        "version": _UNDO_VERSION,
+        "ownerless": ownerless,
+        "shapes": shapes,
+        **displaced,
+        "check": _digest(out),
+    }
     return out
 
 

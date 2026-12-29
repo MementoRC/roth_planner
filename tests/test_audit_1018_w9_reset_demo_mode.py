@@ -31,6 +31,7 @@ from config.scalar_registry import (
 )
 from engine.data_sources.candidate_store import CandidateStore
 from engine.data_sources.resolver import magi_field_key
+from engine.pdf_ledger import save_ledger
 from engine.portfolio_sync import (
     AccountSummary,
     PortfolioSnapshot,
@@ -302,19 +303,19 @@ class TestF31ExportInputsAreDemoOnly:
             )
         )
         save_ytd_snapshot(YTDSnapshot(wages_ytd=250_000.0))
-        monkeypatch.setattr(bridge, "_load_pdf_ledger", lambda: {"brokerage": {"you": {"A": 1}}})
+        save_ledger({"koinly": {}, "brokerage": {"you": {"A": {"broker": "B"}}}})
         monkeypatch.setattr(bridge.st, "session_state", {})
 
         snapshot, ledger, ytd = bridge._held_portfolio_state()
         # control: personal state is visible outside demo mode
         assert snapshot is not None
-        assert ledger
+        assert ledger["brokerage"]
         assert ytd is not None
 
         demo_mod.enter_demo_mode()
         snapshot, ledger, ytd = bridge._held_portfolio_state()
         assert snapshot is None
-        assert not ledger
+        assert not any((ledger or {}).values())  # the personal ledger stays hidden
         assert ytd is None
 
     def test_demo_mode_still_exports_in_session_state(self, monkeypatch):

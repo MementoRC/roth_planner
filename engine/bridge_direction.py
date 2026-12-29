@@ -97,7 +97,14 @@ def warns_on_local_slot(declared_by: str | None, local_owner: str) -> bool:
 
 
 def exporter_label(declared_by: str, source: str | None) -> str:
-    """Who "exported" the file, read from this planner: "Spouse" for a spouse's file."""
+    """Who "exported" the file, read from this planner.
+
+    "Spouse" for a spouse's file, "You" for one's own backup whatever role it
+    was exported under. Without a chosen source (a legacy file) the declared
+    role is read as is.
+    """
     if source == "spouse":
         return "Spouse"
+    if source == "own":
+        return "You"
     return "You" if declared_by == "you" else "Spouse"

@@ -35,6 +35,7 @@ from engine.bridge_import import (
     LocalState,
     apply_import,
     commit_import,
+    import_double_counts,
     plan_import,
 )
 from engine.data_bridge_browser import (
@@ -80,7 +81,9 @@ from views._store_transaction import store_transaction
 
 from ._partials._import_preview import (
     SLOT_ORDER,
+    render_double_count_warnings,
     render_import_preview,
+    render_remember_choice,
     render_source_picker,
     render_v4_slot_picker,
     slot_key,
@@ -370,7 +373,12 @@ def _this_instance_owner() -> str | None:
 # The import preview's per-file widgets (views/setup/_partials/_import_preview.py):
 # the v4 slot picker, plus the source radio and slot checkboxes, whose keys are
 # per (file, direction) and so are swept by prefix.
-_IMPORT_WIDGET_KEY_PREFIXES: tuple[str, ...] = ("import_slot_", "import_source|", "import_v4_slot")
+_IMPORT_WIDGET_KEY_PREFIXES: tuple[str, ...] = (
+    "import_slot_",
+    "import_source|",
+    "import_v4_slot|",
+    "remember_planner|",
+)
 
 
 def _stash_upload(uploaded: object) -> bytes | None:
@@ -538,9 +546,11 @@ def _held_portfolio_state() -> tuple[PortfolioSnapshot | None, dict | None, YTDS
     hasn't been visited yet this session.
     """
     if is_demo_mode():
+        # The ledger comes from the demo session's own (in-memory) store, the one
+        # Apply writes to, so a second import compares against the first's rows.
         return (
             st.session_state.get("portfolio_snapshot"),
-            None,
+            _load_pdf_ledger(),
             st.session_state.get("ytd_snapshot"),
         )
     return (
@@ -583,6 +593,7 @@ class _ReadyImport:
     file_instance_id: str | None = None
     flipped: bool = False
     token: str = ""
+    remember: bool = False  # the user chose the source (not merely accepted a guess)
 
 
 def _known_sources() -> tuple[str, dict[str, str]]:
@@ -618,9 +629,10 @@ def _export_instance_id() -> str | None:
 def _remember_source(ready: _ReadyImport) -> None:
     """Remember the chosen direction for this file's planner id (v5 files that carry one).
 
-    A corrupt identity record only means the choice is not remembered.
+    Only a choice the user made: a source that was merely preselected is never
+    remembered. A corrupt identity record only means the choice is not remembered.
     """
-    if ready.source and ready.file_instance_id:
+    if ready.remember and ready.source and ready.file_instance_id:
         with contextlib.suppress(CorruptInstanceOwnerError, StoreUnavailableError):
             remember_known_source(ready.file_instance_id, ready.source)
 
@@ -647,20 +659,28 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
     except (ValueError, TypeError, KeyError, AttributeError) as e:
         st.error(f"Invalid {name}: {e}")
         return None
-    v4_target = render_v4_slot_picker() if version == "v4" else "spouse"
+    token = _upload_token(upload_bytes)
+    v4_target = render_v4_slot_picker(token) if version == "v4" else "spouse"
     operator = operator_slot()
     source: str | None = None
     file_instance_id: str | None = None
     flipped = False
-    token = _upload_token(upload_bytes)
+    remember = False
     if isinstance(bundle, BundleV5):
         file_instance_id = bundle.instance_id
         local_id, remembered = _known_sources()
-        source = render_source_picker(
-            default_source(file_instance_id, local_id, remembered), token=token
-        )
-        if preselection_is_a_guess(file_instance_id, local_id, remembered):
+        preselected = default_source(file_instance_id, local_id, remembered)
+        source = render_source_picker(preselected, token=token)
+        guess = preselection_is_a_guess(file_instance_id, local_id, remembered)
+        if guess:
             st.warning(UNRECOGNISED_PLANNER_WARNING)
+        # A source is remembered only when the user chose it: changed the radio,
+        # or ticked the opt-in beside a preselection that was only a guess.
+        if file_instance_id and file_instance_id != local_id:
+            if source != preselected:
+                remember = True
+            elif guess:
+                remember = render_remember_choice(token)
         # The slot ticks default per direction. Their keys carry the direction,
         # so a switch starts from fresh widgets; forget the other direction's.
         current = f"|{token}|{source}"
@@ -680,6 +700,16 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
     local = _local_state()
     plan = plan_import(bundle, local, v4_target=v4_target, operator=operator)
     selected = render_import_preview(plan, source=source, local_owner=operator, token=token)
+    render_double_count_warnings(
+        import_double_counts(
+            bundle,
+            plan,
+            local,
+            selected=selected,
+            operator=operator,
+            apply_v4_bundle=apply_bundle,
+        )
+    )
     return _ReadyImport(
         version,
         bundle,
@@ -692,6 +722,7 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
         file_instance_id,
         flipped=flipped,
         token=token,
+        remember=remember,
     )
 
 

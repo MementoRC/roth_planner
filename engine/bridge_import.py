@@ -42,6 +42,7 @@ from engine.bridge_bundle import (
     classify_bundle,
     parse_v5,
 )
+from engine.ledger_overlap import possible_double_counts
 from engine.pdf_ledger import (
     extract_owner,
     merge_owner_slots,
@@ -404,7 +405,9 @@ def _plan_v5_slot(
         ledger_rows=_ledger_rows(bundle, slot) if applies_records else 0,
         ytd_writes=ytd_writes,
         grants_replaced=bool(payload.grants)
-        and _may_replace_grants(local.snapshot or PortfolioSnapshot(), slot, operator),
+        and _may_replace_grants(
+            local.snapshot or PortfolioSnapshot(), slot, operator, has_strikes=_holds_strikes(local)
+        ),
     )
 
 
@@ -664,12 +667,23 @@ def _apply_overrides(
     return out, notices
 
 
-def _may_replace_grants(snapshot: PortfolioSnapshot, slot: str, operator: str) -> bool:
+def _holds_strikes(local: LocalState) -> bool:
+    """True when this planner has strike prices configured (session or saved)."""
+    return bool(local.scalars.get("_user_grant_strikes")) or bool(
+        local.persisted_scalars.get("grant_strikes")
+    )
+
+
+def _may_replace_grants(
+    snapshot: PortfolioSnapshot, slot: str, operator: str, *, has_strikes: bool = False
+) -> bool:
     """The snapshot holds ONE grants list: replace it only if empty or owned by *slot*.
 
-    An unlabelled list (``equity_grants_owner`` empty) is the operator's own.
+    One strike map exists too, owned like the list: configured strikes count as
+    held even when the list is empty, so a spouse-only import never replaces
+    them. An unlabelled list (``equity_grants_owner`` empty) is the operator's own.
     """
-    if not snapshot.equity_grants:
+    if not snapshot.equity_grants and not has_strikes:
         return True
     return (snapshot.equity_grants_owner or operator) == slot
 
@@ -693,13 +707,14 @@ def _apply_v5(
 
     scalar_updates: dict[str, Any] = {}
     captured = dict(local.slot_captured_at)
+    has_strikes = _holds_strikes(local)
     for slot in sorted(selected):
         payload = bundle.slots[slot]
         scalar_updates.update({_session_key(k): v for k, v in payload.setup_scalars.items()})
         if payload.grants or payload.grant_strikes:
             # One grants list and one strike map exist, so they are replaced only
             # when they are empty or already this slot's (never the other person's).
-            if not _may_replace_grants(snapshot, slot, operator):
+            if not _may_replace_grants(snapshot, slot, operator, has_strikes=has_strikes):
                 notices.append(
                     f"Kept your stock-option grants and strike prices: the file's {slot} "
                     "slot also carries some, but yours belong to the other person."
@@ -739,7 +754,7 @@ def _apply_v5(
         slot_captured_at=captured,
         magi_candidates=magi,
         joint_conflicts=conflicts,
-        notices=(*notices, *override_notices),
+        notices=(*notices, *override_notices, *_double_count_notices(ledger)),
     )
 
 
@@ -794,7 +809,41 @@ def _apply_v4(
         # As the view did: the spouse cross-map never touches prior_year_magi.
         magi_candidates=extract_bundle_magi(setup) if target != "spouse" else {},
         joint_conflicts=conflicts,
+        notices=_double_count_notices(new_ledger),
     )
+
+
+def _double_count_notices(ledger: Any) -> tuple[str, ...]:
+    """A non-blocking note per statement held under both people. Nothing is removed."""
+    return tuple(s.message() for s in possible_double_counts(ledger))
+
+
+def import_double_counts(
+    bundle: BundleV5 | Mapping[str, Any],
+    plan: ImportPlan,
+    local: LocalState,
+    *,
+    selected: frozenset[str],
+    operator: str,
+    apply_v4_bundle: Callable[..., tuple[PortfolioSnapshot, dict[str, Any]]] | None = None,
+) -> tuple[str, ...]:
+    """The possible-double-count notes Apply would raise, for the preview. Pure.
+
+    Runs the same pure apply the Apply button runs, so the preview and the
+    apply notices cannot disagree. An import Apply would refuse has none.
+    """
+    try:
+        result = apply_import(
+            bundle,
+            plan,
+            local,
+            selected=selected,
+            operator=operator,
+            apply_v4_bundle=apply_v4_bundle,
+        )
+    except EmptySnapshotWriteRefusedError:
+        return ()
+    return _double_count_notices(result.ledger)
 
 
 def _validate(result: ImportResult, local: LocalState) -> None:

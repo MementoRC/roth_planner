@@ -278,6 +278,11 @@ def _v4_import_app(monkeypatch, instance_owner: str | None):
     return at, captured
 
 
+def _v4_picker(at):
+    """The v4 slot picker: its key carries the uploaded file's digest."""
+    return next(r for r in at.radio if (r.key or "").startswith("import_v4_slot|"))
+
+
 def _click_apply(at) -> None:
     next(b for b in at.button if b.key == "apply_uploads").set_value(True)
     at.run()
@@ -299,7 +304,7 @@ def test_import_slot_control_is_the_absolute_v4_picker_only(monkeypatch) -> None
     file is uploaded, the ONLY radio is the absolute import_v4_slot picker."""
     at, _captured = _v4_import_app(monkeypatch, "you")
 
-    assert [w.key for w in at.radio] == ["import_v4_slot"]
+    assert [w.key.split("|")[0] for w in at.radio if w.key] == ["import_v4_slot"]
 
 
 def test_apply_enabled_without_instance_identity(monkeypatch) -> None:
@@ -465,7 +470,7 @@ def test_import_never_adopts_ytd_from_sender(monkeypatch, slot: str) -> None:
     uploader.set_value(("roth_bridge.enc", payload_bytes, "application/octet-stream"))
     # The picker renders only once a file is uploaded, so settle that run first.
     at.run()
-    at.radio(key="import_v4_slot").set_value(slot)
+    _v4_picker(at).set_value(slot)
     apply_button = next(b for b in at.button if b.key == "apply_uploads")
     apply_button.set_value(True)
     at.run()
@@ -556,7 +561,7 @@ def test_import_v4_slot_picker_untouched_applies_to_spouse(
     flip of the default (silently redirecting every untouched import into the
     user's OWN slot) is caught where it would do the damage."""
     at, captured = _v4_import_app(monkeypatch, instance_owner)
-    assert at.radio(key="import_v4_slot").value == "spouse"
+    assert _v4_picker(at).value == "spouse"
 
     _click_apply(at)
 
@@ -581,7 +586,7 @@ def test_import_statement_agrees_with_applied_slot_for_both_choices(
     come from the same choice, for BOTH picker options and on either person's
     planner. "you" is how a user restores their own backup."""
     at, captured = _v4_import_app(monkeypatch, instance_owner)
-    at.radio(key="import_v4_slot").set_value(choice).run()
+    _v4_picker(at).set_value(choice).run()
 
     body = [m.value for m in at.markdown]
     assert f"**Into {expected_label}**" in body, body

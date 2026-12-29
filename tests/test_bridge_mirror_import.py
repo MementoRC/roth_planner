@@ -333,10 +333,13 @@ class TestLabels:
         assert exporter_label("spouse", "spouse") == "Spouse"
         assert exporter_label("you", "spouse") == "Spouse"
 
-    def test_exporter_label_for_own_or_legacy_is_absolute(self) -> None:
+    def test_exporter_label_for_an_own_backup_is_you_whatever_the_role(self) -> None:
         assert exporter_label("you", "own") == "You"
-        assert exporter_label("spouse", "own") == "Spouse"
+        assert exporter_label("spouse", "own") == "You"
+
+    def test_exporter_label_for_a_legacy_file_reads_the_declared_role(self) -> None:
         assert exporter_label("you", None) == "You"
+        assert exporter_label("spouse", None) == "Spouse"
 
 
 @pytest.mark.usefixtures("bridge_env")
@@ -382,7 +385,7 @@ class TestPreviewView:
         _widget(at.checkbox, "import_slot_you").check().run()
         assert SPOUSE_COPY_OF_YOU_WARNING in _texts(at.warning), _texts(at.warning)
 
-    def test_apply_lands_owner_data_in_spouse_fields_and_remembers_direction(self) -> None:
+    def test_apply_lands_owner_data_in_spouse_fields_without_remembering_a_guess(self) -> None:
         at = _app(owner="you", seed={"your_age": 58, "spouse_age": 50})
         _upload(at, _owner_bundle())
         assert _apply_button(at).disabled is False
@@ -390,7 +393,7 @@ class TestPreviewView:
         pending = at.session_state["_pending_defaults"]
         assert pending["spouse_age"] == 61
         assert "your_age" not in pending
-        assert load_known_sources() == {OWNER_ID: "spouse"}
+        assert load_known_sources() == {}
 
     def test_remembered_own_choice_preselects_own_next_time(self) -> None:
         remember_known_source(OWNER_ID, "own")
