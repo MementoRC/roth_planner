@@ -5,9 +5,11 @@ import pandas as pd
 import streamlit as st
 
 from engine.data_bridge_browser import is_pyodide
+from engine.pdf_ledger import load_ledger, statement_amounts_by_owner
 from engine.tax import LTCG_RATES_MFJ
 from models.household import Household
 from models.ytd_income import (
+    HOUSEHOLD,
     MANUAL_HOUSEHOLD_FIELDS,
     YTDSnapshot,
     manual_key,
@@ -37,6 +39,11 @@ OWNER_CHOICE_KEY = "ytd_manual_owner_choice"
 _SAVED_FLASH_KEY = "_ytd_manual_saved"
 _STALE_FLASH_KEY = "_ytd_manual_stale"
 _MOVED_FLASH_KEY = "_ytd_manual_moved"
+# Set each render for the callbacks and _number: the read-only "From statements"
+# caption per field for the selected owner, and the statement-derived part of each
+# household bucket value (the Household view edits only what is left after it).
+_STATEMENT_NOTES_KEY = "_ytd_manual_statement_notes"
+_STATEMENT_OFFSETS_KEY = "_ytd_manual_statement_offsets"
 # Per-person fields this form edits: every one is saved to the selected person.
 # nqo_exercise_ytd is per-person too but is deliberately import-only (it is
 # already inside W-2 wages).
@@ -75,7 +82,9 @@ def _clean_note(value: object) -> str:
 
 def _owner_choices(hh: Household) -> list[str]:
     # Mirrors the event log's Whose selector (_event_log.py:25).
-    return ["you"] if hh.filing_status == "Single" else ["you", "spouse"]
+    # "household" edits the household bucket's hand-entered part (joint accounts,
+    # pre-upgrade household entries); a Single filer has no one to share with.
+    return ["you"] if hh.filing_status == "Single" else ["you", "spouse", HOUSEHOLD]
 
 
 def _save_operator(hh: Household, owner: str) -> str:
@@ -106,6 +115,7 @@ def _on_value_edit(key: str) -> None:
         key,
         float(st.session_state[_widget_key(key)]),
         _saved_snapshot(),
+        st.session_state.get(_STATEMENT_OFFSETS_KEY),
     )
 
 
@@ -122,8 +132,12 @@ def _on_owner_change() -> None:
     st.session_state[OWNER_CHOICE_KEY] = st.session_state[OWNER_WIDGET_KEY]
 
 
+def _form_fields(owner: str) -> tuple[str, ...]:
+    return MANUAL_HOUSEHOLD_FIELDS if owner == HOUSEHOLD else _FORM_OWNED_FIELDS
+
+
 def _rendered_keys(owner: str) -> list[str]:
-    return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS]
+    return [manual_key(f, None if owner == HOUSEHOLD else owner) for f in _form_fields(owner)]
 
 
 def _save(owner: str, operator: str, single: bool = False) -> None:
@@ -135,7 +149,8 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
     if _as_of_key(owner) in st.session_state:
         _on_meta_edit(owner)
     ytd = _saved_snapshot()
-    live, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
+    offsets = st.session_state.get(_STATEMENT_OFFSETS_KEY)
+    live, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd, offsets)
     dropped: list[str] = []
     if single:
         # Whose selector hidden (Single filer): only the shown slot is committed.
@@ -152,6 +167,7 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
             current_owner=owner,
             today=date.today().isoformat(),
             operator=operator,
+            offsets=offsets,
         ).with_snapshot_date()
         st.session_state["ytd_snapshot"] = committed
         moved = moved_household_notes(ytd, committed, live, operator)
@@ -189,15 +205,36 @@ def _select_owner(hh: Household) -> str:
         horizontal=True,
         key=OWNER_WIDGET_KEY,
         on_change=_on_owner_change,
-        help="Every field below is kept per person. Figures read from statements or "
-        "synced are held as Household and added on top.",
+        help="Figures are kept per person. Household is for joint accounts and older "
+        "household entries. Statement amounts are listed read-only under each field "
+        "and counted in the totals.",
     )
     return picked if picked in choices else default
 
 
+class _HouseholdView:
+    """The snapshot as the Household form reads it: the bucket's hand-entered part.
+
+    ``owner_value`` is the bucket minus its statement-derived part, for the
+    fields the bucket holds; other fields have no Household box (value 0).
+    """
+
+    def __init__(self, ytd: YTDSnapshot, offsets: dict[str, float]) -> None:
+        self._ytd = ytd
+        self._offsets = offsets
+
+    def owner_value(self, _owner: str, field_name: str) -> float:
+        if field_name not in MANUAL_HOUSEHOLD_FIELDS:
+            return 0.0
+        return self._ytd.household_value(field_name) - self._offsets.get(field_name, 0.0)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._ytd, name)
+
+
 def _number(
     label: str,
-    key: str,
+    key: str | None,
     saved: float,
     drafts: dict,
     *,
@@ -211,6 +248,8 @@ def _number(
     value -- that is what restores it after Streamlit drops an unrendered
     widget's state, and what keeps it from showing a value an import replaced.
     """
+    if key is None:  # a person-only field has no Household box
+        return
     field_name = split_manual_key(key)[1]
     if not math.isfinite(saved):
         st.warning(f"The saved {label} is not a valid number; it is shown as 0.")
@@ -228,6 +267,9 @@ def _number(
         on_change=_on_value_edit,
         args=(key,),
     )
+    note = (st.session_state.get(_STATEMENT_NOTES_KEY) or {}).get(field_name)
+    if note:
+        st.caption(note)
 
 
 def _dollars_md(value: float) -> str:
@@ -235,7 +277,23 @@ def _dollars_md(value: float) -> str:
     return fmt_dollars(value).replace("$", "\\$")
 
 
-def _breakdown_caption(ytd: YTDSnapshot) -> str:
+def _statement_notes(amounts: dict[str, dict[str, float]], owner: str) -> dict[str, str]:
+    """ "From statements: $X" per field, for the statement rows *owner* holds."""
+    return {
+        f: f"From statements: {_dollars_md(parts[owner])}"
+        for f, parts in amounts.items()
+        if parts.get(owner)
+    }
+
+
+def _breakdown_caption(ytd: YTDSnapshot, amounts: dict[str, dict[str, float]] | None = None) -> str:
+    """Each field's household total and who holds it.
+
+    A person's share includes the statement rows filed under them; "Household"
+    is the rest of the bucket (joint accounts, sync, hand-entered household
+    values). The totals are the snapshot's, unchanged.
+    """
+    amounts = amounts or {}
     parts = []
     for f in _FORM_OWNED_FIELDS:
         if f == "federal_withholding_ytd":
@@ -244,6 +302,10 @@ def _breakdown_caption(ytd: YTDSnapshot) -> str:
         else:
             you, spouse = ytd.owner_value("you", f), ytd.owner_value("spouse", f)
         household = ytd.household_value(f) if f in MANUAL_HOUSEHOLD_FIELDS else 0.0
+        stmt = amounts.get(f, {})
+        you_stmt, spouse_stmt = stmt.get("you", 0.0), stmt.get("spouse", 0.0)
+        you, spouse = you + you_stmt, spouse + spouse_stmt
+        household = round(household - you_stmt - spouse_stmt, 2)
         if f not in _PAYCHECK_FIELDS and not (you or spouse or household):
             continue
         shares = f"You {_dollars_md(you)} + Spouse {_dollars_md(spouse)}"
@@ -324,7 +386,10 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
 
     # Get existing snapshot or create empty
     ytd: YTDSnapshot = st.session_state.get("ytd_snapshot", YTDSnapshot())
-    drafts, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
+    amounts = statement_amounts_by_owner(load_ledger(), ytd)
+    offsets = {f: sum(parts.values()) for f, parts in amounts.items()}
+    st.session_state[_STATEMENT_OFFSETS_KEY] = offsets
+    drafts, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd, offsets)
     st.session_state[DRAFT_KEY] = drafts
 
     if not manual:
@@ -344,12 +409,22 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
         # household total belongs to the instance operator.
         ytd = ytd.attribute_unowned(_default_owner(hh))
     multi = len(_owner_choices(hh)) > 1
+    st.session_state[_STATEMENT_NOTES_KEY] = _statement_notes(amounts, owner)
     _render_draft_status(drafts, stale)
-    if multi:
+    st.caption(
+        "Boxes show hand-entered figures only; amounts from statements are listed under "
+        "each field and are included in totals."
+    )
+    if owner == HOUSEHOLD:
+        st.caption(
+            "Household: figures not owned by one person, such as joint accounts and "
+            "household entries made before figures were kept per person. Statement "
+            "amounts from joint accounts are listed under each field, read-only."
+        )
+    elif multi:
         st.caption(
             f"Every figure below is {owner_possessive(OWNER_LABELS[owner], standalone=True)}. "
-            "Figures read from statements or synced are held as Household and are not shown "
-            "in these boxes."
+            "Each person's statement amounts are listed under the field, read-only."
         )
 
     meta = (st.session_state.get(DRAFT_META_KEY) or {}).get(owner, {})
@@ -378,8 +453,15 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
             placeholder="e.g. paystub dated 9/30",
         )
 
-    def own(f: str) -> str:
-        return manual_key(f, owner)
+    def own(f: str) -> str | None:
+        """The draft key for *f*, or None when the Household view has no such field."""
+        if owner != HOUSEHOLD:
+            return manual_key(f, owner)
+        return manual_key(f) if f in MANUAL_HOUSEHOLD_FIELDS else None
+
+    snapshot = ytd
+    if owner == HOUSEHOLD:
+        ytd = _HouseholdView(ytd, offsets)  # type: ignore[assignment]
 
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -546,10 +628,11 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
             "income for NIIT. Capped at crypto income.",
         )
 
+    ytd = snapshot
     _render_save_discard(owner, _save_operator(hh, owner), drafts, not multi)
 
     if multi or any(ytd.household_value(f) for f in MANUAL_HOUSEHOLD_FIELDS):
-        st.caption(_breakdown_caption(ytd))
+        st.caption(_breakdown_caption(ytd, amounts))
     if ytd.manual_marks:
         st.markdown("##### Entered by hand")
         st.dataframe(pd.DataFrame(_mark_rows(ytd)), hide_index=True, width="stretch")

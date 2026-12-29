@@ -87,24 +87,38 @@ def _entry(raw: Any) -> tuple[float, float] | None:
     return float(value), float(base)
 
 
-def _shown_now(key: str, ytd: YTDSnapshot) -> float:
-    field_name = split_manual_key(key)[1]
-    return shown(field_name, ytd.manual_value(key))
+def _shown_now(key: str, ytd: YTDSnapshot, offsets: Mapping[str, float] | None = None) -> float:
+    """What the form shows for *key*; for a household key, the bucket minus *offsets*.
+
+    *offsets* is the statement-derived part of each household bucket value: the
+    Household view edits only the hand-entered remainder.
+    """
+    owner, field_name = split_manual_key(key)
+    value = ytd.manual_value(key)
+    if owner == HOUSEHOLD:
+        value -= (offsets or {}).get(field_name, 0.0)
+    return shown(field_name, value)
 
 
 def put_draft(
-    drafts: Mapping[str, Any] | None, key: str, value: float, ytd: YTDSnapshot
+    drafts: Mapping[str, Any] | None,
+    key: str,
+    value: float,
+    ytd: YTDSnapshot,
+    offsets: Mapping[str, float] | None = None,
 ) -> dict[str, dict[str, float]]:
     """A copy of *drafts* with *key* set to *value*; the base is kept from the first edit."""
     out = {k: dict(v) for k, v in (drafts or {}).items() if isinstance(v, Mapping)}
     existing = _entry(out.get(key))
-    base = existing[1] if existing else _shown_now(key, ytd)
+    base = existing[1] if existing else _shown_now(key, ytd, offsets)
     out[key] = {"value": float(value), "base": base}
     return out
 
 
 def reconcile_drafts(
-    drafts: Mapping[str, Any] | None, ytd: YTDSnapshot | None
+    drafts: Mapping[str, Any] | None,
+    ytd: YTDSnapshot | None,
+    offsets: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, dict[str, float]], list[str]]:
     """(live drafts, keys discarded as stale) against the current saved snapshot.
 
@@ -121,7 +135,7 @@ def reconcile_drafts(
         if _parse(key) is None or entry is None:
             continue
         value, base = entry
-        now = _shown_now(key, current)
+        now = _shown_now(key, current, offsets)
         if abs(now - base) >= _SAME:
             stale.append(key)
         elif abs(value - now) >= _SAME:
@@ -170,15 +184,20 @@ def commit_drafts(
     current_owner: str,
     today: str,
     operator: str = "you",
+    offsets: Mapping[str, float] | None = None,
 ) -> YTDSnapshot:
     """Write every draft into a new snapshot, marking each with its as-of and note.
 
     Each person's drafts use that person's meta; household drafts use the meta
-    of *current_owner* (selected when Save was clicked). Missing meta means
-    as-of *today* and no note. A legacy snapshot is attributed to
-    *current_owner* first. Callers pass reconciled (live) drafts.
+    of *current_owner* (selected when Save was clicked; it may be "household").
+    Missing meta means as-of *today* and no note. A legacy snapshot is
+    attributed to *current_owner* (the operator when that is "household")
+    first. Household drafts are the hand-entered part: the statement-derived
+    *offsets* are added back so the bucket total keeps them. Callers pass
+    reconciled (live) drafts.
     """
-    out = ytd if ytd.by_owner else ytd.attribute_unowned(current_owner)
+    writer = current_owner if current_owner in YTD_OWNERS else operator
+    out = ytd if ytd.by_owner else ytd.attribute_unowned(writer)
     grouped: dict[str, dict[str, float]] = {}
     for key, raw in drafts.items():
         parsed, entry = _parse(key), _entry(raw)
@@ -199,7 +218,8 @@ def commit_drafts(
     household = grouped.get(HOUSEHOLD)
     if household:
         as_of, note = _meta(current_owner)
+        total = {f: v + (offsets or {}).get(f, 0.0) for f, v in household.items()}
         out = out.with_manual_values(
-            owner=current_owner, owned={}, household=household, as_of=as_of, note=note
+            owner=writer, owned={}, household=total, as_of=as_of, note=note
         )
     return out

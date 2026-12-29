@@ -32,7 +32,20 @@ from engine.brokerage_statement_pdf import (
 from engine.koinly_report_pdf import KoinlyReport
 from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import PDF_LEDGER
-from models.ytd_income import HOUSEHOLD, YTDSnapshot, iso_day
+from models.ytd_income import HOUSEHOLD, YTD_OWNERS, YTDSnapshot, iso_day
+
+# The YTD fields the statement ledger (brokerage + Koinly) writes to the bucket.
+STATEMENT_YTD_FIELDS: tuple[str, ...] = (
+    "interest_ytd",
+    "tax_exempt_interest_ytd",
+    "ordinary_dividends_ytd",
+    "stcg_ytd",
+    "ltcg_ytd",
+    "crypto_stcg_ytd",
+    "crypto_ltcg_ytd",
+    "crypto_income_ytd",
+    "crypto_interest_ytd",
+)
 
 # Ledger shape:
 # {
@@ -578,6 +591,71 @@ def derive_brokerage_totals(ledger: PdfLedger, tax_year: int | None = None) -> d
             totals["stcg_ytd"] += float(rec_dict.get("stcg_net_ytd", 0.0))
             totals["ltcg_ytd"] += float(rec_dict.get("ltcg_net_ytd", 0.0))
     return totals
+
+
+def _owner_ledger(ledger: PdfLedger, owner: str) -> PdfLedger:
+    """*ledger* narrowed to one owner's sections (shallow: nothing is mutated)."""
+    return {s: {owner: ledger[s][owner]} for s in _SECTIONS if owner in ledger.get(s, {})}
+
+
+def statement_amounts_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
+    """Per YTD field, the statement-derived amount by ledger owner (display only).
+
+    ``{field: {"you": x, "spouse": y, "household": z}}``, zero parts and
+    all-zero fields omitted. Each part is that owner's ledger rows (derived
+    with the same derive_* functions that fill the bucket, one owner section
+    at a time); "household" is only rows filed under the "household" owner
+    (joint accounts). Nothing here is stored: the bucket total is unchanged.
+
+    Ordinary dividends are the statement total minus qualified dividends in
+    the bucket (apply_brokerage_totals), so the shares are scaled down to fit
+    the bucket.
+    """
+    tax_year = ytd.tax_year
+    raw: dict[str, dict[str, float]] = {}
+    owners = {o for s in _SECTIONS for o in ledger.get(s, {})}
+    for owner in sorted(owners):
+        part = _owner_ledger(ledger, owner)
+        values = dict(derive_brokerage_totals(part, tax_year=tax_year))
+        koinly = derive_koinly_totals(part, tax_year=tax_year)
+        values["crypto_stcg_ytd"] = koinly["stcg"]
+        values["crypto_ltcg_ytd"] = koinly["ltcg"]
+        values["crypto_income_ytd"] = koinly["income"]
+        values["crypto_interest_ytd"] = derive_koinly_interest(part, tax_year=tax_year)
+        label = owner if owner in YTD_OWNERS else HOUSEHOLD
+        for field_name, amount in values.items():
+            slot = raw.setdefault(field_name, {})
+            slot[label] = slot.get(label, 0.0) + amount
+    out: dict[str, dict[str, float]] = {}
+    for field_name in STATEMENT_YTD_FIELDS:
+        bucket = ytd.household_value(field_name)
+        shares = raw.get(field_name, {})
+        scale = 1.0
+        total = sum(shares.values())
+        if field_name == "ordinary_dividends_ytd" and total > 0:
+            scale = min(1.0, max(0.0, bucket) / total)
+        parts = {o: round(v * scale, 2) for o, v in shares.items()}
+        parts = {o: v for o, v in parts.items() if abs(v) >= 0.005}
+        if parts:
+            out[field_name] = parts
+    return out
+
+
+def statement_split_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
+    """:func:`statement_amounts_by_owner` with "household" = the REST of the bucket.
+
+    The parts add up to ``ytd.household_value(field)``: "you"/"spouse" are
+    their statement rows, "household" is everything else in the bucket (joint
+    rows, sync, hand-entered household values).
+    """
+    amounts = statement_amounts_by_owner(ledger, ytd)
+    out: dict[str, dict[str, float]] = {}
+    for field_name, parts in amounts.items():
+        people = {o: v for o, v in parts.items() if o in YTD_OWNERS}
+        rest = round(ytd.household_value(field_name) - sum(people.values()), 2)
+        merged = {**people, HOUSEHOLD: rest}
+        out[field_name] = {o: v for o, v in merged.items() if abs(v) >= 0.005}
+    return out
 
 
 def extract_owner(ledger: PdfLedger, owner: str) -> dict:
