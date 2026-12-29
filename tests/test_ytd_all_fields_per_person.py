@@ -356,12 +356,58 @@ def test_different_year_slot_ytd_is_skipped_with_a_notice() -> None:
     assert "Spouse's year-to-date figures are for 2025, not 2026; not imported" in result.notices
 
 
-def test_legacy_slot_ytd_without_tax_year_falls_back_to_exported_at() -> None:
-    skipped = _import(_v5_for_year(None, "2025-12-28T10:00:00"), _owner_local())
-    assert skipped.ytd.by_owner.get("spouse", {}).get("interest_ytd", 0.0) == 0.0
-    assert any("are for 2025, not 2026" in n for n in skipped.notices)
-    imported = _import(_v5_for_year(None, "2026-03-01T10:00:00"), _owner_local())
-    assert imported.ytd.by_owner["spouse"]["interest_ytd"] == 340.0
+def test_legacy_slot_ytd_without_tax_year_imports_whatever_exported_at() -> None:
+    result = _import(_v5_for_year(None, "2027-03-01T10:00:00"), _owner_local())
+    assert result.ytd.by_owner["spouse"]["interest_ytd"] == 340.0
+    assert not [n for n in result.notices if "not imported" in n]
+
+
+@pytest.mark.parametrize("year", [True, 2026.0, "2026"])
+def test_non_int_tax_year_is_treated_as_legacy(year: object) -> None:
+    raw = _v5_for_year(2026, "2027-03-01T10:00:00")
+    raw["slots"]["you"]["ytd"]["tax_year"] = year
+    result = _import(raw, _owner_local())
+    assert result.ytd.by_owner["spouse"]["interest_ytd"] == 340.0
+    assert not [n for n in result.notices if "not imported" in n]
+
+
+def test_malformed_exported_at_never_raises() -> None:
+    result = _import(_v5_for_year(None, "²026-bad"), _owner_local())
+    assert result.ytd.by_owner["spouse"]["interest_ytd"] == 340.0
+
+
+def test_single_filer_save_moves_the_household_entry_for_a_spouse_operator() -> None:
+    from unittest.mock import MagicMock, patch
+
+    import views.ytd_income._partials._manual_entry as entry_mod
+    from models.household import Household
+    from views.ytd_drafts import DRAFT_KEY, put_draft
+
+    hh = Household(filing_status="Single")
+    with patch.object(entry_mod, "operator_slot", return_value="spouse"):
+        owner = entry_mod._default_owner(hh)
+        operator = entry_mod._save_operator(hh, owner)
+    assert (owner, operator) == ("you", "you")
+    base = _household_entry("interest_ytd", 500.0)
+    mock_st = MagicMock()
+    mock_st.session_state = {
+        "ytd_snapshot": base,
+        DRAFT_KEY: put_draft(None, manual_key("interest_ytd", "you"), 500.0, base),
+    }
+    with patch.object(entry_mod, "st", mock_st):
+        entry_mod._save(owner, operator)
+    saved = mock_st.session_state["ytd_snapshot"]
+    assert saved.interest_ytd == 500.0  # not 1000
+    assert saved.household_value("interest_ytd") == 0.0
+
+
+def test_year_notice_only_when_the_foreign_slot_has_values() -> None:
+    raw = _v5_for_year(2025)
+    raw["slots"]["you"]["ytd"]["values"] = {}
+    raw["slots"]["you"]["ytd"]["income_events"] = []
+    raw["slots"]["you"]["ytd"]["ira_conversions"] = 0
+    result = _import(raw, _owner_local())
+    assert not [n for n in result.notices if "not imported" in n]
 
 
 def test_non_finite_ytd_value_in_a_bundle_is_dropped_with_a_warning() -> None:

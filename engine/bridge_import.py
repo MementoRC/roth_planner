@@ -225,16 +225,13 @@ def _applies_records(bundle: BundleV5, slot: str) -> bool:
 def _foreign_ytd_year(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None) -> int | None:
     """The slot's YTD tax year when it differs from the local snapshot's, else None.
 
-    A slot without ``tax_year`` (an older file) falls back to the bundle's
-    ``exported_at`` year; with neither, or no local YTD, it is not foreign.
+    Only an explicit integer ``tax_year`` counts; a slot without one (an older
+    file) is legacy and imports unchecked, as does any import with no local YTD.
     """
     payload = bundle.slots[slot].ytd
     if payload is None or local_ytd is None:
         return None
     year = payload.tax_year
-    if year is None and bundle.exported_at:
-        head = bundle.exported_at[:4]
-        year = int(head) if head.isdigit() else None
     if year is None or year == local_ytd.tax_year:
         return None
     return year
@@ -242,8 +239,11 @@ def _foreign_ytd_year(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None
 
 def _year_notice(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None) -> str | None:
     year = _foreign_ytd_year(bundle, slot, local_ytd)
-    if year is None or local_ytd is None:
+    payload = bundle.slots[slot].ytd
+    if year is None or local_ytd is None or payload is None:
         return None
+    if not (payload.values or payload.income_events or payload.ira_conversions):
+        return None  # nothing to skip, so nothing to warn about
     who = "Spouse" if slot == "spouse" else "You"
     return f"{who}'s year-to-date figures are for {year}, not {local_ytd.tax_year}; not imported"
 
