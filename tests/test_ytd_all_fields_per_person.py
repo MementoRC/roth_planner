@@ -488,6 +488,125 @@ def test_non_dict_brokerage_owner_payload_is_skipped_at_parse() -> None:
     assert any("malformed payload" in w for w in parsed.warnings)
 
 
+def test_malformed_brokerage_payload_leaves_local_ledger_untouched_on_apply() -> None:
+    local = _owner_local()
+    local_ledger = {
+        "koinly": {},
+        "brokerage": {
+            "spouse": {"acct-s": {"broker": "schwab", "interest": 5.0}},
+            "you": {"acct-y": {"broker": "fidelity", "interest": 7.0}},
+        },
+    }
+    local = LocalState(
+        persisted_scalars=local.persisted_scalars,
+        snapshot=local.snapshot,
+        ledger=local_ledger,
+        ytd=local.ytd,
+    )
+    raw = json.loads(json.dumps(_exporter_bundle()))
+    # Exporter "you" -> local spouse (mirrored) is malformed; the household payload is valid.
+    raw["records"] = {"ledger": {"brokerage": {"you": [1, 2], "household": {"acct-n": {"x": 1.0}}}}}
+    parsed = parse_v5(mirror_bundle(raw))
+    plan = plan_import(parsed, local, operator="you")
+    result = apply_import(parsed, plan, local, selected=frozenset({"spouse"}), operator="you")
+    assert result.ledger["brokerage"]["spouse"] == local_ledger["brokerage"]["spouse"]
+    assert result.ledger["brokerage"]["you"] == local_ledger["brokerage"]["you"]
+    assert list(result.ledger["brokerage"]["household"].values()) == [{"x": 1.0}]
+    assert any("malformed payload" in w for w in parsed.warnings)
+
+
+def test_ytd_from_dict_cleans_oversized_and_wrong_type_amounts() -> None:
+    out = ytd_from_dict(
+        {
+            "wages_ytd": 10**400,
+            "interest_ytd": "abc",
+            "ltcg_ytd": float("nan"),
+            "stcg_ytd": 12.5,
+        }
+    )
+    assert (out.wages_ytd, out.interest_ytd, out.ltcg_ytd, out.stcg_ytd) == (0.0, 0.0, 0.0, 12.5)
+    assert out.total_ordinary_income == 12.5
+
+
+def test_ytd_from_dict_null_tax_year_falls_back_to_default() -> None:
+    assert ytd_from_dict({"tax_year": None}).tax_year == YTDSnapshot().tax_year
+    assert ytd_from_dict({"tax_year": "2026"}).tax_year == YTDSnapshot().tax_year
+    assert ytd_from_dict({"tax_year": 2025}).tax_year == 2025
+
+
+def test_ytd_from_dict_cleans_event_amounts() -> None:
+    out = ytd_from_dict(
+        {
+            "gain_events": [
+                {
+                    "date": "2026-02-01",
+                    "description": "x",
+                    "proceeds": 10**400,
+                    "cost_basis": None,
+                    "holding_period": "long",
+                }
+            ],
+            "income_events": [
+                {"date": "2026-02-01", "amount": None, "kind": "conversion"},
+                {"date": "2026-02-02", "amount": 10**400, "kind": "conversion"},
+                {"date": "2026-02-03", "amount": 250.0, "kind": "conversion"},
+            ],
+        }
+    )
+    assert (out.gain_events[0].proceeds, out.gain_events[0].cost_basis) == (0.0, 0.0)
+    assert [e.amount for e in out.income_events] == [0.0, 0.0, 250.0]
+
+
+def test_v5_slot_ytd_oversized_and_non_finite_values_are_dropped() -> None:
+    raw = json.loads(json.dumps(_exporter_bundle()))
+    raw["slots"]["you"]["ytd"] = {
+        "values": {"wages_ytd": 10**400, "interest_ytd": 3.0},
+        "ira_conversions": 10**400,
+        "income_events": [
+            {"date": "2026-01-02", "amount": 10**400, "kind": "conversion", "owner": "you"}
+        ],
+        "ubs_federal_withholding": float("nan"),
+    }
+    ytd = parse_v5(raw).slots["you"].ytd
+    assert ytd is not None
+    assert ytd.values == {"interest_ytd": 3.0}
+    assert ytd.ira_conversions == 0.0
+    assert ytd.income_events[0].amount == 0.0
+    assert ytd.ubs_federal_withholding is None
+
+
+def test_legacy_apply_bundle_keeps_local_ledger_for_malformed_brokerage_payload() -> None:
+    from engine.bridge_bundle import apply_bundle
+
+    existing = {"koinly": {}, "brokerage": {"you": {"acct": {"broker": "schwab"}}}}
+    bundle = {"sections": {"ledger": {"koinly": {}, "brokerage": "oops"}}}
+    _, ledger = apply_bundle(
+        "you", bundle, existing_snapshot=PortfolioSnapshot(), existing_ledger=existing
+    )
+    assert ledger["brokerage"]["you"] == {"acct": {"broker": "schwab"}}
+    bundle = {"sections": {"ledger": {"koinly": {}, "brokerage": {"a": None}}}}
+    _, ledger = apply_bundle(
+        "you", bundle, existing_snapshot=PortfolioSnapshot(), existing_ledger=existing
+    )
+    assert ledger["brokerage"]["you"] == {"acct": {"broker": "schwab"}}
+
+
+def test_non_object_brokerage_account_records_are_dropped_at_parse_and_read() -> None:
+    from engine.ubs_exercise_ytd import correct_ubs_option_basis
+
+    raw = json.loads(json.dumps(_exporter_bundle()))
+    raw["records"] = {
+        "ledger": {"brokerage": {"you": {"bad": None, "ok": {"broker": "ubs"}}, "spouse": {"x": 3}}}
+    }
+    parsed = parse_v5(raw)
+    assert parsed.records.ledger["brokerage"]["you"] == {"ok": {"broker": "ubs"}}
+    assert "spouse" not in parsed.records.ledger["brokerage"]
+    assert any("dropped malformed account records" in w for w in parsed.warnings)
+    ledger = {"brokerage": {"you": {"bad": None, "worse": [1], "ok": {"broker": "ubs"}}, "s": 5}}
+    corrected, _ = correct_ubs_option_basis({"stcg_ytd": 1.0}, ledger, [])
+    assert corrected["stcg_ytd"] == 1.0
+
+
 def test_owner_scoped_settling_leaves_other_slots_marks_alone() -> None:
     from models.ytd_income import ManualMark
 

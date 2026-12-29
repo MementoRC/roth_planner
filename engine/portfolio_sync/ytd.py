@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, fields
-from typing import TYPE_CHECKING
+from dataclasses import asdict, fields, replace
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import requests  # type: ignore[import-untyped]
 
@@ -245,6 +245,17 @@ def _sanitize_ubs_withholding(raw: object) -> dict[str, float]:
     }
 
 
+_EventT = TypeVar("_EventT", RealizedGainEvent, IncomeEvent)
+_GAIN_AMOUNTS = ("proceeds", "cost_basis")
+_INCOME_AMOUNTS = ("amount",)
+
+
+def _clean_amounts(event: _EventT, names: tuple[str, ...]) -> _EventT:
+    """*event* with each monetary field as a finite float (bad values count as 0)."""
+    clean: dict[str, Any] = {n: _num(getattr(event, n)) for n in names}
+    return replace(event, **clean)
+
+
 def ytd_from_dict(data: dict) -> YTDSnapshot:
     """Parse a YTDSnapshot from its JSON dict form, applying legacy migrations.
 
@@ -259,10 +270,12 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
     # below, so one new event field from a newer peer cannot lose (or crash)
     # the whole YTD section (audit-1008 F-57).
     events = [
-        RealizedGainEvent(**known_fields(RealizedGainEvent, e)) for e in data.pop("gain_events", [])
+        _clean_amounts(RealizedGainEvent(**known_fields(RealizedGainEvent, e)), _GAIN_AMOUNTS)
+        for e in data.pop("gain_events", [])
     ]
     income_events = [
-        IncomeEvent(**known_fields(IncomeEvent, e)) for e in data.pop("income_events", [])
+        _clean_amounts(IncomeEvent(**known_fields(IncomeEvent, e)), _INCOME_AMOUNTS)
+        for e in data.pop("income_events", [])
     ]
     # Issue #496: absent -> {} (legacy, unattributed; no migration on load).
     by_owner = _sanitize_by_owner(data.pop("by_owner", {}))
@@ -325,9 +338,12 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
     }
     # A legacy null amount counts as 0 (the field default), never a later crash.
     data = {
-        k: v
+        k: (_num(v) if k.endswith("_ytd") else v)
         for k, v in data.items()
-        if k in valid_field_names and not (v is None and k.endswith("_ytd"))
+        if k in valid_field_names
+        and not (v is None and k.endswith("_ytd"))
+        # A null/invalid tax_year falls back to the fresh-snapshot default.
+        and not (k == "tax_year" and (type(v) is not int or v < 1900))
     }
     return YTDSnapshot(
         **data,

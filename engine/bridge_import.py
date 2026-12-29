@@ -639,9 +639,16 @@ def _apply_ledger(
     out.setdefault("koinly", {})
     out.setdefault("brokerage", {})
     incoming = bundle.records.ledger
+    skipped: frozenset[tuple[str, str]] = getattr(bundle.records, "skipped_ledger", frozenset())
     for slot in sorted(record_slots):
+        local_slice = extract_owner(out, slot)
         out = replace_owner(
-            out, slot, {s: incoming.get(s, {}).get(slot) or {} for s in ("koinly", "brokerage")}
+            out,
+            slot,
+            {
+                s: local_slice[s] if (s, slot) in skipped else incoming.get(s, {}).get(slot) or {}
+                for s in ("koinly", "brokerage")
+            },
         )
     if any_selected:
         household = {s: incoming.get(s, {}).get("household") or {} for s in ("koinly", "brokerage")}
