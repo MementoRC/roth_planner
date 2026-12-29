@@ -164,6 +164,13 @@ def slot_details_markdown(sp: SlotPlan) -> str:
         )
     if sp.ledger_rows:
         blocks.append(f"**Statement ledger:** {sp.ledger_rows} row(s) replaced")
+        in_year = sp.ledger_rows if sp.ledger_rows_in_year is None else sp.ledger_rows_in_year
+        if not sp.ytd_writes and in_year:
+            blocks.append(
+                f"This file's year-to-date figures come from {in_year} statement "
+                "row(s) for the local tax year; they'll be counted in this year's totals "
+                "(shown under each field), not in the hand-entry boxes."
+            )
     if sp.ytd_writes:
         blocks.append(
             "\n".join(["**Year-to-date figures would change:**", *_change_lines(sp.ytd_writes)])

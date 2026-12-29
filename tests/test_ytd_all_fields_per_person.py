@@ -254,16 +254,40 @@ def _household_entry(field: str, value: float) -> YTDSnapshot:
     )
 
 
-def test_person_save_moves_a_manual_household_entry_out_of_the_bucket() -> None:
+def test_person_save_never_moves_a_manual_household_entry() -> None:
     base = _household_entry("interest_ytd", 500.0)
     assert base.interest_ytd == 500.0
     out = base.with_manual_values(
         owner="you", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
     )
-    assert out.interest_ytd == 500.0  # not 1000
+    assert out.interest_ytd == 1_000.0  # both counted: no silent change
+    assert out.household_value("interest_ytd") == 500.0
+    assert "household.interest_ytd" in out.manual_marks
+    assert "you.interest_ytd" in out.manual_marks
+
+
+def test_clear_manual_household_removes_only_the_marked_part() -> None:
+    base = _household_entry("interest_ytd", 500.0)
+    out = base.clear_manual_household("interest_ytd")
     assert out.household_value("interest_ytd") == 0.0
     assert "household.interest_ytd" not in out.manual_marks
-    assert "you.interest_ytd" in out.manual_marks
+    assert "household.interest_ytd" in base.manual_marks  # original untouched
+
+
+def test_clear_manual_household_preserves_the_statement_part() -> None:
+    base = _household_entry("interest_ytd", 500.0)
+    base.set_household("interest_ytd", 800.0)  # 300 statement + 500 manual
+    out = base.clear_manual_household("interest_ytd", statement_amount=300.0)
+    assert out.household_value("interest_ytd") == 300.0
+    floored = base.clear_manual_household("interest_ytd", statement_amount=600.0)
+    assert floored.household_value("interest_ytd") == 600.0  # never below statement
+
+
+def test_clear_manual_household_without_a_mark_changes_nothing() -> None:
+    base = YTDSnapshot().attribute_unowned("you")
+    base.set_household("interest_ytd", 500.0)
+    out = base.clear_manual_household("interest_ytd")
+    assert out.household_value("interest_ytd") == 500.0
 
 
 def test_person_save_adds_to_a_pdf_origin_household_bucket() -> None:
@@ -294,34 +318,25 @@ def test_person_save_leaves_a_bucket_that_no_longer_matches_its_mark() -> None:
     assert out.interest_ytd == 850.0
 
 
-def test_moved_household_entry_is_reported_for_the_save_message() -> None:
-    from views.ytd_drafts import moved_household_notes
+def test_person_save_with_a_household_entry_warns_that_it_is_still_counted() -> None:
+    from views.ytd_drafts import household_entry_warnings
 
-    before = _household_entry("interest_ytd", 500.0)
-    after = before.with_manual_values(
+    saved = _household_entry("interest_ytd", 500.0).with_manual_values(
         owner="you", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
     )
-    drafts = {
-        manual_key("interest_ytd", "spouse"): {"value": 100.0, "base": 0.0},
-        manual_key("interest_ytd", "you"): {"value": 500.0, "base": 0.0},
-    }
-    assert moved_household_notes(before, after, drafts) == [
-        "Moved your earlier household entry for Interest into You"
+    drafts = {manual_key("interest_ytd", "you"): {"value": 500.0, "base": 0.0}}
+    assert household_entry_warnings(saved, drafts) == [
+        "An earlier household entry of $500 for Interest is still counted in the total; "
+        "clear it under Whose numbers > Household if you've now entered it per person."
     ]
-    assert moved_household_notes(after, after, drafts) == []
-
-
-def test_operator_save_of_an_equal_value_moves_the_household_entry() -> None:
-    out = _household_entry("interest_ytd", 500.0).with_manual_values(
-        owner="you", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF, operator="you"
-    )
-    assert out.household_value("interest_ytd") == 0.0
-    assert out.interest_ytd == 500.0
+    other = {manual_key("wages_ytd", "you"): {"value": 5.0, "base": 0.0}}
+    assert household_entry_warnings(saved, other) == []
+    assert household_entry_warnings(saved.clear_manual_household("interest_ytd"), drafts) == []
 
 
 def test_spouse_save_of_an_equal_value_keeps_the_household_entry() -> None:
     out = _household_entry("interest_ytd", 500.0).with_manual_values(
-        owner="spouse", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF, operator="you"
+        owner="spouse", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
     )
     assert out.household_value("interest_ytd") == 500.0
     assert "household.interest_ytd" in out.manual_marks
@@ -376,7 +391,7 @@ def test_malformed_exported_at_never_raises() -> None:
     assert result.ytd.by_owner["spouse"]["interest_ytd"] == 340.0
 
 
-def test_single_filer_save_moves_the_household_entry_for_a_spouse_operator() -> None:
+def test_single_filer_save_warns_and_keeps_the_household_entry() -> None:
     from unittest.mock import MagicMock, patch
 
     import views.ytd_income._partials._manual_entry as entry_mod
@@ -397,8 +412,35 @@ def test_single_filer_save_moves_the_household_entry_for_a_spouse_operator() -> 
     with patch.object(entry_mod, "st", mock_st):
         entry_mod._save(owner, operator)
     saved = mock_st.session_state["ytd_snapshot"]
+    assert saved.interest_ytd == 1_000.0  # both counted, no silent move
+    assert saved.household_value("interest_ytd") == 500.0
+    warnings = mock_st.session_state[entry_mod._HOUSEHOLD_WARN_KEY]
+    assert len(warnings) == 1
+    assert "still counted in the total" in warnings[0]
+
+
+def test_single_switch_mid_entry_does_not_commit_a_retained_spouse_draft() -> None:
+    from unittest.mock import MagicMock, patch
+
+    import views.ytd_income._partials._manual_entry as entry_mod
+    from models.household import Household
+    from views.ytd_drafts import DRAFT_KEY, put_draft
+
+    hh = Household(filing_status="Single")
+    with patch.object(entry_mod, "operator_slot", return_value="spouse"):
+        owner = entry_mod._default_owner(hh)
+        operator = entry_mod._save_operator(hh, owner)
+    base = _household_entry("interest_ytd", 500.0)
+    # Drafted as Spouse under MFJ, then the filer switched to Single.
+    drafts = put_draft(None, manual_key("interest_ytd", "spouse"), 500.0, base)
+    mock_st = MagicMock()
+    mock_st.session_state = {"ytd_snapshot": base, DRAFT_KEY: drafts}
+    with patch.object(entry_mod, "st", mock_st):
+        entry_mod._save(owner, operator, True)
+    saved = mock_st.session_state["ytd_snapshot"]
     assert saved.interest_ytd == 500.0  # not 1000
-    assert saved.household_value("interest_ytd") == 0.0
+    assert saved.owner_value("spouse", "interest_ytd") == 0.0
+    assert mock_st.session_state["_ytd_manual_moved"]
 
 
 def test_year_notice_only_when_the_foreign_slot_has_values() -> None:

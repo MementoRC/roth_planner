@@ -604,12 +604,11 @@ class YTDSnapshot:
         household: dict[str, float],
         as_of: str,
         note: str = "",
-        operator: str = "you",
     ) -> YTDSnapshot:
         """Return a copy with hand-entered values written and marked (redesign PR 1b).
 
-        A manual household bucket value moves out only on a save for *operator*
-        (the local planner owner: old household entries were theirs).
+        A person's save never touches the household bucket; an earlier
+        household entry is cleared explicitly (see clear_manual_household).
 
         Only values that differ from what is stored are written and marked.
         *owned* (any PERSON_YTD_FIELDS) lands in *owner*'s slot exactly as
@@ -642,30 +641,26 @@ class YTDSnapshot:
                 out.manual_marks[manual_key(f, owner)] = ManualMark(
                     out.owner_value(owner, f), as_of, note
                 )
-                if owner == operator:
-                    out._move_out_manual_household(f, float(v))
         return out
 
-    def _move_out_manual_household(self, field_name: str, person_value: float) -> None:
-        """Zero a manual-origin household bucket value a person now owns (no double count).
+    def clear_manual_household(self, field_name: str, statement_amount: float = 0.0) -> YTDSnapshot:
+        """Return a copy without the manual household part of *field_name*.
 
-        Only a bucket value that still equals its household mark (hand-entered)
-        AND equals the value just saved for the person (the same figure entered
-        twice) moves; an unmarked or differing one (PDF/sync origin, or a
-        different figure that is meant to add) is left alone.
-        The caller finds the moved fields by the household mark that vanished.
+        Removes the ``household.<field>`` mark and subtracts exactly the marked
+        amount from the bucket, never taking the bucket below *statement_amount*
+        (the field's statement-derived household amount). Statement amounts are
+        never touched. No mark (or a non-positive one) -> an unchanged copy.
         """
-        if field_name not in _BUCKET_FIELD_SET or self.household_bucket is None:
-            return
+        out = self._copy()
         key = manual_key(field_name)
-        mark = self.manual_marks.get(key)
-        bucket_value = self.household_bucket.get(field_name, 0.0)
-        if mark is None or bucket_value == 0.0 or abs(bucket_value - mark.value) >= _SAME_VALUE:
-            return
-        if abs(bucket_value - person_value) >= _SAME_VALUE:
-            return
-        self.set_household(field_name, 0.0)
-        del self.manual_marks[key]
+        mark = out.manual_marks.get(key)
+        if field_name not in _BUCKET_FIELD_SET or mark is None:
+            return out
+        if mark.value > 0:
+            floor = min(out.household_value(field_name), float(statement_amount))
+            out.set_household(field_name, max(floor, out.household_value(field_name) - mark.value))
+        del out.manual_marks[key]
+        return out
 
     def set_household(self, field_name: str, value: float) -> None:
         """IN PLACE: write the household part of a MANUAL_HOUSEHOLD_FIELDS value.

@@ -21,6 +21,7 @@ Pure functions + per-owner rows in the document store. No Streamlit import (engi
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any
 
 from engine.brokerage_statement_pdf import (
@@ -32,7 +33,20 @@ from engine.brokerage_statement_pdf import (
 from engine.koinly_report_pdf import KoinlyReport
 from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import PDF_LEDGER
-from models.ytd_income import HOUSEHOLD, YTDSnapshot, iso_day
+from models.ytd_income import HOUSEHOLD, YTD_OWNERS, YTDSnapshot, iso_day
+
+# The YTD fields the statement ledger (brokerage + Koinly) writes to the bucket.
+STATEMENT_YTD_FIELDS: tuple[str, ...] = (
+    "interest_ytd",
+    "tax_exempt_interest_ytd",
+    "ordinary_dividends_ytd",
+    "stcg_ytd",
+    "ltcg_ytd",
+    "crypto_stcg_ytd",
+    "crypto_ltcg_ytd",
+    "crypto_income_ytd",
+    "crypto_interest_ytd",
+)
 
 # Ledger shape:
 # {
@@ -364,6 +378,26 @@ def _koinly_year(slot: dict[str, Any]) -> int | None:
         return None
 
 
+def count_rows_in_year(ledger: Any, owner: str, tax_year: int | None) -> int:
+    """Rows (Koinly reports + brokerage accounts) of *owner* that count for *tax_year*.
+
+    The same year gate the derive_* totals use, so a preview can say how many
+    rows will actually land in this year's totals.
+    """
+    ledger = _well_formed(ledger)
+    koinly = sum(
+        1
+        for slot in koinly_slots(ledger.get("koinly", {}).get(owner)).values()
+        if _in_year(_koinly_year(slot), tax_year)
+    )
+    brokerage = sum(
+        1
+        for rec in (ledger.get("brokerage", {}).get(owner) or {}).values()
+        if _in_year(_record_year(rec), tax_year)
+    )
+    return koinly + brokerage
+
+
 def statement_in_tax_year(rec: BrokerageStatementRecord, tax_year: int | None) -> bool:
     """True when *rec*'s figures count toward *tax_year* (the same gate the
     year-gated totals use; a statement whose period cannot be read is kept)."""
@@ -450,9 +484,9 @@ def derive_koinly_totals(ledger: PdfLedger, tax_year: int | None = None) -> dict
     """
     slots = [v for _, v in _iter_koinly(ledger) if _in_year(_koinly_year(v), tax_year)]
     return {
-        "stcg": sum(float(v.get("stcg", 0.0)) for v in slots),
-        "ltcg": sum(float(v.get("ltcg", 0.0)) for v in slots),
-        "income": sum(float(v.get("income", 0.0)) for v in slots),
+        "stcg": sum(_num(v.get("stcg")) for v in slots),
+        "ltcg": sum(_num(v.get("ltcg")) for v in slots),
+        "income": sum(_num(v.get("income")) for v in slots),
     }
 
 
@@ -463,10 +497,16 @@ def _lending_interest(provenance: Any) -> float:
     by_category = provenance.get("income_by_category")
     if not isinstance(by_category, dict):
         return 0.0
+    return _num(by_category.get("Lending interest"))
+
+
+def _num(value: Any) -> float:
+    """*value* as a finite float; null, non-numeric and non-finite count as 0."""
     try:
-        return float(by_category.get("Lending interest", 0.0))
+        out = float(value)
     except (TypeError, ValueError):
         return 0.0
+    return out if math.isfinite(out) else 0.0
 
 
 def derive_koinly_interest(ledger: PdfLedger, tax_year: int | None = None) -> float:
@@ -484,7 +524,7 @@ def derive_koinly_interest(ledger: PdfLedger, tax_year: int | None = None) -> fl
         if not _in_year(_koinly_year(slot), tax_year):
             continue
         if "interest" in slot:
-            total += float(slot.get("interest") or 0.0)
+            total += _num(slot.get("interest"))
         else:
             total += _lending_interest(slot.get("provenance"))
     return total
@@ -570,14 +610,119 @@ def derive_brokerage_totals(ledger: PdfLedger, tax_year: int | None = None) -> d
         for rec_dict in owner_accounts.values():
             if not _in_year(_record_year(rec_dict), tax_year):
                 continue
-            totals["interest_ytd"] += float(rec_dict.get("interest_taxable_ytd", 0.0))
-            totals["tax_exempt_interest_ytd"] += float(
-                rec_dict.get("interest_tax_exempt_ytd", 0.0)
-            ) + float(rec_dict.get("dividends_tax_exempt_ytd", 0.0))
-            totals["ordinary_dividends_ytd"] += float(rec_dict.get("dividends_taxable_ytd", 0.0))
-            totals["stcg_ytd"] += float(rec_dict.get("stcg_net_ytd", 0.0))
-            totals["ltcg_ytd"] += float(rec_dict.get("ltcg_net_ytd", 0.0))
+            totals["interest_ytd"] += _num(rec_dict.get("interest_taxable_ytd"))
+            totals["tax_exempt_interest_ytd"] += _num(
+                rec_dict.get("interest_tax_exempt_ytd")
+            ) + _num(rec_dict.get("dividends_tax_exempt_ytd"))
+            totals["ordinary_dividends_ytd"] += _num(rec_dict.get("dividends_taxable_ytd"))
+            totals["stcg_ytd"] += _num(rec_dict.get("stcg_net_ytd"))
+            totals["ltcg_ytd"] += _num(rec_dict.get("ltcg_net_ytd"))
     return totals
+
+
+def _owner_ledger(ledger: PdfLedger, owner: str) -> PdfLedger:
+    """*ledger* narrowed to one owner's sections (shallow: nothing is mutated)."""
+    return {s: {owner: ledger[s][owner]} for s in _SECTIONS if owner in ledger.get(s, {})}
+
+
+def _well_formed(ledger: Any) -> PdfLedger:
+    """*ledger* without null or malformed nested records (display path only).
+
+    Sections and owner entries that are not mappings, and brokerage account
+    records that are not mappings, are skipped rather than crashing the form.
+    """
+    out: PdfLedger = {}
+    if not isinstance(ledger, dict):
+        return out
+    for section in _SECTIONS:
+        entries = ledger.get(section)
+        if not isinstance(entries, dict):
+            continue
+        clean: dict[str, Any] = {}
+        for owner, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            if section == "brokerage":
+                entry = {a: r for a, r in entry.items() if isinstance(r, dict)}
+            clean[owner] = entry
+        out[section] = clean
+    return out
+
+
+def statement_amounts_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
+    """Per YTD field, the statement-derived amount by ledger owner (display only).
+
+    ``{field: {"you": x, "spouse": y, "household": z}}``, zero parts and
+    all-zero fields omitted. Each part is that owner's ledger rows (derived
+    with the same derive_* functions that fill the bucket, one owner section
+    at a time); "household" is only rows filed under the "household" owner
+    (joint accounts). Nothing here is stored: the bucket total is unchanged.
+
+    Ordinary dividends are the statement total minus qualified dividends in
+    the bucket (apply_brokerage_totals), so the shares are scaled down to fit
+    the bucket.
+    """
+    tax_year = ytd.tax_year
+    raw: dict[str, dict[str, float]] = {}
+    ledger = _well_formed(ledger)
+    owners = {o for s in _SECTIONS for o in ledger.get(s, {})}
+    for owner in sorted(owners):
+        part = _owner_ledger(ledger, owner)
+        values = dict(derive_brokerage_totals(part, tax_year=tax_year))
+        koinly = derive_koinly_totals(part, tax_year=tax_year)
+        values["crypto_stcg_ytd"] = koinly["stcg"]
+        values["crypto_ltcg_ytd"] = koinly["ltcg"]
+        values["crypto_income_ytd"] = koinly["income"]
+        values["crypto_interest_ytd"] = derive_koinly_interest(part, tax_year=tax_year)
+        label = owner if owner in YTD_OWNERS else HOUSEHOLD
+        for field_name, amount in values.items():
+            slot = raw.setdefault(field_name, {})
+            slot[label] = slot.get(label, 0.0) + amount
+    out: dict[str, dict[str, float]] = {}
+    for field_name in STATEMENT_YTD_FIELDS:
+        bucket = ytd.household_value(field_name)
+        shares = raw.get(field_name, {})
+        scale = 1.0
+        total = sum(shares.values())
+        if field_name == "ordinary_dividends_ytd":
+            if ytd.by_owner:
+                # The bucket rule (taxable - qualified, floored at 0), per owner.
+                shares = {
+                    o: max(
+                        0.0,
+                        v
+                        - (
+                            ytd.owner_value(o, "qualified_dividends_ytd")
+                            if o in YTD_OWNERS
+                            else 0.0
+                        ),
+                    )
+                    for o, v in shares.items()
+                }
+            elif total > 0:
+                scale = min(1.0, max(0.0, bucket) / total)
+        parts = {o: round(v * scale, 2) for o, v in shares.items()}
+        parts = {o: v for o, v in parts.items() if abs(v) >= 0.005}
+        if parts:
+            out[field_name] = parts
+    return out
+
+
+def statement_split_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
+    """:func:`statement_amounts_by_owner` with "household" = the REST of the bucket.
+
+    The parts add up to ``ytd.household_value(field)``: "you"/"spouse" are
+    their statement rows, "household" is everything else in the bucket (joint
+    rows, sync, hand-entered household values).
+    """
+    amounts = statement_amounts_by_owner(ledger, ytd)
+    out: dict[str, dict[str, float]] = {}
+    for field_name, parts in amounts.items():
+        people = {o: v for o, v in parts.items() if o in YTD_OWNERS}
+        rest = round(ytd.household_value(field_name) - sum(people.values()), 2)
+        merged = {**people, HOUSEHOLD: rest}
+        out[field_name] = {o: v for o, v in merged.items() if abs(v) >= 0.005}
+    return out
 
 
 def extract_owner(ledger: PdfLedger, owner: str) -> dict:

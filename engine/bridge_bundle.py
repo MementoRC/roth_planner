@@ -284,7 +284,7 @@ def _slot_ytd(ytd, slot: str) -> dict | None:
     if ytd is None:
         return None
     payload: dict = {
-        # Per-person fields only: the household bucket never travels.
+        # Per-person fields only. The household bucket does not travel.
         "values": {f: v for f, v in ytd.by_owner.get(slot, {}).items() if f in PERSON_YTD_FIELDS},
         "ira_conversions": float(getattr(ytd, _CONVERSION_FIELD[slot])),
         "income_events": [asdict(e) for e in ytd.income_events if e.owner == slot],
