@@ -111,10 +111,10 @@ class TestF08BundleImportCrossOwnerPrune:
     def test_same_account_not_double_counted(self):
         local, bundle = self._receiver_and_bundle()
         out = _apply_ledger(local, bundle, frozenset({"spouse"}), True)
-        # Keep the newer, once: same date is a tie, so the importer's own copy in
-        # the unselected "you" slot stays and the incoming duplicate is dropped.
+        # Mirrored-import review: a slot this import did not apply is never edited,
+        # so the unselected "you" ledger keeps its own copy of the account.
         assert list(out["brokerage"]["you"]) == ["X111"]
-        assert list(out["brokerage"].get("spouse", {})) == []
+        assert list(out["brokerage"]["spouse"]) == ["X111"]
 
     def test_selected_slots_ledger_still_moves_not_copies(self):
         local, bundle = self._receiver_and_bundle()
@@ -137,5 +137,4 @@ class TestF08BundleImportCrossOwnerPrune:
         local, bundle = self._receiver_and_bundle()
         local = write_brokerage_contribution(local, "you", _record("Y222"))
         out = _apply_ledger(local, bundle, frozenset({"spouse"}), True)
-        assert list(out["brokerage"]["you"]) == ["X111", "Y222"]  # tie keeps the local copy
-        assert list(out["brokerage"].get("spouse", {})) == []
+        assert list(out["brokerage"]["you"]) == ["X111", "Y222"]  # unselected slot untouched

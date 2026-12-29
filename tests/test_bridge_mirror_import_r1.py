@@ -169,7 +169,7 @@ class TestLedgerOfUnselectedSlotIsUntouched:
         local.ledger = {"koinly": {}, "brokerage": {"you": {"k9": mine}}}
         _, result = _import(_brokerage_bundle("2026-02-28"), local, flip=True)
         assert result.ledger["brokerage"]["you"] == {"k9": mine}
-        assert "k1" not in result.ledger["brokerage"].get("spouse", {})  # older copy dropped
+        assert "k1" in result.ledger["brokerage"]["spouse"]
 
 
 # --- 6: override collisions ------------------------------------------------
