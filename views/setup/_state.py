@@ -232,6 +232,9 @@ def _apply_portfolio_snapshot(incoming: object, *, as_spouse: bool) -> None:
 # key), so they can never be named in a static clear list.
 # See :func:`_clear_personal_session_state`.
 _PERSONAL_KEY_PREFIXES = (
+    # Import preview widgets, keyed per file and direction (views/setup/data_bridge.py).
+    "import_slot_",
+    "import_source|",
     # Conversion Planner per-year conversion / QCD widgets (views/conversion_state.py clear_conversion_widgets).
     "yc_",
     "sc_",

@@ -423,6 +423,43 @@ def _swap_owner_field(entry: Any) -> Any:
     return entry
 
 
+def _swap_event_owner(entry: Any) -> Any:
+    """Swap an income event's owner; an omitted one is the implicit "you", so it becomes explicit."""
+    if isinstance(entry, dict):
+        entry["owner"] = _swap_slot(entry.get("owner", "you"))
+    return entry
+
+
+# Marks a mirrored account override whose input was not a nested object with an
+# owner, so mirroring it back restores the exact input shape.
+_SHAPE_MARK = "_mirror_shape"
+
+
+def _swap_override(entry: Any) -> Any:
+    """Swap one account-type override's owner, keeping its form and extra fields.
+
+    A flat string ("trad_ira") means owner "you"; its mirror must name the new
+    owner, so it becomes a nested object carrying a shape mark that the second
+    mirror uses to restore the string (likewise for an object with no owner).
+    """
+    if isinstance(entry, str):
+        return {"type": entry, "owner": "spouse", _SHAPE_MARK: "flat"}
+    if not isinstance(entry, dict):
+        return entry
+    mark = entry.get(_SHAPE_MARK)
+    swapped = _swap_slot(entry.get("owner", "you"))
+    if mark == "flat" and swapped == "you" and set(entry) == {"type", "owner", _SHAPE_MARK}:
+        return entry["type"]
+    out = {k: v for k, v in entry.items() if k != _SHAPE_MARK}
+    if mark == "no_owner" and swapped == "you":
+        out.pop("owner", None)
+        return out
+    out["owner"] = swapped
+    if "owner" not in entry:
+        out[_SHAPE_MARK] = "no_owner"
+    return out
+
+
 def _mirror_slot(slot: Any) -> Any:
     if not isinstance(slot, dict):
         return slot
@@ -434,7 +471,7 @@ def _mirror_slot(slot: Any) -> Any:
         events = ytd.get("income_events")
         if isinstance(events, list):
             for event in events:
-                _swap_owner_field(event)
+                _swap_event_owner(event)
     return slot
 
 
@@ -453,8 +490,8 @@ def _mirror_records(records: Any) -> Any:
                 ledger[section] = {_swap_slot(o): payload for o, payload in by_owner.items()}
     overrides = records.get("account_type_overrides")
     if isinstance(overrides, dict):
-        for account_id, entry in _normalise_overrides(overrides).items():
-            overrides[account_id] = _swap_owner_field(entry)
+        for account_id, entry in list(overrides.items()):
+            overrides[account_id] = _swap_override(entry)
     return records
 
 

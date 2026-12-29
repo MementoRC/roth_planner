@@ -403,7 +403,8 @@ def _plan_v5_slot(
         accounts_removed=removed,
         ledger_rows=_ledger_rows(bundle, slot) if applies_records else 0,
         ytd_writes=ytd_writes,
-        grants_replaced=bool(payload.grants),
+        grants_replaced=bool(payload.grants)
+        and _may_replace_grants(local.snapshot or PortfolioSnapshot(), slot, operator),
     )
 
 
@@ -537,6 +538,7 @@ class ImportResult:
     slot_captured_at: dict[str, str | None]
     magi_candidates: dict[int, float]
     joint_conflicts: tuple[dict[str, Any], ...]
+    notices: tuple[str, ...] = ()  # things the import kept or skipped, for the view to say
 
 
 # Accounts are grouped by owner after an import, keeping each owner's own
@@ -606,8 +608,11 @@ def _apply_ledger(
             )
             winners.add("household")
     # Move, never copy: the same account / report under a receiver-side owner
-    # would be summed twice by derive_*_totals (audit-1018 F-08).
-    return prune_duplicates_elsewhere(out, frozenset(winners))
+    # would be summed twice by derive_*_totals (audit-1018 F-08). A slot this
+    # import did not apply is never pruned: its ledger is not ours to edit.
+    return prune_duplicates_elsewhere(
+        out, frozenset(winners), protected=frozenset(_SLOTS) - record_slots
+    )
 
 
 def _apply_ytd(
@@ -626,17 +631,47 @@ def _apply_ytd(
 
 def _apply_overrides(
     overrides: Mapping[str, Any], bundle: BundleV5, record_slots: frozenset[str]
-) -> dict[str, Any]:
-    """Replace each record slot's account_type_overrides; keep the rest in their own form."""
+) -> tuple[dict[str, Any], list[str]]:
+    """Replace each record slot's account_type_overrides; keep the rest in their own form.
+
+    The overrides share one dict keyed by account name, so an incoming entry
+    whose name is already held by an entry this import does not own (an
+    unselected slot's, or the household's) is skipped, never allowed to win.
+    Returns the overrides and a notice per skipped entry.
+    """
     out = {
         k: copy.deepcopy(v)
         for k, v in overrides.items()
         if _resolve_override(v)[1] not in record_slots
     }
+    skipped: list[str] = []
     for account_id, entry in bundle.records.account_type_overrides.items():
-        if entry["owner"] in record_slots:
-            out[account_id] = dict(entry)
-    return out
+        if entry["owner"] not in record_slots:
+            continue
+        if account_id in out:
+            skipped.append(account_id)
+            continue
+        out[account_id] = dict(entry)
+    notices = (
+        [
+            f"Kept your own account-type setting for {', '.join(sorted(skipped))}: the file "
+            "had one under the same name for the imported person, but it belongs to "
+            "someone you did not import."
+        ]
+        if skipped
+        else []
+    )
+    return out, notices
+
+
+def _may_replace_grants(snapshot: PortfolioSnapshot, slot: str, operator: str) -> bool:
+    """The snapshot holds ONE grants list: replace it only if empty or owned by *slot*.
+
+    An unlabelled list (``equity_grants_owner`` empty) is the operator's own.
+    """
+    if not snapshot.equity_grants:
+        return True
+    return (snapshot.equity_grants_owner or operator) == slot
 
 
 def _apply_v5(
@@ -652,14 +687,7 @@ def _apply_v5(
         # audit-1008 F-01/F-06: mark the data as real even though nothing was
         # fetched, so growth and grants are derived from it downstream.
         snapshot.imported_from_bundle = True
-    for slot in sorted(selected):
-        grants = bundle.slots[slot].grants
-        if grants:  # an empty slot list is a no-op (plan R7)
-            snapshot.equity_grants = [copy.deepcopy(g) for g in grants]
-            # audit-1008 F-05: remember whose grants these are, so this
-            # instance's next export files them under that person's slot.
-            snapshot.equity_grants_owner = slot
-
+    notices: list[str] = []
     ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected)
     ytd = _apply_ytd(local.ytd, bundle, ytd_slots, operator)
 
@@ -668,8 +696,22 @@ def _apply_v5(
     for slot in sorted(selected):
         payload = bundle.slots[slot]
         scalar_updates.update({_session_key(k): v for k, v in payload.setup_scalars.items()})
-        if payload.grant_strikes:
-            scalar_updates["_user_grant_strikes"] = dict(payload.grant_strikes)
+        if payload.grants or payload.grant_strikes:
+            # One grants list and one strike map exist, so they are replaced only
+            # when they are empty or already this slot's (never the other person's).
+            if not _may_replace_grants(snapshot, slot, operator):
+                notices.append(
+                    f"Kept your stock-option grants and strike prices: the file's {slot} "
+                    "slot also carries some, but yours belong to the other person."
+                )
+            else:
+                if payload.grants:  # an empty slot list is a no-op (plan R7)
+                    snapshot.equity_grants = [copy.deepcopy(g) for g in payload.grants]
+                    # audit-1008 F-05: remember whose grants these are, so this
+                    # instance's next export files them under that person's slot.
+                    snapshot.equity_grants_owner = slot
+                if payload.grant_strikes:
+                    scalar_updates["_user_grant_strikes"] = dict(payload.grant_strikes)
         if payload.captured_at:
             captured[slot] = _newer_captured_at(captured.get(slot), payload.captured_at)
 
@@ -685,15 +727,19 @@ def _apply_v5(
     # The same numeric clean-up as the v4 path (audit-1101 F-14).
     sanitize_session_updates(scalar_updates)
 
+    overrides, override_notices = _apply_overrides(
+        local.account_type_overrides, bundle, record_slots
+    )
     return ImportResult(
         snapshot=snapshot,
         ledger=ledger,
         ytd=ytd,
         scalar_updates=scalar_updates,
-        account_type_overrides=_apply_overrides(local.account_type_overrides, bundle, record_slots),
+        account_type_overrides=overrides,
         slot_captured_at=captured,
         magi_candidates=magi,
         joint_conflicts=conflicts,
+        notices=(*notices, *override_notices),
     )
 
 

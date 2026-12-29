@@ -22,11 +22,14 @@ from engine.bridge_direction import (
     SPOUSE_COPY_OF_YOU_WARNING,
     exporter_label,
     slot_labels,
+    warns_on_local_slot,
 )
 from engine.bridge_import import ImportPlan, SlotPlan
 
 SLOT_ORDER: tuple[str, ...] = ("you", "spouse")
-SLOT_LABELS: dict[str, str] = slot_labels(False)
+# A legacy v4 file cannot say whose data it holds, so its picker stays absolute.
+_V4_ABSOLUTE_LABELS: dict[str, str] = {"you": "Your data", "spouse": "Spouse's data"}
+SLOT_LABELS: dict[str, str] = _V4_ABSOLUTE_LABELS
 _V4_SLOT_LABELS: dict[str, str] = {
     "spouse": "Spouse's slot",
     "you": "Your slot — restore my own backup",
@@ -75,7 +78,22 @@ def render_v4_slot_picker() -> str:
     return str(choice)
 
 
-def render_source_picker(default: str) -> str:
+def source_key(token: str) -> str:
+    """The source radio's widget key, one per uploaded file (*token* is its digest)."""
+    return f"import_source|{token}"
+
+
+def slot_key(slot: str, token: str, source: str | None) -> str:
+    """A slot checkbox's widget key, one per (file, direction).
+
+    Deleting a keyed widget's session value does not make the browser forget
+    it: the same key is resent on the next run. A new file or a changed
+    direction therefore needs NEW keys, so every widget starts at its default.
+    """
+    return f"import_slot_{slot}|{token}|{source}"
+
+
+def render_source_picker(default: str, token: str = "") -> str:
     """ "This file is from:" for a v5 file; returns "own" or "spouse".
 
     *default* is the preselection (:func:`engine.bridge_direction.default_source`);
@@ -86,7 +104,7 @@ def render_source_picker(default: str) -> str:
         "This file is from:",
         options,
         index=options.index(default),
-        key="import_source",
+        key=source_key(token),
         format_func=SOURCE_LABELS.__getitem__,
     )
     return str(choice)
@@ -142,15 +160,20 @@ def _render_slot_details(
 
 
 def _render_v5_slot_choice(
-    slot: str, declared_by: str | None, labels: dict[str, str], *, own_slot: str | None
+    slot: str,
+    declared_by: str | None,
+    labels: dict[str, str],
+    *,
+    own_slot: str | None,
+    key: str,
 ) -> bool:
     """One v5 slot's checkbox and its notes; True when ticked.
 
-    *own_slot* is set for a mirrored file: the slot that is the exporter's copy
-    of this planner's owner, opt-in, with a warning whenever it is ticked.
+    *own_slot* is the slot this planner's owner holds when the file only carries
+    the exporter's copy of it: opt-in, with a warning whenever it is ticked.
     """
     is_exporters = slot == declared_by
-    ticked = st.checkbox(f"Import {labels[slot]}", value=is_exporters, key=f"import_slot_{slot}")
+    ticked = st.checkbox(f"Import {labels[slot]}", value=is_exporters, key=key)
     if slot == own_slot:
         if ticked:
             st.warning(SPOUSE_COPY_OF_YOU_WARNING)
@@ -171,8 +194,8 @@ def render_import_preview(
     plan: ImportPlan,
     *,
     source: str | None = None,
-    flipped: bool = False,
     local_owner: str = "you",
+    token: str = "",
 ) -> frozenset[str]:
     """Render *plan* and return the slots the user has selected for import.
 
@@ -183,12 +206,15 @@ def render_import_preview(
     A v4 file carries exactly one slot, already chosen by
     :func:`render_v4_slot_picker`, so there is nothing to deselect.
 
-    *source* ("own"/"spouse") and *flipped* come from the import's direction
-    (:mod:`engine.bridge_direction`). When *flipped*, *plan* describes the
-    mirrored file: the *local_owner* slot is the exporter's copy of THIS
-    planner's owner, and ticking it always shows a warning.
+    *source* ("own"/"spouse") comes from the import's direction
+    (:mod:`engine.bridge_direction`) and, with *token* (the file's digest),
+    names the checkboxes, so a new file or direction starts from the defaults.
+    *plan* describes the file as this planner holds it (mirrored or not); a
+    v5 slot reads "Your data" when it is the *local_owner*'s, else "Spouse
+    data", and ticking the local owner's slot when the file only carries the
+    exporter's copy of it shows a warning.
     """
-    labels = slot_labels(flipped)
+    labels = _V4_ABSOLUTE_LABELS if plan.version != "v5" else slot_labels(local_owner)
     ordered = [s for s in SLOT_ORDER if s in plan.slots]
     if plan.version == "v5" and plan.declared_by is not None:
         contents = ", ".join(labels[s] for s in ordered)
@@ -201,8 +227,14 @@ def render_import_preview(
     for slot in ordered:
         sp = plan.slots[slot]
         if plan.version == "v5":
-            own_slot = local_owner if flipped else None
-            if _render_v5_slot_choice(slot, plan.declared_by, labels, own_slot=own_slot):
+            own_slot = local_owner if warns_on_local_slot(plan.declared_by, local_owner) else None
+            if _render_v5_slot_choice(
+                slot,
+                plan.declared_by,
+                labels,
+                own_slot=own_slot,
+                key=slot_key(slot, token, source),
+            ):
                 selected.add(slot)
         else:
             st.markdown(f"**Into {labels[slot]}**")

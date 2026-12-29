@@ -45,6 +45,7 @@ from tests.test_data_bridge_preview import (  # noqa: F401  (bridge_env is a fix
     _click_apply,
     _texts,
     _upload,
+    _widget,
     bridge_env,
 )
 
@@ -324,11 +325,9 @@ class TestEndToEnd:
 
 
 class TestLabels:
-    def test_mirrored_slot_labels_are_viewer_relative(self) -> None:
-        assert slot_labels(True) == {"you": "Your data", "spouse": "Spouse data"}
-
-    def test_direct_merge_labels_stay_absolute(self) -> None:
-        assert slot_labels(False) == {"you": "Your data", "spouse": "Spouse's data"}
+    def test_slot_labels_are_relative_to_the_local_role(self) -> None:
+        assert slot_labels("you") == {"you": "Your data", "spouse": "Spouse data"}
+        assert slot_labels("spouse") == {"you": "Spouse data", "spouse": "Your data"}
 
     def test_exporter_label_reads_spouse_for_a_spouse_file(self) -> None:
         assert exporter_label("spouse", "spouse") == "Spouse"
@@ -345,42 +344,42 @@ class TestPreviewView:
     def test_spouse_file_is_mirrored_with_relative_labels(self) -> None:
         at = _app(owner="you")
         _upload(at, _owner_bundle())
-        assert at.radio(key="import_source").value == "spouse"
+        assert _widget(at.radio, "import_source").value == "spouse"
         captions = _texts(at.caption)
         expected = "This file was exported by **Spouse** and contains: Your data, Spouse data"
         assert any(expected in c for c in captions), captions
-        assert at.checkbox(key="import_slot_spouse").label == "Import Spouse data"
-        assert at.checkbox(key="import_slot_spouse").value is True
-        assert at.checkbox(key="import_slot_you").value is False
+        assert _widget(at.checkbox, "import_slot_spouse").label == "Import Spouse data"
+        assert _widget(at.checkbox, "import_slot_spouse").value is True
+        assert _widget(at.checkbox, "import_slot_you").value is False
 
     def test_own_choice_is_a_direct_merge_with_absolute_labels(self) -> None:
         at = _app(owner="you")
         _upload(at, _owner_bundle())
-        at.radio(key="import_source").set_value("own").run()
-        expected = "This file was exported by **You** and contains: Your data, Spouse's data"
+        _widget(at.radio, "import_source").set_value("own").run()
+        expected = "This file was exported by **You** and contains: Your data, Spouse data"
         assert any(expected in c for c in _texts(at.caption)), _texts(at.caption)
-        assert at.checkbox(key="import_slot_you").value is True
-        assert at.checkbox(key="import_slot_spouse").value is False
+        assert _widget(at.checkbox, "import_slot_you").value is True
+        assert _widget(at.checkbox, "import_slot_spouse").value is False
 
     def test_own_backup_id_preselects_own(self) -> None:
         local_id = get_or_create_instance_id()
         at = _app(owner="you")
         _upload(at, _owner_bundle(instance_id=local_id))
-        assert at.radio(key="import_source").value == "own"
-        assert at.checkbox(key="import_slot_you").value is True
+        assert _widget(at.radio, "import_source").value == "own"
+        assert _widget(at.checkbox, "import_slot_you").value is True
 
     def test_roles_differ_means_no_flip(self) -> None:
         at = _app(owner="spouse")
         _upload(at, _owner_bundle())
-        assert at.radio(key="import_source").value == "spouse"
-        assert at.checkbox(key="import_slot_you").value is True  # already absolute
+        assert _widget(at.radio, "import_source").value == "spouse"
+        assert _widget(at.checkbox, "import_slot_you").value is True  # already absolute
 
     def test_importer_own_slot_warns_when_ticked_even_without_capture_time(self) -> None:
         at = _app(owner="you")
         _upload(at, _owner_bundle(captured={}))
-        assert at.checkbox(key="import_slot_you").value is False
+        assert _widget(at.checkbox, "import_slot_you").value is False
         assert SPOUSE_COPY_OF_YOU_WARNING not in _texts(at.warning)
-        at.checkbox(key="import_slot_you").check().run()
+        _widget(at.checkbox, "import_slot_you").check().run()
         assert SPOUSE_COPY_OF_YOU_WARNING in _texts(at.warning), _texts(at.warning)
 
     def test_apply_lands_owner_data_in_spouse_fields_and_remembers_direction(self) -> None:
@@ -397,9 +396,9 @@ class TestPreviewView:
         remember_known_source(OWNER_ID, "own")
         at = _app(owner="you")
         _upload(at, _owner_bundle())
-        assert at.radio(key="import_source").value == "own"
+        assert _widget(at.radio, "import_source").value == "own"
 
     def test_legacy_file_preselects_spouse(self) -> None:
         at = _app(owner="you")
         _upload(at, _owner_bundle(instance_id=None))
-        assert at.radio(key="import_source").value == "spouse"
+        assert _widget(at.radio, "import_source").value == "spouse"

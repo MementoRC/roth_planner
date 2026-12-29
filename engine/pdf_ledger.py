@@ -93,9 +93,14 @@ def _iter_koinly(ledger: PdfLedger) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
-def prune_duplicates_elsewhere(ledger: PdfLedger, owners: frozenset[str]) -> PdfLedger:
+def prune_duplicates_elsewhere(
+    ledger: PdfLedger, owners: frozenset[str], protected: frozenset[str] = frozenset()
+) -> PdfLedger:
     """Return a NEW ledger where every Koinly report / brokerage account held
     by an owner in *owners* is removed from all owners NOT in *owners*.
+
+    Owners in *protected* are never touched (an import must not edit the
+    ledger of a person it was not asked to import).
 
     The bundle-import path writes whole owner slices (replace_owner) and so
     bypasses the move-not-copy prune that write_koinly_contribution and
@@ -107,7 +112,7 @@ def prune_duplicates_elsewhere(ledger: PdfLedger, owners: frozenset[str]) -> Pdf
     koinly = out.get("koinly", {})
     for kept in [o for o in owners if o in koinly]:
         kept_slots = koinly_slots(koinly[kept]).values()
-        for other in [o for o in koinly if o not in owners]:
+        for other in [o for o in koinly if o not in owners and o not in protected]:
             slots = koinly_slots(koinly[other])
             remaining = {
                 year: slot
@@ -120,7 +125,7 @@ def prune_duplicates_elsewhere(ledger: PdfLedger, owners: frozenset[str]) -> Pdf
                 koinly[other] = remaining
     brokerage = out.get("brokerage", {})
     for kept in [o for o in owners if o in brokerage]:
-        for other in [o for o in brokerage if o not in owners]:
+        for other in [o for o in brokerage if o not in owners and o not in protected]:
             for key, rec in list(brokerage[other].items()):
                 if isinstance(rec, dict) and _find_account_key(
                     brokerage[kept],

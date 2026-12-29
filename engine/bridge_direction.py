@@ -44,6 +44,29 @@ def default_source(
     return "own" if remembered_choice == "own" else "spouse"
 
 
+UNRECOGNISED_PLANNER_WARNING = (
+    "This file's planner isn't recognised. If it's your own backup (for example on a "
+    "new install), choose 'My own planner'."
+)
+
+
+def preselection_is_a_guess(
+    file_instance_id: str | None,
+    local_instance_id: str,
+    remembered: dict[str, str] | None = None,
+) -> bool:
+    """True when :func:`default_source` preselects from an unknown or missing id.
+
+    A same-id match or a remembered choice is knowledge; anything else is the
+    "spouse" fallback, which a user restoring their own backup must notice.
+    """
+    if not file_instance_id:
+        return True
+    if file_instance_id == local_instance_id:
+        return False
+    return file_instance_id not in (remembered or {})
+
+
 def should_flip(source: str, exported_by: str, local_owner: str) -> bool:
     """Mirror only a spouse's file whose exporter role equals this planner's role.
 
@@ -53,15 +76,24 @@ def should_flip(source: str, exported_by: str, local_owner: str) -> bool:
     return source == "spouse" and exported_by == local_owner
 
 
-def slot_labels(flipped: bool) -> dict[str, str]:
-    """Slot labels for the preview.
+def slot_labels(local_owner: str) -> dict[str, str]:
+    """Viewer-relative slot labels: the slot of this planner's owner is "Your data".
 
-    A mirrored file is shown as this planner holds it: "Your data" /
-    "Spouse data". Otherwise the absolute labels of a direct merge.
+    The other slot is "Spouse data", whichever role (you/spouse) this planner is
+    set to -- including two planners that are both set to "spouse".
     """
-    if flipped:
-        return {"you": "Your data", "spouse": "Spouse data"}
-    return {"you": "Your data", "spouse": "Spouse's data"}
+    other = "spouse" if local_owner == "you" else "you"
+    return {local_owner: "Your data", other: "Spouse data"}
+
+
+def warns_on_local_slot(declared_by: str | None, local_owner: str) -> bool:
+    """True when ticking the local owner's slot writes the exporter's copy of THIS person.
+
+    The exporter's own slot is real data; the local owner's slot is only the
+    exporter's (possibly stale) copy of this planner's person, so ticking it
+    needs the overwrite warning -- whether or not the file was mirrored.
+    """
+    return declared_by is not None and declared_by != local_owner
 
 
 def exporter_label(declared_by: str, source: str | None) -> str:

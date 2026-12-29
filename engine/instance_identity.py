@@ -97,7 +97,11 @@ def _validate(payload: Any) -> _Record:
     instance_id = payload.get("instance_id")
     if has_id and not (isinstance(instance_id, str) and instance_id):
         raise ValueError(f"invalid instance_id value {instance_id!r}")
-    known = payload.get("known_sources") or {}
+    # Only an absent/null value means "nothing remembered": any other non-dict
+    # (e.g. []) is a damaged record and must not be coerced and later overwritten.
+    known = payload.get("known_sources")
+    if known is None:
+        known = {}
     if not isinstance(known, dict) or any(
         not isinstance(k, str) or v not in SOURCE_DIRECTIONS for k, v in known.items()
     ):
