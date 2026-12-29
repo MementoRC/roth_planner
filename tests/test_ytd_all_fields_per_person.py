@@ -266,30 +266,6 @@ def test_person_save_never_moves_a_manual_household_entry() -> None:
     assert "you.interest_ytd" in out.manual_marks
 
 
-def test_clear_manual_household_removes_only_the_marked_part() -> None:
-    base = _household_entry("interest_ytd", 500.0)
-    out = base.clear_manual_household("interest_ytd")
-    assert out.household_value("interest_ytd") == 0.0
-    assert "household.interest_ytd" not in out.manual_marks
-    assert "household.interest_ytd" in base.manual_marks  # original untouched
-
-
-def test_clear_manual_household_preserves_the_statement_part() -> None:
-    base = _household_entry("interest_ytd", 500.0)
-    base.set_household("interest_ytd", 800.0)  # 300 statement + 500 manual
-    out = base.clear_manual_household("interest_ytd", statement_amount=300.0)
-    assert out.household_value("interest_ytd") == 300.0
-    floored = base.clear_manual_household("interest_ytd", statement_amount=600.0)
-    assert floored.household_value("interest_ytd") == 600.0  # never below statement
-
-
-def test_clear_manual_household_without_a_mark_changes_nothing() -> None:
-    base = YTDSnapshot().attribute_unowned("you")
-    base.set_household("interest_ytd", 500.0)
-    out = base.clear_manual_household("interest_ytd")
-    assert out.household_value("interest_ytd") == 500.0
-
-
 def test_person_save_adds_to_a_pdf_origin_household_bucket() -> None:
     base = YTDSnapshot().attribute_unowned("you")
     base.set_household("interest_ytd", 500.0)  # statement import: no mark
@@ -327,11 +303,10 @@ def test_person_save_with_a_household_entry_warns_that_it_is_still_counted() -> 
     drafts = {manual_key("interest_ytd", "you"): {"value": 500.0, "base": 0.0}}
     assert household_entry_warnings(saved, drafts) == [
         "An earlier household entry of $500 for Interest is still counted in the total; "
-        "clear it under Whose numbers > Household if you've now entered it per person."
+        "it's listed under Whose numbers > Household."
     ]
     other = {manual_key("wages_ytd", "you"): {"value": 5.0, "base": 0.0}}
     assert household_entry_warnings(saved, other) == []
-    assert household_entry_warnings(saved.clear_manual_household("interest_ytd"), drafts) == []
 
 
 def test_spouse_save_of_an_equal_value_keeps_the_household_entry() -> None:
@@ -410,13 +385,15 @@ def test_single_filer_save_warns_and_keeps_the_household_entry() -> None:
         DRAFT_KEY: put_draft(None, manual_key("interest_ytd", "you"), 500.0, base),
     }
     with patch.object(entry_mod, "st", mock_st):
-        entry_mod._save(owner, operator)
+        entry_mod._save(owner, operator, True)
     saved = mock_st.session_state["ytd_snapshot"]
     assert saved.interest_ytd == 1_000.0  # both counted, no silent move
     assert saved.household_value("interest_ytd") == 500.0
     warnings = mock_st.session_state[entry_mod._HOUSEHOLD_WARN_KEY]
     assert len(warnings) == 1
-    assert "still counted in the total" in warnings[0]
+    assert warnings[0] == (
+        "An earlier household entry of $500 for Interest is still counted in the total."
+    )
 
 
 def test_single_switch_mid_entry_does_not_commit_a_retained_spouse_draft() -> None:

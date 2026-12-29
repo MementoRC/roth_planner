@@ -374,7 +374,7 @@ def _in_year(year: int | None, tax_year: int | None) -> bool:
 def _koinly_year(slot: dict[str, Any]) -> int | None:
     try:
         return int(slot["tax_year"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -393,7 +393,7 @@ def count_rows_in_year(ledger: Any, owner: str, tax_year: int | None) -> int:
     brokerage = sum(
         1
         for rec in (ledger.get("brokerage", {}).get(owner) or {}).values()
-        if _in_year(_record_year(rec), tax_year)
+        if isinstance(rec, dict) and _in_year(_record_year(rec), tax_year)
     )
     return koinly + brokerage
 
@@ -504,7 +504,7 @@ def _num(value: Any) -> float:
     """*value* as a finite float; null, non-numeric and non-finite count as 0."""
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return out if math.isfinite(out) else 0.0
 
@@ -608,6 +608,8 @@ def derive_brokerage_totals(ledger: PdfLedger, tax_year: int | None = None) -> d
     }
     for owner_accounts in ledger.get("brokerage", {}).values():
         for rec_dict in owner_accounts.values():
+            if not isinstance(rec_dict, dict):
+                continue
             if not _in_year(_record_year(rec_dict), tax_year):
                 continue
             totals["interest_ytd"] += _num(rec_dict.get("interest_taxable_ytd"))

@@ -135,13 +135,17 @@ def reconcile_drafts(
     return live, stale
 
 
-def household_entry_warnings(saved: YTDSnapshot, drafts: Mapping[str, Any]) -> list[str]:
+def household_entry_warnings(
+    saved: YTDSnapshot, drafts: Mapping[str, Any], *, joint: bool = True
+) -> list[str]:
     """One warning per field a person just saved that still has a manual household part.
 
     The earlier household entry (a ``household.<field>`` mark with a positive
     value, still in the bucket) is counted in the total next to the person's
-    figure; nothing is moved or cleared for the user.
+    figure; nothing is moved or cleared for the user. *joint* is False for a
+    Single filer, who has no Household view to be pointed at.
     """
+    where = "; it's listed under Whose numbers > Household" if joint else ""
     warnings: list[str] = []
     seen: set[str] = set()
     for key in drafts:
@@ -157,8 +161,7 @@ def household_entry_warnings(saved: YTDSnapshot, drafts: Mapping[str, Any]) -> l
         seen.add(field_name)
         warnings.append(
             f"An earlier household entry of {fmt_dollars(mark.value)} for "
-            f"{FIELD_LABELS[field_name]} is still counted in the total; clear it under "
-            "Whose numbers > Household if you've now entered it per person."
+            f"{FIELD_LABELS[field_name]} is still counted in the total{where}."
         )
     return warnings
 
