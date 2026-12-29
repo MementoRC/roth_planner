@@ -108,7 +108,7 @@ class TestF08BundleImportCrossOwnerPrune:
         incoming = write_koinly_contribution(incoming, "spouse", _report(500, 700, 100, None))
         return local, self._bundle(incoming)
 
-    def test_same_account_not_double_counted(self):
+    def test_unselected_slot_keeps_its_copy_of_the_account(self):
         local, bundle = self._receiver_and_bundle()
         out = _apply_ledger(local, bundle, frozenset({"spouse"}), True)
         # Mirrored-import review: a slot this import did not apply is never edited,
@@ -116,7 +116,7 @@ class TestF08BundleImportCrossOwnerPrune:
         assert list(out["brokerage"]["you"]) == ["X111"]
         assert list(out["brokerage"]["spouse"]) == ["X111"]
 
-    def test_selected_slots_ledger_still_moves_not_copies(self):
+    def test_selected_slots_are_replaced_by_the_incoming_ledger(self):
         local, bundle = self._receiver_and_bundle()
         out = _apply_ledger(local, bundle, frozenset({"you", "spouse"}), True)
         assert list(out["brokerage"].get("you", {})) == []
@@ -126,12 +126,24 @@ class TestF08BundleImportCrossOwnerPrune:
         assert totals["ordinary_dividends_ytd"] == 2000
         assert totals["ltcg_ytd"] == 3000
 
-    def test_same_koinly_report_not_double_counted(self):
+    def test_import_never_deletes_a_household_ledger_row(self):
         local, bundle = self._receiver_and_bundle()
         out = _apply_ledger(local, bundle, frozenset({"spouse"}), True)
-        assert list(out["koinly"]) == ["spouse"]
-        totals = derive_koinly_totals(out, 2026)
-        assert (totals["stcg"], totals["ltcg"], totals["income"]) == (500, 700, 100)
+        # The local household report survives next to the imported spouse copy
+        # (flagged as a possible double count, never silently removed).
+        assert set(out["koinly"]) == {"household", "spouse"}
+        assert out["koinly"]["household"] == local["koinly"]["household"]
+
+    def test_household_brokerage_row_survives_an_older_personal_statement(self):
+        local = write_brokerage_contribution(
+            {"koinly": {}, "brokerage": {}}, "household", _record()
+        )
+        incoming = write_brokerage_contribution(
+            {"koinly": {}, "brokerage": {}}, "spouse", _record()
+        )
+        out = _apply_ledger(local, self._bundle(incoming), frozenset({"spouse"}), True)
+        assert out["brokerage"]["household"] == local["brokerage"]["household"]
+        assert list(out["brokerage"]["spouse"]) == ["X111"]
 
     def test_distinct_local_account_survives(self):
         local, bundle = self._receiver_and_bundle()

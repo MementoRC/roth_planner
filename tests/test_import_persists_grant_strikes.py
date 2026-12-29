@@ -46,6 +46,8 @@ def _run_import(monkeypatch, strikes) -> None:
         operator=None,
         data={"sections": {"setup_scalars": {}}},
         version="v5",
+        source=None,
+        file_instance_id=None,
     )
     monkeypatch.setattr(db, "apply_import", lambda *a, **k: result)
     monkeypatch.setattr(db, "commit_import", lambda *a, **k: None)

@@ -54,22 +54,26 @@ def bridge_env(monkeypatch: pytest.MonkeyPatch) -> dict:
     return env
 
 
-def _render(owner: str | None = None, seed: dict | None = None) -> None:
+def _render(owner: str | None = None, seed: dict | None = None, fresh: bool = False) -> None:
     import streamlit as st
 
-    from views.setup.data_bridge import _handle_personal_uploads
+    from views.setup.data_bridge import IMPORT_APPLIED_KEY, _handle_personal_uploads
 
     if owner is not None:
         st.session_state["instance_owner"] = owner
     for key, value in (seed or {}).items():
         st.session_state.setdefault(key, value)
+    if not fresh:
+        # A planner that already holds data (an import was applied); ``fresh=True``
+        # is the empty planner, whose uploads preselect "My own planner".
+        st.session_state.setdefault(IMPORT_APPLIED_KEY, True)
     _handle_personal_uploads()
 
 
-def _app(owner: str | None = "you", seed: dict | None = None):
+def _app(owner: str | None = "you", seed: dict | None = None, fresh: bool = False):
     from streamlit.testing.v1 import AppTest
 
-    at = AppTest.from_function(_render, kwargs={"owner": owner, "seed": seed})
+    at = AppTest.from_function(_render, kwargs={"owner": owner, "seed": seed, "fresh": fresh})
     at.run()
     assert not at.exception
     return at

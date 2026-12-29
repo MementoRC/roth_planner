@@ -43,12 +43,7 @@ from engine.bridge_bundle import (
     parse_v5,
 )
 from engine.ledger_overlap import possible_double_counts
-from engine.pdf_ledger import (
-    extract_owner,
-    merge_owner_slots,
-    prune_duplicates_elsewhere,
-    replace_owner,
-)
+from engine.pdf_ledger import extract_owner, merge_owner_slots, replace_owner
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.portfolio import EmptySnapshotWriteRefusedError
 from engine.portfolio_sync.shapes import (
@@ -601,7 +596,6 @@ def _apply_ledger(
         out = replace_owner(
             out, slot, {s: incoming.get(s, {}).get(slot) or {} for s in ("koinly", "brokerage")}
         )
-    winners = set(record_slots)
     if any_selected:
         household = {s: incoming.get(s, {}).get("household") or {} for s in ("koinly", "brokerage")}
         if household["koinly"] or household["brokerage"]:
@@ -609,13 +603,9 @@ def _apply_ledger(
             out = replace_owner(
                 out, "household", merge_owner_slots(extract_owner(out, "household"), household)
             )
-            winners.add("household")
-    # Move, never copy: the same account / report under a receiver-side owner
-    # would be summed twice by derive_*_totals (audit-1018 F-08). A slot this
-    # import did not apply is never pruned: its ledger is not ours to edit.
-    return prune_duplicates_elsewhere(
-        out, frozenset(winners), protected=frozenset(_SLOTS) - record_slots
-    )
+    # An import never deletes a row outside the slots it replaces. The same
+    # statement under two owners is only flagged (_double_count_notices).
+    return out
 
 
 def _apply_ytd(
@@ -727,6 +717,7 @@ def _apply_v5(
                     snapshot.equity_grants_owner = slot
                 if payload.grant_strikes:
                     scalar_updates["_user_grant_strikes"] = dict(payload.grant_strikes)
+                    snapshot.equity_grants_owner = slot  # strikes-only imports are owned too
         if payload.captured_at:
             captured[slot] = _newer_captured_at(captured.get(slot), payload.captured_at)
 

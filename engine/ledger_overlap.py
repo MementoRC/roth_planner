@@ -9,7 +9,7 @@ user fixes it by hand under "Statement account attribution".
 Evidence is deliberately strict: the same broker, the same tax year and the
 same FULL account identifier. A masked number, one with fewer than four
 digits, a report with no broker name, an undated period and any owner other
-than you/spouse never match; they are skipped silently.
+than you/spouse/household never match; they are skipped silently.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from typing import Any
 
 from engine.brokerage_statement_pdf import statement_year
 
-_PERSON_SLOTS: tuple[str, str] = ("you", "spouse")
+_OWNERS: tuple[str, ...] = ("you", "spouse", "household")
 _MASK_CHARS = "*•●#.…"
 _MASKED_RUN = re.compile(r"[xX]{2,}")
 _MIN_DIGITS = 4
@@ -29,7 +29,7 @@ _MIN_DIGITS = 4
 
 @dataclass(frozen=True)
 class DoubleCountSuspect:
-    """One statement (broker, account, tax year) held by both people."""
+    """One statement (broker, account, tax year) held under more than one owner."""
 
     broker: str
     last4: str
@@ -38,8 +38,8 @@ class DoubleCountSuspect:
     def message(self) -> str:
         return (
             f"Possible double count: a {self.broker} statement for account ending "
-            f"{self.last4}, tax year {self.tax_year}, is held under both people. If it is "
-            "one joint statement it is counted twice. Nothing was removed; fix it under "
+            f"{self.last4}, tax year {self.tax_year}, is held under more than one owner. If it is "
+            "one statement it is counted twice. Nothing was removed; fix it under "
             "Statement account attribution."
         )
 
@@ -75,6 +75,12 @@ def possible_double_counts(ledger: Mapping[str, Any] | None) -> tuple[DoubleCoun
     by_owner = ledger.get("brokerage") if isinstance(ledger, Mapping) else None
     if not isinstance(by_owner, Mapping):
         return ()
-    first, second = (_identities(by_owner.get(slot)) for slot in _PERSON_SLOTS)
-    shared = sorted(set(first) & set(second), key=lambda k: (k[2], k[0], k[1]))
-    return tuple(DoubleCountSuspect(first[k], k[1][-4:], k[2]) for k in shared)
+    held = {slot: _identities(by_owner.get(slot)) for slot in _OWNERS}
+    names: dict[tuple[str, str, int], str] = {}
+    shared: set[tuple[str, str, int]] = set()
+    for i, a in enumerate(_OWNERS):
+        for b in _OWNERS[i + 1 :]:
+            shared |= set(held[a]) & set(held[b])
+            names.update({k: held[a].get(k) or held[b][k] for k in set(held[a]) & set(held[b])})
+    ordered = sorted(shared, key=lambda k: (k[2], k[0], k[1]))
+    return tuple(DoubleCountSuspect(names[k], k[1][-4:], k[2]) for k in ordered)

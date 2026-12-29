@@ -256,6 +256,8 @@ def test_a_bridge_import_that_fails_last_changes_no_store_and_stages_nothing(sto
         operator=None,
         data={"sections": {"setup_scalars": {}}},
         version="v5",
+        source=None,
+        file_instance_id=None,
     )
     session: dict = {}
     saved_defaults: list = []
@@ -308,6 +310,8 @@ def _kept_manual_import(monkeypatch, session: dict, warnings: list) -> tuple:
         operator=None,
         data={"sections": {"setup_scalars": {}}},
         version="v5",
+        source=None,
+        file_instance_id=None,
     )
     session["ytd_snapshot"] = snap
     session["ytd_manual_entry"] = True

@@ -26,6 +26,7 @@ from engine.bridge_bundle import (
 from engine.bridge_direction import (
     UNRECOGNISED_PLANNER_WARNING,
     default_source,
+    planner_is_empty,
     preselection_is_a_guess,
     should_flip,
 )
@@ -58,6 +59,7 @@ from engine.data_sources.record import discard_pdf_balance_candidates, record_ma
 from engine.demo_mode import is_demo_mode
 from engine.instance_identity import (
     CorruptInstanceOwnerError,
+    adopt_instance_id,
     get_or_create_instance_id,
     load_instance_owner,
     load_known_sources,
@@ -637,6 +639,22 @@ def _remember_source(ready: _ReadyImport) -> None:
             remember_known_source(ready.file_instance_id, ready.source)
 
 
+# What malformed bundle content raises while it is mirrored, parsed or planned.
+_BUNDLE_CONTENT_ERRORS = (ValueError, TypeError, KeyError, AttributeError, IndexError)
+IMPORT_APPLIED_KEY = "_bridge_import_applied"
+
+
+def _adopt_own_instance_id(ready: _ReadyImport) -> None:
+    """After an own-source Apply, make the file's instance id this planner's.
+
+    A later file carrying the same id then reads as own. Best-effort: an
+    unreadable identity record only means the id is not adopted.
+    """
+    if ready.source == "own" and ready.file_instance_id:
+        with contextlib.suppress(CorruptInstanceOwnerError, StoreUnavailableError):
+            adopt_instance_id(ready.file_instance_id)
+
+
 def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _ReadyImport | None:
     """Decode, validate and preview the upload. None when it cannot be applied.
 
@@ -666,12 +684,20 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
     file_instance_id: str | None = None
     flipped = False
     remember = False
+    local = _local_state()
     if isinstance(bundle, BundleV5):
         file_instance_id = bundle.instance_id
         local_id, remembered = _known_sources()
-        preselected = default_source(file_instance_id, local_id, remembered)
+        empty = planner_is_empty(
+            scalars=local.scalars,
+            persisted_scalars=local.persisted_scalars,
+            ledger=local.ledger,
+            snapshot=local.snapshot,
+            import_applied=bool(st.session_state.get(IMPORT_APPLIED_KEY)),
+        )
+        preselected = default_source(file_instance_id, local_id, remembered, planner_empty=empty)
         source = render_source_picker(preselected, token=token)
-        guess = preselection_is_a_guess(file_instance_id, local_id, remembered)
+        guess = preselection_is_a_guess(file_instance_id, local_id, remembered, planner_empty=empty)
         if guess:
             st.warning(UNRECOGNISED_PLANNER_WARNING)
         # A source is remembered only when the user chose it: changed the radio,
@@ -694,14 +720,21 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
         if should_flip(source, bundle.exported_by, operator):
             # The file is the spouse's planner's, whose "Me" is this planner's
             # spouse: mirror it so plan/apply run unchanged on local roles.
-            data = mirror_bundle(data)
-            bundle = parse_v5(data)
+            try:
+                data = mirror_bundle(data)
+                bundle = parse_v5(data)
+            except _BUNDLE_CONTENT_ERRORS as e:
+                st.error(f"Invalid {name}: {e}")
+                return None
             flipped = True
-    local = _local_state()
-    plan = plan_import(bundle, local, v4_target=v4_target, operator=operator)
+    try:
+        plan = plan_import(bundle, local, v4_target=v4_target, operator=operator)
+    except _BUNDLE_CONTENT_ERRORS as e:
+        st.error(f"Invalid {name}: {e}")
+        return None
     selected = render_import_preview(plan, source=source, local_owner=operator, token=token)
-    render_double_count_warnings(
-        import_double_counts(
+    try:
+        notes = import_double_counts(
             bundle,
             plan,
             local,
@@ -709,7 +742,14 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
             operator=operator,
             apply_v4_bundle=apply_bundle,
         )
-    )
+    except Exception as e:  # preview-only check: bad bundle data must not abort the page
+        _LOG.warning("double-count preview failed: %s", e)
+        st.warning(
+            "Could not check this file for double-counted statements "
+            f"({type(e).__name__}); you can still review and apply it."
+        )
+    else:
+        render_double_count_warnings(notes)
     return _ReadyImport(
         version,
         bundle,
@@ -859,6 +899,8 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
         )
         return
 
+    st.session_state[IMPORT_APPLIED_KEY] = True
+    _adopt_own_instance_id(ready)
     # Staged, not written: widgets holding these keys already exist in this
     # run, so they are applied by _drain_pending_defaults at the top of the
     # NEXT run (see _apply_user_defaults_to_session).
@@ -1043,6 +1085,7 @@ def _handle_personal_uploads() -> None:
             _apply_ready_import(ready, bundle_file.name)
         if col_b.button("Reset to demo", key="reset_demo", use_container_width=True):
             _clear_personal_session_state()
+            st.session_state.pop(IMPORT_APPLIED_KEY, None)
             # Carried over the rerun like the import's notes (audit-1101 W9):
             # drawn before st.rerun() it was discarded unseen.
             st.session_state[IMPORT_NOTICES_KEY] = [("success", "Reset to demo defaults.")]

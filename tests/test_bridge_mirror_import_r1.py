@@ -27,6 +27,7 @@ from tests.test_bridge_mirror_import import (
     _importer_local,
     _owner_bundle,
 )
+from tests.test_bridge_mirror_import_r3 import semantic_form
 from tests.test_data_bridge_export_v5 import _export_app, _exported_payload, _patch_export
 from tests.test_data_bridge_preview import (  # noqa: F401  (bridge_env is a fixture)
     _app,
@@ -54,7 +55,7 @@ class TestMirrorKeepsShape:
             "U4": {"type": "roth_ira"},
         }
         mirrored = mirror_bundle(bundle)
-        assert mirror_bundle(mirrored) == bundle
+        assert semantic_form(mirror_bundle(mirrored)) == semantic_form(bundle)
         overrides = mirrored["records"]["account_type_overrides"]
         assert overrides["U1"]["note"] == "keep me"
         parsed = parse_v5(mirrored).records.account_type_overrides

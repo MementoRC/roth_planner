@@ -35,6 +35,7 @@ SOURCE_DIRECTIONS = frozenset({"own", "spouse"})
 __all__ = [
     "SOURCE_DIRECTIONS",
     "CorruptInstanceOwnerError",
+    "adopt_instance_id",
     "get_or_create_instance_id",
     "load_instance_owner",
     "load_known_sources",
@@ -169,6 +170,18 @@ def get_or_create_instance_id() -> str:
         new_id = uuid.uuid4().hex
         _write(replace(record, instance_id=new_id))
         return new_id
+
+
+def adopt_instance_id(instance_id: str) -> None:
+    """Make *instance_id* this planner's id (a restored own backup's id).
+
+    Keeps the owner and remembered sources. Raises CorruptInstanceOwnerError over
+    an unreadable record, never replacing it.
+    """
+    if not isinstance(instance_id, str) or not instance_id:
+        raise ValueError("instance_id must be a non-empty string")
+    with get_store().transaction():
+        _write(replace(_read_record(), instance_id=instance_id))
 
 
 def load_known_sources() -> dict[str, str]:

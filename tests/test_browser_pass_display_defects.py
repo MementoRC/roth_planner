@@ -236,6 +236,8 @@ def test_apply_ready_import_drops_stale_pdf_balance_candidate():
         selected=frozenset({"you"}),
         operator="you",
         version="v5",
+        source=None,
+        file_instance_id=None,
     )
     with (
         patch.object(data_bridge, "st", st),

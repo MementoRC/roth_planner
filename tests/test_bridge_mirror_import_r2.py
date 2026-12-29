@@ -19,6 +19,7 @@ from tests.test_bridge_mirror_import import (
     _importer_local,
     _owner_bundle,
 )
+from tests.test_bridge_mirror_import_r3 import semantic_form
 from tests.test_data_bridge_preview import (  # noqa: F401  (bridge_env is a fixture)
     _app,
     _apply_button,
@@ -106,8 +107,7 @@ class TestPossibleDoubleCounts:
         assert possible_double_counts(_ledger(you=[nameless], spouse=[dict(nameless)])) == ()
         assert possible_double_counts(_ledger(you=[undated], spouse=[dict(undated)])) == ()
 
-    def test_household_and_unknown_owners_are_not_compared(self) -> None:
-        assert possible_double_counts(_ledger(you=[_rec()], household=[_rec()])) == ()
+    def test_unknown_owners_are_not_compared(self) -> None:
         ledger = {"koinly": {}, "brokerage": {"you": {"k": _rec()}, "": {"k": _rec()}}}
         assert possible_double_counts(ledger) == ()
 
@@ -434,25 +434,18 @@ def _awkward_bundle() -> dict:
     return bundle
 
 
-class TestDoubleMirrorIsByteExact:
-    def test_awkward_payload_round_trips_exactly(self) -> None:
+class TestDoubleMirrorIsSemanticallyExact:
+    def test_awkward_payload_round_trips_semantically(self) -> None:
         bundle = _awkward_bundle()
-        assert _exact(mirror_bundle(mirror_bundle(bundle))) == _exact(bundle)
+        assert _exact(semantic_form(mirror_bundle(mirror_bundle(bundle)))) == _exact(
+            semantic_form(bundle)
+        )
 
-    def test_a_preexisting_mirror_shape_field_is_not_consumed(self) -> None:
-        bundle = _awkward_bundle()
-        once = mirror_bundle(bundle)
+    def test_a_preexisting_mirror_shape_field_is_kept_as_data(self) -> None:
+        once = mirror_bundle(_awkward_bundle())
         overrides = once["records"]["account_type_overrides"]
         assert overrides["U5"]["_mirror_shape"] == "flat"
         assert overrides["U6"]["_mirror_shape"] == "no_owner"
-        assert _exact(mirror_bundle(once)) == _exact(bundle)
-
-    def test_a_preexisting_undo_field_is_set_aside_and_restored(self) -> None:
-        for stray in ({"version": 1, "check": "nope"}, "text", 5, None, {"version": 1}):
-            bundle = _awkward_bundle()
-            bundle["_mirror_undo"] = stray
-            once = mirror_bundle(bundle)
-            assert _exact(mirror_bundle(once)) == _exact(bundle)
 
     def test_the_mirror_stays_parseable_and_does_not_mutate_its_input(self) -> None:
         bundle = _awkward_bundle()
@@ -462,16 +455,8 @@ class TestDoubleMirrorIsByteExact:
         assert parse_v5(once).exported_by == "spouse"
 
     def test_a_third_mirror_equals_the_first(self) -> None:
-        bundle = _awkward_bundle()
-        once = mirror_bundle(bundle)
-        assert _exact(mirror_bundle(mirror_bundle(once))) == _exact(once)
-
-    def test_an_edited_mirror_is_not_mistaken_for_an_undoable_one(self) -> None:
         once = mirror_bundle(_awkward_bundle())
-        once["exported_by"] = "you"  # tampered after mirroring: checksum no longer matches
-        again = mirror_bundle(once)
-        assert again["exported_by"] == "spouse"
-        assert "_mirror_undo" in again
+        assert _exact(mirror_bundle(mirror_bundle(once))) == _exact(once)
 
 
 # --- I: the exporter caption is viewer-relative ----------------------------

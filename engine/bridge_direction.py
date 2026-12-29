@@ -10,7 +10,10 @@ the exporter's data lands in the importer's ``spouse_*`` fields.
 
 from __future__ import annotations
 
-from typing import Literal
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
+
+from config.scalar_registry import scalar_default, scalar_default_by_config_key
 
 SourceDirection = Literal["own", "spouse"]
 
@@ -25,17 +28,62 @@ SPOUSE_COPY_OF_YOU_WARNING = (
 )
 
 
+_PERSON_PREFIXES = ("your_", "spouse_")
+
+
+def _non_default_person_scalar(key: str, value: object, default_of: Callable[[str], Any]) -> bool:
+    if not key.startswith(_PERSON_PREFIXES):
+        return False
+    try:
+        return bool(value != default_of(key))
+    except KeyError:  # not a registry scalar
+        return False
+
+
+def planner_is_empty(
+    *,
+    scalars: Mapping[str, Any] | None,
+    persisted_scalars: Mapping[str, Any] | None,
+    ledger: Mapping[str, Any] | None,
+    snapshot: Any,
+    import_applied: bool,
+) -> bool:
+    """True when no person data was loaded or entered into this planner.
+
+    Empty = no your_*/spouse_* scalar differing from its default (session or
+    saved), no ledger entry, no portfolio account, no equity grant, and no
+    import applied this session.
+    """
+    if import_applied:
+        return False
+    for source, default_of in (
+        (scalars, scalar_default),
+        (persisted_scalars, scalar_default_by_config_key),
+    ):
+        if any(_non_default_person_scalar(k, v, default_of) for k, v in (source or {}).items()):
+            return False
+    held = ledger or {}
+    if any(held.get(section) for section in ("koinly", "brokerage")):
+        return False
+    return not (getattr(snapshot, "accounts", None) or getattr(snapshot, "equity_grants", None))
+
+
 def default_source(
     file_instance_id: str | None,
     local_instance_id: str,
     remembered: dict[str, str] | None = None,
+    *,
+    planner_empty: bool = False,
 ) -> SourceDirection:
     """The preselected source of a file.
 
-    Same id as this planner -> own. An id seen before -> what was chosen then.
-    A different, unknown id -> spouse. No id (a file from before ids existed)
-    -> spouse, the owner's rule for files that cannot say.
+    An empty planner (:func:`planner_is_empty`) -> own. Same id as this planner
+    -> own. An id seen before -> what was chosen then. A different, unknown id
+    -> spouse. No id (a file from before ids existed) -> spouse, the owner's
+    rule for files that cannot say.
     """
+    if planner_empty:
+        return "own"
     if not file_instance_id:
         return "spouse"
     if file_instance_id == local_instance_id:
@@ -54,12 +102,17 @@ def preselection_is_a_guess(
     file_instance_id: str | None,
     local_instance_id: str,
     remembered: dict[str, str] | None = None,
+    *,
+    planner_empty: bool = False,
 ) -> bool:
     """True when :func:`default_source` preselects from an unknown or missing id.
 
     A same-id match or a remembered choice is knowledge; anything else is the
     "spouse" fallback, which a user restoring their own backup must notice.
+    An empty planner is a rule, not a guess.
     """
+    if planner_empty:
+        return False
     if not file_instance_id:
         return True
     if file_instance_id == local_instance_id:
