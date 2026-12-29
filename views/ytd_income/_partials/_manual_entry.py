@@ -26,7 +26,7 @@ from views.ytd_drafts import (
     OWNER_LABELS,
     commit_drafts,
     describe_keys,
-    moved_household_notes,
+    household_entry_warnings,
     put_draft,
     reconcile_drafts,
     shown,
@@ -39,6 +39,7 @@ OWNER_CHOICE_KEY = "ytd_manual_owner_choice"
 _SAVED_FLASH_KEY = "_ytd_manual_saved"
 _STALE_FLASH_KEY = "_ytd_manual_stale"
 _MOVED_FLASH_KEY = "_ytd_manual_moved"
+_HOUSEHOLD_WARN_KEY = "_ytd_manual_household_warn"
 # Set each render for _number: the read-only "From statements" caption per field
 # for the selected owner.
 _STATEMENT_NOTES_KEY = "_ytd_manual_statement_notes"
@@ -133,10 +134,15 @@ def _rendered_keys(owner: str) -> list[str]:
     return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS]
 
 
-def _statement_fed_fields() -> set[str]:
-    """Fields a statement/ledger amount currently feeds (any owner's rows)."""
-    amounts = statement_amounts_by_owner(load_ledger(), _saved_snapshot())
-    return {f for f, parts in amounts.items() if any(abs(v) >= 0.005 for v in parts.values())}
+def _clear_household(field_name: str) -> None:
+    """Clear the manual household part of one field (never a statement amount)."""
+    ytd = _saved_snapshot()
+    statement_household = statement_amounts_by_owner(load_ledger(), ytd).get(field_name, {})
+    # The bucket holds every statement row; keep all of it, drop only the manual part.
+    statement_total = round(sum(statement_household.values()), 2)
+    st.session_state["ytd_snapshot"] = ytd.clear_manual_household(
+        field_name, statement_total
+    ).with_snapshot_date()
 
 
 def _save(owner: str, operator: str, single: bool = False) -> None:
@@ -159,6 +165,7 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
         dropped = [k for k in live if split_manual_key(k)[0] != owner]
         live = {k: v for k, v in live.items() if k not in dropped}
     moved: list[str] = []
+    warned: list[str] = []
     if live:
         committed = commit_drafts(
             ytd,
@@ -167,16 +174,16 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
             current_owner=owner,
             today=date.today().isoformat(),
             operator=operator,
-            statement_fields=_statement_fed_fields(),
         ).with_snapshot_date()
         st.session_state["ytd_snapshot"] = committed
-        moved = moved_household_notes(ytd, committed, live, operator)
+        warned = household_entry_warnings(committed, live)
     if dropped:
         moved.append(
             "Discarded unsaved edits for the other person (filing status is now Single): "
             + "; ".join(describe_keys(dropped))
         )
     st.session_state[_MOVED_FLASH_KEY] = moved
+    st.session_state[_HOUSEHOLD_WARN_KEY] = warned
     st.session_state.pop(DRAFT_KEY, None)
     st.session_state.pop(DRAFT_META_KEY, None)
     st.session_state[_SAVED_FLASH_KEY] = True
@@ -315,6 +322,9 @@ def _render_draft_status(drafts: dict, stale: list[str]) -> None:
     moved_notes = st.session_state.pop(_MOVED_FLASH_KEY, None)
     for note in moved_notes if isinstance(moved_notes, list) else []:
         st.info(note)
+    warn_notes = st.session_state.pop(_HOUSEHOLD_WARN_KEY, None)
+    for note in warn_notes if isinstance(warn_notes, list) else []:
+        st.warning(note)
     flashed = st.session_state.pop(_STALE_FLASH_KEY, None)
     stale = stale + (flashed if isinstance(flashed, list) else [])
     if stale:
@@ -412,16 +422,22 @@ def _render_household_readonly(ytd: YTDSnapshot, amounts: dict[str, dict[str, fl
         "read-only; enter figures under You or Spouse."
     )
     rows = []
+    clearable = []
     for f in MANUAL_HOUSEHOLD_FIELDS:
         parts = amounts.get(f, {})
         total = round(ytd.household_value(f) - parts.get("you", 0.0) - parts.get("spouse", 0.0), 2)
         joint = round(parts.get(HOUSEHOLD, 0.0), 2)
         manual = round(total - joint, 2)
+        mark = ytd.manual_marks.get(manual_key(f))
+        has_manual_part = mark is not None and mark.value > 0
+        if has_manual_part:
+            clearable.append(f)
         if total or joint or manual:
             rows.append(
                 {
                     "Field": FIELD_LABELS[f],
-                    "Entered by hand": fmt_dollars(manual),
+                    "Entered by hand": fmt_dollars(manual) if has_manual_part else "$0",
+                    "Other (synced/earlier)": fmt_dollars(manual) if not has_manual_part else "$0",
                     "Joint statements": fmt_dollars(joint),
                     "Household": fmt_dollars(total),
                 }
@@ -430,6 +446,14 @@ def _render_household_readonly(ytd: YTDSnapshot, amounts: dict[str, dict[str, fl
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     else:
         st.caption("No household figures.")
+    for f in clearable:
+        st.button(
+            f"Clear household {FIELD_LABELS[f]}",
+            key=f"ytd_household_clear_{f}",
+            on_click=_clear_household,
+            args=(f,),
+            help="Removes only the manual household entry; statement amounts are kept.",
+        )
 
 
 def _render_person_form(

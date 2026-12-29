@@ -43,7 +43,7 @@ from engine.bridge_bundle import (
     parse_v5,
 )
 from engine.ledger_overlap import possible_double_counts
-from engine.pdf_ledger import extract_owner, merge_owner_slots, replace_owner
+from engine.pdf_ledger import count_rows_in_year, extract_owner, merge_owner_slots, replace_owner
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.portfolio import EmptySnapshotWriteRefusedError
 from engine.portfolio_sync.shapes import (
@@ -118,6 +118,8 @@ class SlotPlan:
     ledger_rows: int
     ytd_writes: dict[str, tuple[float, float]]
     grants_replaced: bool
+    # Rows that pass the YTD year filter (None = not computed: count every row).
+    ledger_rows_in_year: int | None = None
 
 
 @dataclass(frozen=True)
@@ -433,6 +435,13 @@ def _plan_v5_slot(
         accounts_replaced=replaced,
         accounts_removed=removed,
         ledger_rows=_ledger_rows(bundle, slot) if applies_records else 0,
+        ledger_rows_in_year=(
+            count_rows_in_year(
+                bundle.records.ledger, slot, local.ytd.tax_year if local.ytd else None
+            )
+            if applies_records
+            else 0
+        ),
         ytd_writes=ytd_writes,
         grants_replaced=bool(payload.grants)
         and _may_replace_grants(

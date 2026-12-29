@@ -15,7 +15,7 @@ rather than silently overriding newer imported data.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from models.ytd_income import (
@@ -24,8 +24,10 @@ from models.ytd_income import (
     OWNED_YTD_FIELDS,
     YTD_OWNERS,
     YTDSnapshot,
+    manual_key,
     split_manual_key,
 )
+from views._format import fmt_dollars
 
 DRAFT_KEY = "ytd_draft"
 DRAFT_META_KEY = "ytd_draft_meta"
@@ -133,25 +135,32 @@ def reconcile_drafts(
     return live, stale
 
 
-def moved_household_notes(
-    before: YTDSnapshot, after: YTDSnapshot, drafts: Mapping[str, Any], operator: str = "you"
-) -> list[str]:
-    """One note per household entry a person's save moved out of the household bucket.
+def household_entry_warnings(saved: YTDSnapshot, drafts: Mapping[str, Any]) -> list[str]:
+    """One warning per field a person just saved that still has a manual household part.
 
-    A moved entry is a ``household.<field>`` mark present in *before* and gone
-    from *after* (the model drops it only when it moves the value).
+    The earlier household entry (a ``household.<field>`` mark with a positive
+    value, still in the bucket) is counted in the total next to the person's
+    figure; nothing is moved or cleared for the user.
     """
-    notes: list[str] = []
-    for key in before.manual_marks:
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for key in drafts:
         parsed = _parse(key)
-        if parsed is None or parsed[0] != HOUSEHOLD or key in after.manual_marks:
+        if parsed is None or parsed[0] == HOUSEHOLD or parsed[1] in seen:
             continue
-        if (operator, parsed[1]) in {p for p in map(_parse, drafts) if p is not None}:
-            notes.append(
-                f"Moved your earlier household entry for {FIELD_LABELS[parsed[1]]} "
-                f"into {OWNER_LABELS[operator]}"
-            )
-    return notes
+        field_name = parsed[1]
+        if field_name not in MANUAL_HOUSEHOLD_FIELDS:
+            continue
+        mark = saved.manual_marks.get(manual_key(field_name))
+        if mark is None or mark.value <= 0 or saved.household_value(field_name) <= 0:
+            continue
+        seen.add(field_name)
+        warnings.append(
+            f"An earlier household entry of {fmt_dollars(mark.value)} for "
+            f"{FIELD_LABELS[field_name]} is still counted in the total; clear it under "
+            "Whose numbers > Household if you've now entered it per person."
+        )
+    return warnings
 
 
 def has_unsaved(drafts: Mapping[str, Any] | None, ytd: YTDSnapshot | None) -> bool:
@@ -174,15 +183,13 @@ def commit_drafts(
     current_owner: str,
     today: str,
     operator: str = "you",
-    statement_fields: Collection[str] = (),
 ) -> YTDSnapshot:
     """Write every draft into a new snapshot, marking each with its as-of and note.
 
     Each person's drafts use that person's meta; household drafts use the meta
     of *current_owner*. Missing meta means as-of *today* and no note. A legacy
     snapshot is attributed to *current_owner* (the operator when that is
-    "household") first. *statement_fields* are the fields a statement amount
-    feeds: a person's save never moves the household bucket out for them.
+    "household") first. A person's save never touches the household bucket.
     Callers pass reconciled (live) drafts.
     """
     writer = current_owner if current_owner in YTD_OWNERS else operator
@@ -207,8 +214,6 @@ def commit_drafts(
                 household={},
                 as_of=as_of,
                 note=note,
-                operator=operator,
-                statement_fields=statement_fields,
             )
     household = grouped.get(HOUSEHOLD)
     if household:

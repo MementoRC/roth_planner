@@ -54,7 +54,6 @@ def _planner_a_ytd() -> YTDSnapshot:
         owned={"interest_ytd": PERSON_VALUES["interest_ytd"], "wages_ytd": 120_000.0},
         household={},
         as_of="2026-11-30",
-        operator="you",
     )
 
 
@@ -140,7 +139,6 @@ class TestExportCarriesPlannerAData:
             owned={},
             household={"ordinary_dividends_ytd": BUCKET_ORDINARY_DIVS, "interest_ytd": 700.0},
             as_of="2026-11-30",
-            operator="you",
         )
         slot = _export_from_a(ytd)["slots"]["you"]["ytd"]
         assert "ordinary_dividends_ytd" not in slot["values"]
@@ -470,12 +468,12 @@ class TestHouseholdWhoseNumbers:
         next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
         rows = at.dataframe[0].value
         ltcg = rows[rows["Field"] == "Long-term capital gains"].iloc[0]
-        assert ltcg["Entered by hand"] == "$700"
+        assert ltcg["Other (synced/earlier)"] == "$700"
         assert ltcg["Household"] == "$5,700"
 
 
-class TestPersonSaveNeverClearsStatementAmounts:
-    """Codex 5: the manual-household move-out must not clear a statement-fed bucket."""
+class TestNoAutomaticHouseholdMoveOut:
+    """r2 B1: a person's save never changes the household bucket; clearing is explicit."""
 
     def _marked_bucket(self) -> tuple[YTDSnapshot, dict]:
         ledger = _statement_ledger("you")  # interest 1,500 from statements
@@ -485,31 +483,135 @@ class TestPersonSaveNeverClearsStatementAmounts:
         )  # bucket 2,000 = statement 1,500 + 500 marked manual
         return ytd, ledger
 
-    def test_you_save_equal_to_the_bucket_keeps_the_statement_amount(self) -> None:
-        from engine.pdf_ledger import statement_amounts_by_owner
-        from views.ytd_drafts import commit_drafts
+    def test_you_save_equal_to_the_bucket_changes_nothing_silently(self) -> None:
+        from views.ytd_drafts import commit_drafts, household_entry_warnings
 
-        ytd, ledger = self._marked_bucket()
-        fed = {f for f, p in statement_amounts_by_owner(ledger, ytd).items() if any(p.values())}
-        assert "interest_ytd" in fed
+        ytd, _ = self._marked_bucket()
         drafts = {"you.interest_ytd": {"value": 2_000.0, "base": 0.0}}
-        out = commit_drafts(
-            ytd, drafts, {}, current_owner="you", today="2026-12-01", statement_fields=fed
-        )
+        out = commit_drafts(ytd, drafts, {}, current_owner="you", today="2026-12-01")
         assert out.household_value("interest_ytd") == 2_000.0
         assert "household.interest_ytd" in out.manual_marks
         assert out.owner_value("you", "interest_ytd") == 2_000.0
+        assert out.interest_ytd == 4_000.0  # both counted, as shown by the warning
+        assert len(household_entry_warnings(out, drafts)) == 1
 
-    def test_without_a_statement_the_duplicate_entry_still_moves(self) -> None:
-        from views.ytd_drafts import commit_drafts
+    def test_reentry_gives_the_warning_and_the_total_is_both(self) -> None:
+        from views.ytd_drafts import commit_drafts, household_entry_warnings
 
         ytd = YTDSnapshot(by_owner={"you": {}}).with_manual_values(
             owner="you", owned={}, household={"interest_ytd": 500.0}, as_of="2026-11-30"
         )
         drafts = {"you.interest_ytd": {"value": 500.0, "base": 0.0}}
         out = commit_drafts(ytd, drafts, {}, current_owner="you", today="2026-12-01")
-        assert out.household_value("interest_ytd") == 0.0
-        assert out.owner_value("you", "interest_ytd") == 500.0
+        assert out.interest_ytd == 1_000.0
+        assert household_entry_warnings(out, drafts) == [
+            "An earlier household entry of $500 for Interest is still counted in the total; "
+            "clear it under Whose numbers > Household if you've now entered it per person."
+        ]
+
+    def test_newer_legacy_entry_vs_older_spouse_statement_does_not_change_silently(self) -> None:
+        """Codex r2 B1 example: $500 legacy household entry, older $200 Spouse statement."""
+        ytd = YTDSnapshot(by_owner={"you": {}}).with_manual_values(
+            owner="you", owned={}, household={"interest_ytd": 700.0}, as_of="2026-12-15"
+        )  # bucket 700 = 200 spouse statement + 500 manual
+        cleared = ytd.clear_manual_household("interest_ytd", statement_amount=200.0)
+        assert cleared.household_value("interest_ytd") == 200.0
+        assert ytd.household_value("interest_ytd") == 700.0  # saving under You changes nothing
+
+    def test_household_clear_button_removes_only_the_manual_part(self, monkeypatch) -> None:
+        ledger = _statement_ledger("you")
+        ytd = _statement_derived_ytd(ledger).attribute_unowned("you")
+        ytd = ytd.with_manual_values(
+            owner="you", owned={}, household={"interest_ytd": 2_000.0}, as_of="2026-11-30"
+        )
+        at = _manual_entry_app(ytd, ledger, monkeypatch)
+        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
+        clear = next(b for b in at.button if b.key == "ytd_household_clear_interest_ytd")
+        clear.click().run()
+        assert not at.exception
+        after = at.session_state["ytd_snapshot"]
+        assert after.household_value("interest_ytd") == 1_500.0  # statement part kept
+        assert "household.interest_ytd" not in after.manual_marks
+        assert not any(b.key == "ytd_household_clear_interest_ytd" for b in at.button)
+
+    def test_no_clear_button_for_a_statement_only_field(self, monkeypatch) -> None:
+        ledger = _statement_ledger("household")
+        at = _manual_entry_app(_statement_derived_ytd(ledger), ledger, monkeypatch)
+        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
+        assert not [b for b in at.button if (b.key or "").startswith("ytd_household_clear_")]
+
+    def test_unexplained_remainder_is_not_labelled_entered_by_hand(self, monkeypatch) -> None:
+        ledger = _statement_ledger("household")
+        ytd = _statement_derived_ytd(ledger)
+        ytd.set_household("ltcg_ytd", 5_700.0)  # +700, no household mark
+        at = _manual_entry_app(ytd, ledger, monkeypatch)
+        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
+        rows = at.dataframe[0].value
+        ltcg = rows[rows["Field"] == "Long-term capital gains"].iloc[0]
+        assert ltcg["Other (synced/earlier)"] == "$700"
+        assert ltcg["Entered by hand"] == "$0"
+
+
+class TestNullLedgerNumbers:
+    """r2 B3: a null or non-numeric ledger number counts as 0 and never crashes."""
+
+    def _ledger(self) -> dict:
+        row = dict(_BROKERAGE_ROW, interest_taxable_ytd=None, stcg_net_ytd="n/a")
+        koinly = dict(_KOINLY_SLOT, ltcg=None, interest=None)
+        return {"brokerage": {"you": {"ACCT-0001": row}}, "koinly": {"you": {"2026": koinly}}}
+
+    def test_derive_paths_treat_null_as_zero(self) -> None:
+        from engine.pdf_ledger import (
+            derive_brokerage_totals,
+            derive_koinly_interest,
+            derive_koinly_totals,
+            statement_amounts_by_owner,
+        )
+
+        ledger = self._ledger()
+        totals = derive_brokerage_totals(ledger, tax_year=2026)
+        assert totals["interest_ytd"] == 0.0
+        assert totals["stcg_ytd"] == 0.0
+        assert totals["ltcg_ytd"] == 5_000.0
+        assert derive_koinly_totals(ledger, tax_year=2026)["ltcg"] == 0.0
+        assert derive_koinly_interest(ledger, tax_year=2026) == 0.0
+        amounts = statement_amounts_by_owner(ledger, YTDSnapshot())
+        assert "interest_ytd" not in amounts
+
+    def test_manual_entry_renders_with_a_null_number(self, monkeypatch) -> None:
+        at = _manual_entry_app(YTDSnapshot(), self._ledger(), monkeypatch)
+        assert not at.exception
+        assert "From statements: \\$5,000" in [c.value for c in at.caption]
+
+
+class TestOrdinaryDividendsPerOwner:
+    """r2 B2: each owner's own taxable minus their own qualified, floored at zero."""
+
+    def test_qualified_under_you_zeroes_you_and_leaves_spouse(self) -> None:
+        from engine.pdf_ledger import derive_brokerage_totals, statement_amounts_by_owner
+        from engine.portfolio_sync.ytd import apply_brokerage_totals
+
+        row = dict(_BROKERAGE_ROW, dividends_taxable_ytd=500.0)
+        ledger = {
+            "brokerage": {"you": {"A-1": dict(row)}, "spouse": {"A-2": dict(row)}},
+            "koinly": {},
+        }
+        ytd = YTDSnapshot(by_owner={"you": {"qualified_dividends_ytd": 500.0}})
+        apply_brokerage_totals(ytd, derive_brokerage_totals(ledger, tax_year=2026))
+        assert ytd.household_value("ordinary_dividends_ytd") == 500.0
+        parts = statement_amounts_by_owner(ledger, ytd)["ordinary_dividends_ytd"]
+        assert parts == {"spouse": 500.0}  # You is zero and omitted
+        assert sum(parts.values()) == ytd.household_value("ordinary_dividends_ytd")
+
+
+class TestPreviewCountsOnlyYearRows:
+    def test_rows_outside_the_local_tax_year_are_not_counted(self) -> None:
+        from engine.pdf_ledger import count_rows_in_year
+
+        old = dict(_BROKERAGE_ROW, statement_period_end="2025-11-30")
+        ledger = {"brokerage": {"you": {"A": dict(_BROKERAGE_ROW), "B": old}}, "koinly": {}}
+        assert count_rows_in_year(ledger, "you", 2026) == 1
+        assert count_rows_in_year(ledger, "you", None) == 2
 
 
 class TestMalformedLedgerRecords:
