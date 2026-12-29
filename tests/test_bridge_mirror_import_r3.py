@@ -332,11 +332,48 @@ class TestEmptyPlannerInTheView:
 
 @pytest.mark.usefixtures("bridge_env")
 class TestWarningPreviewIsSafe:
-    def test_a_bad_magi_year_shows_a_warning_and_keeps_the_page_usable(self) -> None:
+    def test_a_bad_magi_year_shows_an_error_and_disables_apply(self) -> None:
         bundle = _owner_bundle()
         bundle["joint"]["prior_year_magi"] = {"not-a-year": 5.0}
         at = _app(owner="you")
         _upload(at, bundle)
         assert not at.exception
-        assert any("Could not check" in w for w in _texts(at.warning)), _texts(at.warning)
-        assert _apply_button(at).disabled is False
+        assert any("MAGI is malformed" in e for e in _texts(at.error)), _texts(at.error)
+        assert _apply_button(at).disabled is True
+        _apply_button(at).set_value(True)
+        at.run()
+        assert not at.exception
+
+    def test_an_exception_while_applying_shows_an_error_and_never_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import views.setup.data_bridge as bridge_view
+
+        def boom(*_a: Any, **_k: Any) -> None:
+            raise ValueError("synthetic apply failure")
+
+        monkeypatch.setattr(bridge_view, "_apply_ready_import", boom)
+        at = _app(owner="you")
+        _upload(at, _owner_bundle())
+        _click_apply(at)
+        assert any("synthetic apply failure" in e for e in _texts(at.error)), _texts(at.error)
+
+
+# --- r4: empty-planner rule counts YTD entries and strikes; survivor {} stays empty ---
+
+
+class TestR4:
+    def test_ytd_entries_or_strikes_make_the_planner_non_empty(self) -> None:
+        from models.ytd_income import YTDSnapshot
+
+        assert _empty(ytd=YTDSnapshot())
+        assert not _empty(ytd=YTDSnapshot(wages_ytd=1.0))
+        assert not _empty(ytd=YTDSnapshot(by_owner={"you": {"wages_ytd": 1.0}}))
+        assert not _empty(holds_strikes=True)
+
+    def test_mirroring_an_empty_survivor_stays_empty_and_disabled(self) -> None:
+        bundle = _bundle(scalars={"your_age": 61}, joint_extra={"survivor": {}})
+        assert mirror_bundle(bundle)["joint"]["survivor"] == {}
+        _, result = _import(bundle, _importer_local(), flip=True)
+        assert result.scalar_updates["survivor"] == {}
+        assert result.scalar_updates["_survivor_enabled"] is False

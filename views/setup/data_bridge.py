@@ -34,6 +34,7 @@ from engine.bridge_import import (
     ImportPlan,
     ImportResult,
     LocalState,
+    _holds_strikes,
     apply_import,
     commit_import,
     import_double_counts,
@@ -75,6 +76,7 @@ from engine.portfolio_sync.portfolio import (
     save_snapshot,
 )
 from engine.store.errors import StoreUnavailableError
+from engine.upload_merge import extract_bundle_magi
 from models.household import Household
 from models.sourced import Source
 from models.ytd_income import YTDSnapshot
@@ -694,6 +696,8 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
             ledger=local.ledger,
             snapshot=local.snapshot,
             import_applied=bool(st.session_state.get(IMPORT_APPLIED_KEY)),
+            ytd=local.ytd,
+            holds_strikes=_holds_strikes(local),
         )
         preselected = default_source(file_instance_id, local_id, remembered, planner_empty=empty)
         source = render_source_picker(preselected, token=token)
@@ -732,6 +736,12 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
     except _BUNDLE_CONTENT_ERRORS as e:
         st.error(f"Invalid {name}: {e}")
         return None
+    if isinstance(bundle, BundleV5):
+        try:  # a malformed MAGI year would raise at Apply: refuse it here instead
+            extract_bundle_magi(dict(bundle.joint))
+        except (ValueError, TypeError, AttributeError) as e:
+            st.error(f"Invalid {name}: prior-year MAGI is malformed ({e}). Nothing can be applied.")
+            return None
     selected = render_import_preview(plan, source=source, local_owner=operator, token=token)
     try:
         notes = import_double_counts(
@@ -1082,7 +1092,11 @@ def _handle_personal_uploads() -> None:
             # still records where the user said the file came from.
             _remember_source(ready)
             ready = replace(ready, selected=_consistent_selection(ready))
-            _apply_ready_import(ready, bundle_file.name)
+            try:
+                _apply_ready_import(ready, bundle_file.name)
+            except Exception as e:  # never crash the page from the Apply click
+                _LOG.warning("apply failed: %s", e)
+                st.error(f"Import failed ({type(e).__name__}): {e}. Nothing was applied.")
         if col_b.button("Reset to demo", key="reset_demo", use_container_width=True):
             _clear_personal_session_state()
             st.session_state.pop(IMPORT_APPLIED_KEY, None)

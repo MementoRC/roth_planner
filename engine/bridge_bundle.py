@@ -487,7 +487,9 @@ def _mirror_joint(joint: Any) -> Any:
     if not isinstance(joint, dict):
         return joint
     survivor = joint.get("survivor")
-    if isinstance(survivor, dict) and "who_dies" not in survivor:
+    # Only an ENABLED scenario (app._build_survivor_scenario: a death_year) gets an
+    # explicit who_dies; a disabled or empty one must stay disabled/empty.
+    if isinstance(survivor, dict) and survivor.get("death_year") and "who_dies" not in survivor:
         # The receiver defaults a missing who_dies to "you" in ITS frame
         # (app._build_survivor_scenario); name the sender's default first.
         survivor["who_dies"] = "you"

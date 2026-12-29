@@ -40,6 +40,19 @@ def _non_default_person_scalar(key: str, value: object, default_of: Callable[[st
         return False
 
 
+def ytd_holds_entries(ytd: Any) -> bool:
+    """True when a YTD snapshot carries any figure, per-owner value or manual mark."""
+    if ytd is None:
+        return False
+    if getattr(ytd, "manual_marks", None) or getattr(ytd, "by_owner", None):
+        return True
+    return any(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and v != 0
+        for k, v in vars(ytd).items()
+        if k.endswith("_ytd")
+    )
+
+
 def planner_is_empty(
     *,
     scalars: Mapping[str, Any] | None,
@@ -47,14 +60,17 @@ def planner_is_empty(
     ledger: Mapping[str, Any] | None,
     snapshot: Any,
     import_applied: bool,
+    ytd: Any = None,
+    holds_strikes: bool = False,
 ) -> bool:
     """True when no person data was loaded or entered into this planner.
 
     Empty = no your_*/spouse_* scalar differing from its default (session or
-    saved), no ledger entry, no portfolio account, no equity grant, and no
-    import applied this session.
+    saved), no ledger entry, no portfolio account, no equity grant, no YTD
+    entry or manual mark, no configured option strike, and no import applied
+    this session.
     """
-    if import_applied:
+    if import_applied or holds_strikes or ytd_holds_entries(ytd):
         return False
     for source, default_of in (
         (scalars, scalar_default),

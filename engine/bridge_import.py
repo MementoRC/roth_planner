@@ -727,7 +727,10 @@ def _apply_v5(
         joint_updates, conflicts = _joint_updates(bundle.joint, local)
         if "survivor" in joint_updates:
             # Keep the Enable checkbox in step, as the v4 passthrough does.
-            joint_updates["_survivor_enabled"] = bool(joint_updates["survivor"])
+            incoming = joint_updates["survivor"]
+            joint_updates["_survivor_enabled"] = bool(
+                isinstance(incoming, dict) and incoming.get("death_year")
+            )
         scalar_updates.update(joint_updates)
         magi = extract_bundle_magi(dict(bundle.joint))
     # The same numeric clean-up as the v4 path (audit-1101 F-14).

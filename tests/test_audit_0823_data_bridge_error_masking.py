@@ -95,7 +95,9 @@ class TestApplyPhaseBugsAreNotDisguised:
         assert not any("Invalid" in t for t in error_texts), (
             f"an apply-phase defect was reported to the user as a malformed upload: {error_texts}"
         )
-        assert at.exception, "the defect must surface rather than be swallowed"
+        # r4#10: a click never crashes the page; the defect is shown, with its type.
+        assert not at.exception
+        assert any("simulated defect" in t and "TypeError" in t for t in error_texts), error_texts
 
 
 class TestMalformedBundlesStillReportAsInvalid:
