@@ -53,6 +53,8 @@ def _import_then_render() -> None:
             operator=None,
             data={"sections": {"setup_scalars": {}}},
             version="v5",
+            source=None,
+            file_instance_id=None,
         )
         db._apply_ready_import(ready, "synthetic.enc")
     db._handle_personal_uploads()

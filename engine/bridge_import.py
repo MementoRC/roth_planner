@@ -42,12 +42,8 @@ from engine.bridge_bundle import (
     classify_bundle,
     parse_v5,
 )
-from engine.pdf_ledger import (
-    extract_owner,
-    merge_owner_slots,
-    prune_duplicates_elsewhere,
-    replace_owner,
-)
+from engine.ledger_overlap import possible_double_counts
+from engine.pdf_ledger import extract_owner, merge_owner_slots, replace_owner
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.portfolio import EmptySnapshotWriteRefusedError
 from engine.portfolio_sync.shapes import (
@@ -403,7 +399,10 @@ def _plan_v5_slot(
         accounts_removed=removed,
         ledger_rows=_ledger_rows(bundle, slot) if applies_records else 0,
         ytd_writes=ytd_writes,
-        grants_replaced=bool(payload.grants),
+        grants_replaced=bool(payload.grants)
+        and _may_replace_grants(
+            local.snapshot or PortfolioSnapshot(), slot, operator, has_strikes=_holds_strikes(local)
+        ),
     )
 
 
@@ -537,6 +536,7 @@ class ImportResult:
     slot_captured_at: dict[str, str | None]
     magi_candidates: dict[int, float]
     joint_conflicts: tuple[dict[str, Any], ...]
+    notices: tuple[str, ...] = ()  # things the import kept or skipped, for the view to say
 
 
 # Accounts are grouped by owner after an import, keeping each owner's own
@@ -596,7 +596,6 @@ def _apply_ledger(
         out = replace_owner(
             out, slot, {s: incoming.get(s, {}).get(slot) or {} for s in ("koinly", "brokerage")}
         )
-    winners = set(record_slots)
     if any_selected:
         household = {s: incoming.get(s, {}).get("household") or {} for s in ("koinly", "brokerage")}
         if household["koinly"] or household["brokerage"]:
@@ -604,10 +603,9 @@ def _apply_ledger(
             out = replace_owner(
                 out, "household", merge_owner_slots(extract_owner(out, "household"), household)
             )
-            winners.add("household")
-    # Move, never copy: the same account / report under a receiver-side owner
-    # would be summed twice by derive_*_totals (audit-1018 F-08).
-    return prune_duplicates_elsewhere(out, frozenset(winners))
+    # An import never deletes a row outside the slots it replaces. The same
+    # statement under two owners is only flagged (_double_count_notices).
+    return out
 
 
 def _apply_ytd(
@@ -626,17 +624,58 @@ def _apply_ytd(
 
 def _apply_overrides(
     overrides: Mapping[str, Any], bundle: BundleV5, record_slots: frozenset[str]
-) -> dict[str, Any]:
-    """Replace each record slot's account_type_overrides; keep the rest in their own form."""
+) -> tuple[dict[str, Any], list[str]]:
+    """Replace each record slot's account_type_overrides; keep the rest in their own form.
+
+    The overrides share one dict keyed by account name, so an incoming entry
+    whose name is already held by an entry this import does not own (an
+    unselected slot's, or the household's) is skipped, never allowed to win.
+    Returns the overrides and a notice per skipped entry.
+    """
     out = {
         k: copy.deepcopy(v)
         for k, v in overrides.items()
         if _resolve_override(v)[1] not in record_slots
     }
+    skipped: list[str] = []
     for account_id, entry in bundle.records.account_type_overrides.items():
-        if entry["owner"] in record_slots:
-            out[account_id] = dict(entry)
-    return out
+        if entry["owner"] not in record_slots:
+            continue
+        if account_id in out:
+            skipped.append(account_id)
+            continue
+        out[account_id] = dict(entry)
+    notices = (
+        [
+            f"Kept your own account-type setting for {', '.join(sorted(skipped))}: the file "
+            "had one under the same name for the imported person, but it belongs to "
+            "someone you did not import."
+        ]
+        if skipped
+        else []
+    )
+    return out, notices
+
+
+def _holds_strikes(local: LocalState) -> bool:
+    """True when this planner has strike prices configured (session or saved)."""
+    return bool(local.scalars.get("_user_grant_strikes")) or bool(
+        local.persisted_scalars.get("grant_strikes")
+    )
+
+
+def _may_replace_grants(
+    snapshot: PortfolioSnapshot, slot: str, operator: str, *, has_strikes: bool = False
+) -> bool:
+    """The snapshot holds ONE grants list: replace it only if empty or owned by *slot*.
+
+    One strike map exists too, owned like the list: configured strikes count as
+    held even when the list is empty, so a spouse-only import never replaces
+    them. An unlabelled list (``equity_grants_owner`` empty) is the operator's own.
+    """
+    if not snapshot.equity_grants and not has_strikes:
+        return True
+    return (snapshot.equity_grants_owner or operator) == slot
 
 
 def _apply_v5(
@@ -652,24 +691,33 @@ def _apply_v5(
         # audit-1008 F-01/F-06: mark the data as real even though nothing was
         # fetched, so growth and grants are derived from it downstream.
         snapshot.imported_from_bundle = True
-    for slot in sorted(selected):
-        grants = bundle.slots[slot].grants
-        if grants:  # an empty slot list is a no-op (plan R7)
-            snapshot.equity_grants = [copy.deepcopy(g) for g in grants]
-            # audit-1008 F-05: remember whose grants these are, so this
-            # instance's next export files them under that person's slot.
-            snapshot.equity_grants_owner = slot
-
+    notices: list[str] = []
     ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected)
     ytd = _apply_ytd(local.ytd, bundle, ytd_slots, operator)
 
     scalar_updates: dict[str, Any] = {}
     captured = dict(local.slot_captured_at)
+    has_strikes = _holds_strikes(local)
     for slot in sorted(selected):
         payload = bundle.slots[slot]
         scalar_updates.update({_session_key(k): v for k, v in payload.setup_scalars.items()})
-        if payload.grant_strikes:
-            scalar_updates["_user_grant_strikes"] = dict(payload.grant_strikes)
+        if payload.grants or payload.grant_strikes:
+            # One grants list and one strike map exist, so they are replaced only
+            # when they are empty or already this slot's (never the other person's).
+            if not _may_replace_grants(snapshot, slot, operator, has_strikes=has_strikes):
+                notices.append(
+                    f"Kept your stock-option grants and strike prices: the file's {slot} "
+                    "slot also carries some, but yours belong to the other person."
+                )
+            else:
+                if payload.grants:  # an empty slot list is a no-op (plan R7)
+                    snapshot.equity_grants = [copy.deepcopy(g) for g in payload.grants]
+                    # audit-1008 F-05: remember whose grants these are, so this
+                    # instance's next export files them under that person's slot.
+                    snapshot.equity_grants_owner = slot
+                if payload.grant_strikes:
+                    scalar_updates["_user_grant_strikes"] = dict(payload.grant_strikes)
+                    snapshot.equity_grants_owner = slot  # strikes-only imports are owned too
         if payload.captured_at:
             captured[slot] = _newer_captured_at(captured.get(slot), payload.captured_at)
 
@@ -679,21 +727,28 @@ def _apply_v5(
         joint_updates, conflicts = _joint_updates(bundle.joint, local)
         if "survivor" in joint_updates:
             # Keep the Enable checkbox in step, as the v4 passthrough does.
-            joint_updates["_survivor_enabled"] = bool(joint_updates["survivor"])
+            incoming = joint_updates["survivor"]
+            joint_updates["_survivor_enabled"] = bool(
+                isinstance(incoming, dict) and incoming.get("death_year")
+            )
         scalar_updates.update(joint_updates)
         magi = extract_bundle_magi(dict(bundle.joint))
     # The same numeric clean-up as the v4 path (audit-1101 F-14).
     sanitize_session_updates(scalar_updates)
 
+    overrides, override_notices = _apply_overrides(
+        local.account_type_overrides, bundle, record_slots
+    )
     return ImportResult(
         snapshot=snapshot,
         ledger=ledger,
         ytd=ytd,
         scalar_updates=scalar_updates,
-        account_type_overrides=_apply_overrides(local.account_type_overrides, bundle, record_slots),
+        account_type_overrides=overrides,
         slot_captured_at=captured,
         magi_candidates=magi,
         joint_conflicts=conflicts,
+        notices=(*notices, *override_notices, *_double_count_notices(ledger)),
     )
 
 
@@ -748,7 +803,41 @@ def _apply_v4(
         # As the view did: the spouse cross-map never touches prior_year_magi.
         magi_candidates=extract_bundle_magi(setup) if target != "spouse" else {},
         joint_conflicts=conflicts,
+        notices=_double_count_notices(new_ledger),
     )
+
+
+def _double_count_notices(ledger: Any) -> tuple[str, ...]:
+    """A non-blocking note per statement held under both people. Nothing is removed."""
+    return tuple(s.message() for s in possible_double_counts(ledger))
+
+
+def import_double_counts(
+    bundle: BundleV5 | Mapping[str, Any],
+    plan: ImportPlan,
+    local: LocalState,
+    *,
+    selected: frozenset[str],
+    operator: str,
+    apply_v4_bundle: Callable[..., tuple[PortfolioSnapshot, dict[str, Any]]] | None = None,
+) -> tuple[str, ...]:
+    """The possible-double-count notes Apply would raise, for the preview. Pure.
+
+    Runs the same pure apply the Apply button runs, so the preview and the
+    apply notices cannot disagree. An import Apply would refuse has none.
+    """
+    try:
+        result = apply_import(
+            bundle,
+            plan,
+            local,
+            selected=selected,
+            operator=operator,
+            apply_v4_bundle=apply_v4_bundle,
+        )
+    except EmptySnapshotWriteRefusedError:
+        return ()
+    return _double_count_notices(result.ledger)
 
 
 def _validate(result: ImportResult, local: LocalState) -> None:

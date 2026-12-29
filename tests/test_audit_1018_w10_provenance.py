@@ -51,6 +51,8 @@ def test_f21_bundle_imported_scalars_are_committed_as_backup_import(
         operator=None,
         data={"sections": {"setup_scalars": {}}},
         version="v5",
+        source=None,
+        file_instance_id=None,
     )
     monkeypatch.setattr(db, "apply_import", lambda *a, **k: result)
     monkeypatch.setattr(db, "commit_import", lambda *a, **k: None)

@@ -54,22 +54,26 @@ def bridge_env(monkeypatch: pytest.MonkeyPatch) -> dict:
     return env
 
 
-def _render(owner: str | None = None, seed: dict | None = None) -> None:
+def _render(owner: str | None = None, seed: dict | None = None, fresh: bool = False) -> None:
     import streamlit as st
 
-    from views.setup.data_bridge import _handle_personal_uploads
+    from views.setup.data_bridge import IMPORT_APPLIED_KEY, _handle_personal_uploads
 
     if owner is not None:
         st.session_state["instance_owner"] = owner
     for key, value in (seed or {}).items():
         st.session_state.setdefault(key, value)
+    if not fresh:
+        # A planner that already holds data (an import was applied); ``fresh=True``
+        # is the empty planner, whose uploads preselect "My own planner".
+        st.session_state.setdefault(IMPORT_APPLIED_KEY, True)
     _handle_personal_uploads()
 
 
-def _app(owner: str | None = "you", seed: dict | None = None):
+def _app(owner: str | None = "you", seed: dict | None = None, fresh: bool = False):
     from streamlit.testing.v1 import AppTest
 
-    at = AppTest.from_function(_render, kwargs={"owner": owner, "seed": seed})
+    at = AppTest.from_function(_render, kwargs={"owner": owner, "seed": seed, "fresh": fresh})
     at.run()
     assert not at.exception
     return at
@@ -85,6 +89,11 @@ def _upload(at, bundle: dict) -> None:
 
 def _texts(elements) -> list[str]:
     return [e.value for e in elements]
+
+
+def _widget(group, base: str):
+    """The widget whose key starts with *base*: import widgets are keyed per file and direction."""
+    return next(w for w in group if w.key and w.key.startswith(f"{base}|"))
 
 
 def _apply_button(at):
@@ -123,16 +132,24 @@ class TestPreviewCaption:
         at = _app()
         _upload(at, _two_slot_from_spouse())
         captions = _texts(at.caption)
-        expected = "This file was exported by **Spouse** and contains: Your data, Spouse's data"
+        expected = "This file was exported by **Spouse** and contains: Your data, Spouse data"
         assert any(expected in c for c in captions), captions
 
     def test_caption_does_not_depend_on_this_instance_identity(self, bridge_env: dict) -> None:
-        """The same file reads the same on either person's planner."""
-        expected = "This file was exported by **Spouse** and contains: Your data, Spouse's data"
+        """Its slots read relative to the viewer's role; an own backup is exported by "You"."""
+        expected = {
+            "you": "This file was exported by **You** and contains: Your data, Spouse data",
+            "spouse": "This file was exported by **You** and contains: Spouse data, Your data",
+            None: "This file was exported by **You** and contains: Your data, Spouse data",
+        }
         for owner in ("you", "spouse", None):
             at = _app(owner=owner)
             _upload(at, _two_slot_from_spouse())
-            assert any(expected in c for c in _texts(at.caption)), (owner, _texts(at.caption))
+            _widget(at.radio, "import_source").set_value("own").run()
+            assert any(expected[owner] in c for c in _texts(at.caption)), (
+                owner,
+                _texts(at.caption),
+            )
 
     def test_v4_caption_says_the_file_cannot_declare_a_slot(self, bridge_env: dict) -> None:
         at = _app()
@@ -193,25 +210,24 @@ class TestSlotControls:
         """
         at = _app()
         _upload(at, _two_slot_from_spouse())
-        assert at.checkbox(key="import_slot_spouse").value is True
-        assert at.checkbox(key="import_slot_you").value is False
+        assert _widget(at.checkbox, "import_slot_spouse").value is True
+        assert _widget(at.checkbox, "import_slot_you").value is False
         captions = " ".join(_texts(at.caption))
-        assert "a copy of Your data held by the exporter, not the original" in captions, captions
-        # No possessive built from the exporter label ("You's copy" read wrongly).
-        assert "'s copy" not in captions, captions
+        # The local owner's slot, in a file that carries only the exporter's copy of it.
+        assert "This is your spouse's copy of your data" in captions, captions
 
     def test_exporter_slot_gets_no_opt_in_caption(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _v5(exporter="spouse", scalars={"spouse_age": 56}))
-        assert at.checkbox(key="import_slot_spouse").value is True
+        assert _widget(at.checkbox, "import_slot_spouse").value is True
         assert not any("copy of" in c for c in _texts(at.caption)), _texts(at.caption)
 
     def test_absent_slot_gets_no_checkbox(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _v5(exporter="spouse", scalars={"spouse_age": 56}))
-        keys = {c.key for c in at.checkbox}
-        assert "import_slot_spouse" in keys
-        assert "import_slot_you" not in keys
+        bases = {c.key.split("|")[0] for c in at.checkbox if c.key}
+        assert "import_slot_spouse" in bases
+        assert "import_slot_you" not in bases
 
     def test_new_file_over_old_resets_slot_defaults(self, bridge_env: dict) -> None:
         """audit-1008 F-33: dropping a second file onto the uploader must not
@@ -219,12 +235,14 @@ class TestSlotControls:
         ``value=``, so the stash has to clear them when the upload changes."""
         at = _app(seed={"your_age": 61, "spouse_age": 50})
         _upload(at, _v5(exporter="you", scalars={"your_age": 60, "spouse_age": 40}))
-        assert at.checkbox(key="import_slot_you").value is True
-        assert at.checkbox(key="import_slot_spouse").value is False
+        # A restore of one's own file; the default for an unidentified file is mirroring.
+        _widget(at.radio, "import_source").set_value("own").run()
+        assert _widget(at.checkbox, "import_slot_you").value is True
+        assert _widget(at.checkbox, "import_slot_spouse").value is False
 
         _upload(at, _two_slot_from_spouse())
-        assert at.checkbox(key="import_slot_spouse").value is True
-        assert at.checkbox(key="import_slot_you").value is False
+        assert _widget(at.checkbox, "import_slot_spouse").value is True
+        assert _widget(at.checkbox, "import_slot_you").value is False
 
         _click_apply(at)
         pending = at.session_state["_pending_defaults"]
@@ -235,27 +253,27 @@ class TestSlotControls:
         """The reset fires only on a NEW upload, never on an ordinary rerun."""
         at = _app()
         _upload(at, _two_slot_from_spouse())
-        at.checkbox(key="import_slot_you").check().run()
+        _widget(at.checkbox, "import_slot_you").check().run()
         at.run()
-        assert at.checkbox(key="import_slot_you").value is True
+        assert _widget(at.checkbox, "import_slot_you").value is True
 
     def test_v4_picker_defaults_to_spouse(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _v4())
-        picker = at.radio(key="import_v4_slot")
+        picker = _widget(at.radio, "import_v4_slot")
         assert picker.value == "spouse"
         assert picker.index == 0
 
     def test_v4_picker_offers_restoring_own_backup(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _v4())
-        options = at.radio(key="import_v4_slot").options
+        options = _widget(at.radio, "import_v4_slot").options
         assert options == ["Spouse's slot", "Your slot — restore my own backup"]
 
     def test_v4_picker_absent_for_v5(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _two_slot_from_spouse())
-        assert not any(r.key == "import_v4_slot" for r in at.radio)
+        assert not any((r.key or "").startswith("import_v4_slot") for r in at.radio)
 
     def test_no_pc_role_widget(self, bridge_env: dict) -> None:
         at = _app()
@@ -285,7 +303,7 @@ class TestApplyHonoursThePreview:
     def test_deselect_you_slot_applies_spouse_only(self, bridge_env: dict) -> None:
         at = _app(seed={"your_age": 61, "spouse_age": 50})
         _upload(at, _two_slot_from_spouse())
-        at.checkbox(key="import_slot_you").uncheck().run()
+        _widget(at.checkbox, "import_slot_you").uncheck().run()
         _click_apply(at)
 
         pending = at.session_state["_pending_defaults"]
@@ -310,7 +328,7 @@ class TestApplyHonoursThePreview:
         """Opting in to the other slot restores both people in one pass."""
         at = _app(seed={"your_age": 61, "spouse_age": 50})
         _upload(at, _two_slot_from_spouse())
-        at.checkbox(key="import_slot_you").check().run()
+        _widget(at.checkbox, "import_slot_you").check().run()
         _click_apply(at)
 
         pending = at.session_state["_pending_defaults"]
@@ -322,8 +340,8 @@ class TestApplyHonoursThePreview:
     def test_nothing_selected_disables_apply(self, bridge_env: dict) -> None:
         at = _app()
         _upload(at, _two_slot_from_spouse())
-        at.checkbox(key="import_slot_you").uncheck().run()
-        at.checkbox(key="import_slot_spouse").uncheck().run()
+        _widget(at.checkbox, "import_slot_you").uncheck().run()
+        _widget(at.checkbox, "import_slot_spouse").uncheck().run()
         assert _apply_button(at).disabled is True
         assert any("Select at least one slot" in c for c in _texts(at.caption))
 
@@ -337,7 +355,7 @@ class TestApplyHonoursThePreview:
 
         # Re-uploading an OLDER copy of the same person is now flagged.
         _upload(at, _two_slot_from_spouse(now="2026-09-01T10:00:00"))
-        assert any("Spouse's data" in w and "older" in w for w in _texts(at.warning))
+        assert any("Spouse data" in w and "older" in w for w in _texts(at.warning))
 
 
 class TestRefusals:

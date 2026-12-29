@@ -232,6 +232,11 @@ def _apply_portfolio_snapshot(incoming: object, *, as_spouse: bool) -> None:
 # key), so they can never be named in a static clear list.
 # See :func:`_clear_personal_session_state`.
 _PERSONAL_KEY_PREFIXES = (
+    # Import preview widgets, keyed per file and direction (views/setup/data_bridge.py).
+    "import_slot_",
+    "import_source|",
+    "import_v4_slot|",
+    "remember_planner|",
     # Conversion Planner per-year conversion / QCD widgets (views/conversion_state.py clear_conversion_widgets).
     "yc_",
     "sc_",
@@ -412,7 +417,6 @@ def _clear_session_for_reseed() -> None:
         "_bundle_import_notices",
         "import_slot_you",
         "import_slot_spouse",
-        "import_v4_slot",
         # Per-slot capture times (plan R12). The persisted copy lives in
         # .user_defaults.json, which demo mode hides from the loader.
         "_slot_captured_at",
