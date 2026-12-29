@@ -132,8 +132,8 @@ class TestExportCarriesPlannerAData:
         slot = _export_from_a()["slots"]["you"]["ytd"]
         assert slot["values"].get("ordinary_dividends_ytd") is None
 
-    def test_hand_typed_bucket_value_exports_in_the_exporters_slot(self) -> None:
-        """A bucket value still equal to its household mark was typed by hand: it travels."""
+    def test_marked_household_bucket_value_does_not_travel(self) -> None:
+        """Codex 3/4: a hand-marked household bucket value stays local, as on development."""
         ytd = YTDSnapshot(by_owner={"you": {"wages_ytd": 1.0}}, household_bucket={})
         ytd = ytd.with_manual_values(
             owner="you",
@@ -143,26 +143,9 @@ class TestExportCarriesPlannerAData:
             operator="you",
         )
         slot = _export_from_a(ytd)["slots"]["you"]["ytd"]
-        assert slot["values"]["ordinary_dividends_ytd"] == BUCKET_ORDINARY_DIVS
-        assert slot["values"]["interest_ytd"] == 700.0
-        assert set(slot["manual"]) == {"ordinary_dividends_ytd", "interest_ytd"}
-
-    def test_hand_typed_bucket_value_lands_in_the_receivers_spouse_fields(
-        self, bridge_env: dict
-    ) -> None:
-        ytd = YTDSnapshot(by_owner={"you": {"wages_ytd": 1.0}}, household_bucket={})
-        ytd = ytd.with_manual_values(
-            owner="you",
-            owned={},
-            household={"ordinary_dividends_ytd": BUCKET_ORDINARY_DIVS},
-            as_of="2026-11-30",
-            operator="you",
-        )
-        at, *_ = _import_into_fresh_b(bridge_env, operator="you", source="spouse", a_ytd=ytd)
-        snap = at.session_state["ytd_snapshot"]
-        assert snap.owner_value("spouse", "ordinary_dividends_ytd") == BUCKET_ORDINARY_DIVS
-        assert snap.owner_value("you", "ordinary_dividends_ytd") == 0.0
-        assert snap.household_value("ordinary_dividends_ytd") == 0.0
+        assert "ordinary_dividends_ytd" not in slot["values"]
+        assert "interest_ytd" not in slot["values"]
+        assert not slot.get("manual")
 
 
 # --- the likely production shape: A's YTD came from PDFs/sync (household bucket only) ----
@@ -460,44 +443,99 @@ class TestHouseholdWhoseNumbers:
         radio = next(r for r in at.radio if r.label == "Whose numbers?")
         assert list(radio.options) == ["You", "Spouse", "Household"]
 
-    def test_saving_under_household_writes_only_the_manual_part(self, monkeypatch) -> None:
-        ledger = _statement_ledger("you")
-        ytd = _statement_derived_ytd(ledger)
-        at = _manual_entry_app(ytd, ledger, monkeypatch)
-        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
-        box = next(n for n in at.number_input if n.label == "Long-Term Capital Gains YTD")
-        assert box.value == 0  # the statement's $5,000 is "you", not in the Household box
-        box.set_value(700).run()
-        next(b for b in at.button if b.key == "ytd_manual_save").click().run()
-        assert not at.exception
-        saved = at.session_state["ytd_snapshot"]
-        assert saved.household_value("ltcg_ytd") == 5_700.0  # statement 5,000 + typed 700
-        assert saved.ltcg_ytd == 5_700.0
-        assert saved.owner_value("you", "ltcg_ytd") == 0.0
-        assert saved.owner_value("spouse", "ltcg_ytd") == 0.0
-        assert "household.ltcg_ytd" in saved.manual_marks
-        again = next(n for n in at.number_input if n.label == "Long-Term Capital Gains YTD")
-        assert again.value == 700  # the box still shows only the hand-entered part
-
-    def test_statement_amounts_are_read_only_captions(self, monkeypatch) -> None:
+    def test_household_view_has_no_inputs_and_no_save(self, monkeypatch) -> None:
+        """Codex 1, 2, 6, 7, 9: nothing is editable under Household, so nothing can be saved."""
         ledger = _statement_ledger("household")
         ytd = _statement_derived_ytd(ledger)
         at = _manual_entry_app(ytd, ledger, monkeypatch)
         next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
-        assert "From statements: \\$5,000" in [c.value for c in at.caption]
-        box = next(n for n in at.number_input if n.label == "Long-Term Capital Gains YTD")
-        assert box.value == 0
-        assert not any(n.label == "Wages YTD" for n in at.number_input)
+        assert not at.exception
+        # The event log's own "add" form is a separate feature; the YTD fields are inert.
+        assert not [n for n in at.number_input if (n.key or "").startswith("ytd_w_")]
+        assert not [t for t in at.text_input if (t.key or "").startswith("ytd_manual_note_")]
+        assert not [d for d in at.date_input if (d.key or "").startswith("ytd_manual_as_of_")]
+        assert not any(b.key in ("ytd_manual_save", "ytd_manual_discard") for b in at.button)
+        rows = at.dataframe[0].value
+        ltcg = rows[rows["Field"] == "Long-term capital gains"].iloc[0]
+        assert ltcg["Joint statements"] == "$5,000"
+        assert ltcg["Household"] == "$5,000"
+        assert ltcg["Entered by hand"] == "$0"
+        assert at.session_state["ytd_snapshot"].household_value("ltcg_ytd") == 5_000.0
 
-    def test_exporter_sends_only_the_hand_typed_part_of_a_marked_bucket(self) -> None:
-        """A bucket value holding statement rows plus a typed part: only the typed part travels."""
-        ledger = _statement_ledger("you")
+    def test_household_view_shows_the_hand_entered_part(self, monkeypatch) -> None:
+        ledger = _statement_ledger("household")
+        ytd = _statement_derived_ytd(ledger)
+        ytd.set_household("ltcg_ytd", 5_700.0)
+        at = _manual_entry_app(ytd, ledger, monkeypatch)
+        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
+        rows = at.dataframe[0].value
+        ltcg = rows[rows["Field"] == "Long-term capital gains"].iloc[0]
+        assert ltcg["Entered by hand"] == "$700"
+        assert ltcg["Household"] == "$5,700"
+
+
+class TestPersonSaveNeverClearsStatementAmounts:
+    """Codex 5: the manual-household move-out must not clear a statement-fed bucket."""
+
+    def _marked_bucket(self) -> tuple[YTDSnapshot, dict]:
+        ledger = _statement_ledger("you")  # interest 1,500 from statements
         ytd = _statement_derived_ytd(ledger).attribute_unowned("you")
         ytd = ytd.with_manual_values(
-            owner="you", owned={}, household={"ltcg_ytd": 5_700.0}, as_of="2026-11-30"
+            owner="you", owned={}, household={"interest_ytd": 2_000.0}, as_of="2026-11-30"
+        )  # bucket 2,000 = statement 1,500 + 500 marked manual
+        return ytd, ledger
+
+    def test_you_save_equal_to_the_bucket_keeps_the_statement_amount(self) -> None:
+        from engine.pdf_ledger import statement_amounts_by_owner
+        from views.ytd_drafts import commit_drafts
+
+        ytd, ledger = self._marked_bucket()
+        fed = {f for f, p in statement_amounts_by_owner(ledger, ytd).items() if any(p.values())}
+        assert "interest_ytd" in fed
+        drafts = {"you.interest_ytd": {"value": 2_000.0, "base": 0.0}}
+        out = commit_drafts(
+            ytd, drafts, {}, current_owner="you", today="2026-12-01", statement_fields=fed
         )
-        slot = _export_from_a(ytd, ledger)["slots"]["you"]["ytd"]
-        assert slot["values"]["ltcg_ytd"] == 700.0
+        assert out.household_value("interest_ytd") == 2_000.0
+        assert "household.interest_ytd" in out.manual_marks
+        assert out.owner_value("you", "interest_ytd") == 2_000.0
+
+    def test_without_a_statement_the_duplicate_entry_still_moves(self) -> None:
+        from views.ytd_drafts import commit_drafts
+
+        ytd = YTDSnapshot(by_owner={"you": {}}).with_manual_values(
+            owner="you", owned={}, household={"interest_ytd": 500.0}, as_of="2026-11-30"
+        )
+        drafts = {"you.interest_ytd": {"value": 500.0, "base": 0.0}}
+        out = commit_drafts(ytd, drafts, {}, current_owner="you", today="2026-12-01")
+        assert out.household_value("interest_ytd") == 0.0
+        assert out.owner_value("you", "interest_ytd") == 500.0
+
+
+class TestMalformedLedgerRecords:
+    """Codex 8: null or malformed nested ledger records are skipped, never a crash."""
+
+    def _ledger(self) -> dict:
+        return {
+            "brokerage": {"you": {"BAD": None, "ACCT-0001": dict(_BROKERAGE_ROW), "ODD": 5}},
+            "koinly": {"you": None, "spouse": {"2026": None}},
+        }
+
+    def test_statement_amounts_skip_null_records(self) -> None:
+        from engine.pdf_ledger import statement_amounts_by_owner
+
+        ytd = YTDSnapshot(interest_ytd=1_500.0)
+        amounts = statement_amounts_by_owner(self._ledger(), ytd)
+        assert amounts["interest_ytd"] == {"you": 1_500.0}
+
+    def test_malformed_sections_do_not_crash(self) -> None:
+        from engine.pdf_ledger import statement_amounts_by_owner
+
+        assert statement_amounts_by_owner({"brokerage": None, "koinly": []}, YTDSnapshot()) == {}
+
+    def test_manual_entry_renders_with_a_null_account_record(self, monkeypatch) -> None:
+        at = _manual_entry_app(YTDSnapshot(interest_ytd=1_500.0), self._ledger(), monkeypatch)
+        assert "From statements: \\$1,500" in [c.value for c in at.caption]
 
 
 # --- step 2/3: import into a fresh B, then read what the form shows ----------

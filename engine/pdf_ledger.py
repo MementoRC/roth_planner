@@ -598,6 +598,30 @@ def _owner_ledger(ledger: PdfLedger, owner: str) -> PdfLedger:
     return {s: {owner: ledger[s][owner]} for s in _SECTIONS if owner in ledger.get(s, {})}
 
 
+def _well_formed(ledger: Any) -> PdfLedger:
+    """*ledger* without null or malformed nested records (display path only).
+
+    Sections and owner entries that are not mappings, and brokerage account
+    records that are not mappings, are skipped rather than crashing the form.
+    """
+    out: PdfLedger = {}
+    if not isinstance(ledger, dict):
+        return out
+    for section in _SECTIONS:
+        entries = ledger.get(section)
+        if not isinstance(entries, dict):
+            continue
+        clean: dict[str, Any] = {}
+        for owner, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            if section == "brokerage":
+                entry = {a: r for a, r in entry.items() if isinstance(r, dict)}
+            clean[owner] = entry
+        out[section] = clean
+    return out
+
+
 def statement_amounts_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
     """Per YTD field, the statement-derived amount by ledger owner (display only).
 
@@ -613,6 +637,7 @@ def statement_amounts_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str,
     """
     tax_year = ytd.tax_year
     raw: dict[str, dict[str, float]] = {}
+    ledger = _well_formed(ledger)
     owners = {o for s in _SECTIONS for o in ledger.get(s, {})}
     for owner in sorted(owners):
         part = _owner_ledger(ledger, owner)

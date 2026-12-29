@@ -10,7 +10,7 @@ Key distinction: LTCG affects MAGI (IRMAA/NIIT) but NOT ordinary bracket room.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
@@ -605,11 +605,14 @@ class YTDSnapshot:
         as_of: str,
         note: str = "",
         operator: str = "you",
+        statement_fields: Collection[str] = (),
     ) -> YTDSnapshot:
         """Return a copy with hand-entered values written and marked (redesign PR 1b).
 
         A manual household bucket value moves out only on a save for *operator*
-        (the local planner owner: old household entries were theirs).
+        (the local planner owner: old household entries were theirs), and never
+        for a field in *statement_fields* (a statement/ledger amount feeds its
+        bucket value, so clearing the bucket would drop that amount).
 
         Only values that differ from what is stored are written and marked.
         *owned* (any PERSON_YTD_FIELDS) lands in *owner*'s slot exactly as
@@ -642,7 +645,7 @@ class YTDSnapshot:
                 out.manual_marks[manual_key(f, owner)] = ManualMark(
                     out.owner_value(owner, f), as_of, note
                 )
-                if owner == operator:
+                if owner == operator and f not in statement_fields:
                     out._move_out_manual_household(f, float(v))
         return out
 

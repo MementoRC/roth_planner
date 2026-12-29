@@ -6,17 +6,15 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
 from config.scalar_registry import SCALAR_REGISTRY, joint_keys
-from engine.pdf_ledger import extract_owner, replace_owner, statement_amounts_by_owner
+from engine.pdf_ledger import extract_owner, replace_owner
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.shapes import AccountSummary, EquityGrant, account_summary_from_dict
 from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
 from models.legacy_keys import migrate_legacy_keys
 from models.ytd_income import (
-    HOUSEHOLD,
     PERSON_YTD_FIELDS,
     IncomeEvent,
     ManualMark,
-    manual_key,
     manual_mark_from_dict,
     split_manual_key,
 )
@@ -281,47 +279,12 @@ def _normalise_overrides(overrides) -> dict:
     return out
 
 
-def _with_hand_typed_bucket_in_exporter_slot(ytd, exporter: str, ledger):
-    """A copy where bucket values typed by hand are the exporter's own figures.
-
-    Before per-person fields existed, a hand-typed figure went to the household
-    bucket, which never travels. A bucket value that still equals its
-    ``household.<field>`` mark has no statement/sync source (the ledger carries
-    those), so it is added to the exporter's slot. Statement-derived bucket
-    values are left out: the ledger rows already carry them.
-    """
-    statements = statement_amounts_by_owner(ledger or {}, ytd)
-    promote: dict[str, tuple[float, ManualMark]] = {}
-    for key, mark in ytd.manual_marks.items():
-        owner, field_name = split_manual_key(key)
-        bucket = ytd.household_value(field_name) if owner == HOUSEHOLD else 0.0
-        if owner != HOUSEHOLD or abs(bucket - mark.value) >= 0.005:
-            continue
-        # The mark covers the whole bucket value; the ledger rows inside it travel
-        # with the ledger, so only the hand-typed remainder is exported here.
-        manual_part = bucket - sum(statements.get(field_name, {}).values())
-        if abs(manual_part) >= 0.005:
-            promote[field_name] = (manual_part, mark)
-    if not promote:
-        return ytd
-    slot = dict(ytd.by_owner.get(exporter, {}))
-    for field_name, (manual_part, _mark) in promote.items():
-        slot[field_name] = slot.get(field_name, 0.0) + manual_part
-    out = ytd.replace_owner_values(exporter, slot)
-    for field_name, (manual_part, mark) in promote.items():
-        out.manual_marks.setdefault(
-            manual_key(field_name, exporter), ManualMark(manual_part, mark.as_of, mark.note)
-        )
-    return out
-
-
 def _slot_ytd(ytd, slot: str) -> dict | None:
     """The v5 slot ``ytd`` payload for *slot*, from an ATTRIBUTED snapshot."""
     if ytd is None:
         return None
     payload: dict = {
-        # Per-person fields only. The household bucket does not travel, except
-        # hand-typed values, which build_bundle_v5 moved into the exporter's slot.
+        # Per-person fields only. The household bucket does not travel.
         "values": {f: v for f, v in ytd.by_owner.get(slot, {}).items() if f in PERSON_YTD_FIELDS},
         "ira_conversions": float(getattr(ytd, _CONVERSION_FIELD[slot])),
         "income_events": [asdict(e) for e in ytd.income_events if e.owner == slot],
@@ -399,8 +362,6 @@ def build_bundle_v5(
     captured = dict(slot_captured_at or {})
     if ytd is not None and not ytd.by_owner:
         ytd = ytd.attribute_unowned(exporter)
-    if ytd is not None:
-        ytd = _with_hand_typed_bucket_in_exporter_slot(ytd, exporter, ledger)
 
     slots: dict[str, dict] = {}
     for slot in SLOT_NAMES:
