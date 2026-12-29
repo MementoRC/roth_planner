@@ -325,7 +325,7 @@ def _slot_ytd_after(
         values["federal_withholding_ytd"] = _pre_1b_withholding_base(base, slot, payload)
     out = base.replace_owner_values(slot, values)
     out = replace(out, ubs_withholding_by_owner=components)
-    kept = set(out.settle_manual_marks(as_of=as_of))
+    kept = set(out.settle_manual_marks(as_of=as_of, owner=slot))
     cutoff = as_of or date.today().isoformat()
     for name, mark in payload.manual.items():
         key = manual_key(name, slot)

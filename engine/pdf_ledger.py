@@ -32,7 +32,7 @@ from engine.brokerage_statement_pdf import (
 from engine.koinly_report_pdf import KoinlyReport
 from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import PDF_LEDGER
-from models.ytd_income import YTDSnapshot, iso_day
+from models.ytd_income import HOUSEHOLD, YTDSnapshot, iso_day
 
 # Ledger shape:
 # {
@@ -528,11 +528,13 @@ def apply_koinly_totals(ytd: YTDSnapshot, ledger: PdfLedger) -> tuple[str, ...]:
     Returns the hand-entered keys kept because they are newer than the reports.
     """
     totals = derive_koinly_totals(ledger, tax_year=ytd.tax_year)
-    ytd.crypto_stcg_ytd = totals["stcg"]
-    ytd.crypto_ltcg_ytd = totals["ltcg"]
-    ytd.crypto_income_ytd = totals["income"]
-    ytd.crypto_interest_ytd = derive_koinly_interest(ledger, tax_year=ytd.tax_year)
-    return ytd.settle_manual_marks(as_of=latest_koinly_capture(ledger, tax_year=ytd.tax_year))
+    ytd.set_household("crypto_stcg_ytd", totals["stcg"])
+    ytd.set_household("crypto_ltcg_ytd", totals["ltcg"])
+    ytd.set_household("crypto_income_ytd", totals["income"])
+    ytd.set_household("crypto_interest_ytd", derive_koinly_interest(ledger, tax_year=ytd.tax_year))
+    return ytd.settle_manual_marks(
+        as_of=latest_koinly_capture(ledger, tax_year=ytd.tax_year), owner=HOUSEHOLD
+    )
 
 
 def derive_brokerage_totals(ledger: PdfLedger, tax_year: int | None = None) -> dict[str, float]:

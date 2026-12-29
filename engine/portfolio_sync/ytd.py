@@ -91,13 +91,14 @@ def apply_brokerage_totals(ytd: YTDSnapshot, totals: dict[str, float]) -> YTDSna
     NOTE: editing qualified_dividends_ytd afterwards does NOT retroactively
     re-split an already-applied total; re-scan or re-derive to refresh it.
     """
-    ytd.interest_ytd = totals["interest_ytd"]
-    ytd.tax_exempt_interest_ytd = totals["tax_exempt_interest_ytd"]
-    ytd.ordinary_dividends_ytd = max(
-        0.0, totals["ordinary_dividends_ytd"] - ytd.qualified_dividends_ytd
+    ytd.set_household("interest_ytd", totals["interest_ytd"])
+    ytd.set_household("tax_exempt_interest_ytd", totals["tax_exempt_interest_ytd"])
+    ytd.set_household(
+        "ordinary_dividends_ytd",
+        max(0.0, totals["ordinary_dividends_ytd"] - ytd.qualified_dividends_ytd),
     )
-    ytd.stcg_ytd = totals["stcg_ytd"]
-    ytd.ltcg_ytd = totals["ltcg_ytd"]
+    ytd.set_household("stcg_ytd", totals["stcg_ytd"])
+    ytd.set_household("ltcg_ytd", totals["ltcg_ytd"])
     return ytd
 
 

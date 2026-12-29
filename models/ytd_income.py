@@ -421,6 +421,9 @@ class YTDSnapshot:
     def __setattr__(self, name: str, value: Any) -> None:
         # Non-manual writers assign e.g. ``ytd.ltcg_ytd = total``. On an
         # attributed snapshot that value is the HOUSEHOLD part, not the total.
+        # WARNING: this silent routing is kept for back compat only. New code
+        # must call set_household(); a plain assignment of a person's total
+        # here would land in the bucket and be double counted.
         if name in _BUCKET_FIELD_SET and self.__dict__.get("household_bucket") is not None:
             assert self.household_bucket is not None
             self.household_bucket = {**self.household_bucket, name: float(value)}
@@ -635,7 +638,40 @@ class YTDSnapshot:
                 out.manual_marks[manual_key(f, owner)] = ManualMark(
                     out.owner_value(owner, f), as_of, note
                 )
+                out._move_out_manual_household(f, float(v))
         return out
+
+    def _move_out_manual_household(self, field_name: str, person_value: float) -> None:
+        """Zero a manual-origin household bucket value a person now owns (no double count).
+
+        Only a bucket value that still equals its household mark (hand-entered)
+        AND equals the value just saved for the person (the same figure entered
+        twice) moves; an unmarked or differing one (PDF/sync origin, or a
+        different figure that is meant to add) is left alone.
+        The caller finds the moved fields by the household mark that vanished.
+        """
+        if field_name not in _BUCKET_FIELD_SET or self.household_bucket is None:
+            return
+        key = manual_key(field_name)
+        mark = self.manual_marks.get(key)
+        bucket_value = self.household_bucket.get(field_name, 0.0)
+        if mark is None or bucket_value == 0.0 or abs(bucket_value - mark.value) >= _SAME_VALUE:
+            return
+        if abs(bucket_value - person_value) >= _SAME_VALUE:
+            return
+        self.set_household(field_name, 0.0)
+        del self.manual_marks[key]
+
+    def set_household(self, field_name: str, value: float) -> None:
+        """IN PLACE: write the household part of a MANUAL_HOUSEHOLD_FIELDS value.
+
+        On an unattributed snapshot this is the plain attribute; on an
+        attributed one it is the household bucket (the total stays
+        you + spouse + bucket). Prefer this over plain assignment.
+        """
+        if field_name not in _BUCKET_FIELD_SET:
+            raise ValueError(f"{field_name!r} has no household bucket")
+        setattr(self, field_name, float(value))
 
     def manual_value(self, key: str) -> float:
         """The live value a manual_key() refers to (the BASE for withholding)."""
@@ -647,11 +683,13 @@ class YTDSnapshot:
     def _write_manual_value(self, key: str, value: float) -> None:
         owner, field_name = split_manual_key(key)
         if owner == HOUSEHOLD:
-            setattr(self, field_name, value)
+            self.set_household(field_name, value)
         else:
             self.set_owned(owner, **{field_name: value})
 
-    def settle_manual_marks(self, *, as_of: str | None) -> tuple[str, ...]:
+    def settle_manual_marks(
+        self, *, as_of: str | None, owner: str | None = None
+    ) -> tuple[str, ...]:
         """Reconcile hand-entered values with what an import just wrote. IN PLACE.
 
         Call right after an import writer, with the date the imported data is
@@ -660,13 +698,15 @@ class YTDSnapshot:
         is restored and keeps its mark; otherwise the import supersedes it and
         the mark is dropped. An undated import (None/"") supersedes, which is
         the pre-PR-1b behaviour; so does an unparsable date. Returns the keys
-        restored.
+        restored. With *owner*, only marks in that slot are reconciled.
         """
         cutoff = iso_day(as_of)
         kept: dict[str, ManualMark] = {}
         restored: list[str] = []
         for key, mark in self.manual_marks.items():
-            if abs(self.manual_value(key) - mark.value) < _SAME_VALUE:
+            if (owner is not None and split_manual_key(key)[0] != owner) or (
+                abs(self.manual_value(key) - mark.value) < _SAME_VALUE
+            ):
                 kept[key] = mark
             elif cutoff and mark.as_of > cutoff:
                 self._write_manual_value(key, mark.value)

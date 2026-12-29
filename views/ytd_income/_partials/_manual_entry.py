@@ -23,6 +23,7 @@ from views.ytd_drafts import (
     OWNER_LABELS,
     commit_drafts,
     describe_keys,
+    moved_household_notes,
     put_draft,
     reconcile_drafts,
     shown,
@@ -34,6 +35,7 @@ OWNER_WIDGET_KEY = "ytd_manual_owner"
 OWNER_CHOICE_KEY = "ytd_manual_owner_choice"
 _SAVED_FLASH_KEY = "_ytd_manual_saved"
 _STALE_FLASH_KEY = "_ytd_manual_stale"
+_MOVED_FLASH_KEY = "_ytd_manual_moved"
 # Per-person fields this form edits: every one is saved to the selected person.
 # nqo_exercise_ytd is per-person too but is deliberately import-only (it is
 # already inside W-2 wages).
@@ -124,14 +126,18 @@ def _save(owner: str) -> None:
         _on_meta_edit(owner)
     ytd = _saved_snapshot()
     live, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
+    moved: list[str] = []
     if live:
-        st.session_state["ytd_snapshot"] = commit_drafts(
+        committed = commit_drafts(
             ytd,
             live,
             st.session_state.get(DRAFT_META_KEY) or {},
             current_owner=owner,
             today=date.today().isoformat(),
         ).with_snapshot_date()
+        st.session_state["ytd_snapshot"] = committed
+        moved = moved_household_notes(ytd, committed, live)
+    st.session_state[_MOVED_FLASH_KEY] = moved
     st.session_state.pop(DRAFT_KEY, None)
     st.session_state.pop(DRAFT_META_KEY, None)
     st.session_state[_SAVED_FLASH_KEY] = True
@@ -241,6 +247,9 @@ def _mark_rows(ytd: YTDSnapshot) -> list[dict[str, str]]:
 def _render_draft_status(drafts: dict, stale: list[str]) -> None:
     if st.session_state.pop(_SAVED_FLASH_KEY, False) is True:
         st.success("Saved.")
+    moved_notes = st.session_state.pop(_MOVED_FLASH_KEY, None)
+    for note in moved_notes if isinstance(moved_notes, list) else []:
+        st.info(note)
     flashed = st.session_state.pop(_STALE_FLASH_KEY, None)
     stale = stale + (flashed if isinstance(flashed, list) else [])
     if stale:

@@ -123,6 +123,29 @@ def reconcile_drafts(
     return live, stale
 
 
+def moved_household_notes(
+    before: YTDSnapshot, after: YTDSnapshot, drafts: Mapping[str, Any]
+) -> list[str]:
+    """One note per household entry a person's save moved out of the household bucket.
+
+    A moved entry is a ``household.<field>`` mark present in *before* and gone
+    from *after* (the model drops it only when it moves the value).
+    """
+    notes: list[str] = []
+    for key in before.manual_marks:
+        parsed = _parse(key)
+        if parsed is None or parsed[0] != HOUSEHOLD or key in after.manual_marks:
+            continue
+        for owner in YTD_OWNERS:
+            if (owner, parsed[1]) in {p for p in map(_parse, drafts) if p is not None}:
+                notes.append(
+                    f"Moved your earlier household entry for {FIELD_LABELS[parsed[1]]} "
+                    f"into {OWNER_LABELS[owner]}"
+                )
+                break
+    return notes
+
+
 def has_unsaved(drafts: Mapping[str, Any] | None, ytd: YTDSnapshot | None) -> bool:
     """True when at least one draft would change a saved value."""
     return bool(reconcile_drafts(drafts, ytd)[0])

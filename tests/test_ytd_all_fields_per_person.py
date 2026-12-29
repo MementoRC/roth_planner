@@ -245,6 +245,134 @@ def test_older_bundle_without_the_new_fields_imports_and_keeps_local_values() ->
     assert any("ltcg_ytd" in n and "kept" in n for n in result.notices)
 
 
+def _household_entry(field: str, value: float) -> YTDSnapshot:
+    """An attributed snapshot whose household bucket holds a hand-entered *value*."""
+    return (
+        YTDSnapshot()
+        .attribute_unowned("you")
+        .with_manual_values(owner="you", owned={}, household={field: value}, as_of=AS_OF)
+    )
+
+
+def test_person_save_moves_a_manual_household_entry_out_of_the_bucket() -> None:
+    base = _household_entry("interest_ytd", 500.0)
+    assert base.interest_ytd == 500.0
+    out = base.with_manual_values(
+        owner="you", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
+    )
+    assert out.interest_ytd == 500.0  # not 1000
+    assert out.household_value("interest_ytd") == 0.0
+    assert "household.interest_ytd" not in out.manual_marks
+    assert "you.interest_ytd" in out.manual_marks
+
+
+def test_person_save_adds_to_a_pdf_origin_household_bucket() -> None:
+    base = YTDSnapshot().attribute_unowned("you")
+    base.set_household("interest_ytd", 500.0)  # statement import: no mark
+    out = base.with_manual_values(
+        owner="you", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
+    )
+    assert out.interest_ytd == 1_000.0
+    assert out.household_value("interest_ytd") == 500.0
+
+
+def test_person_save_of_a_different_figure_keeps_the_manual_household_entry() -> None:
+    out = _household_entry("interest_ytd", 500.0).with_manual_values(
+        owner="you", owned={"interest_ytd": 50.0}, household={}, as_of=AS_OF
+    )
+    assert out.interest_ytd == 550.0
+    assert "household.interest_ytd" in out.manual_marks
+
+
+def test_person_save_leaves_a_bucket_that_no_longer_matches_its_mark() -> None:
+    base = _household_entry("interest_ytd", 500.0)
+    base.set_household("interest_ytd", 800.0)  # a statement overwrote the hand entry
+    out = base.with_manual_values(
+        owner="spouse", owned={"interest_ytd": 50.0}, household={}, as_of=AS_OF
+    )
+    assert out.household_value("interest_ytd") == 800.0
+    assert out.interest_ytd == 850.0
+
+
+def test_moved_household_entry_is_reported_for_the_save_message() -> None:
+    from views.ytd_drafts import moved_household_notes
+
+    before = _household_entry("interest_ytd", 500.0)
+    after = before.with_manual_values(
+        owner="spouse", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
+    )
+    drafts = {manual_key("interest_ytd", "spouse"): {"value": 500.0, "base": 0.0}}
+    assert moved_household_notes(before, after, drafts) == [
+        "Moved your earlier household entry for Interest into Spouse"
+    ]
+    assert moved_household_notes(after, after, drafts) == []
+
+
+def test_owner_scoped_settling_leaves_other_slots_marks_alone() -> None:
+    from models.ytd_income import ManualMark
+
+    ytd = YTDSnapshot().attribute_unowned("you")
+    ytd.set_owned("you", wages_ytd=999.0)
+    ytd.manual_marks["you.wages_ytd"] = ManualMark(100.0, AS_OF)
+    ytd.manual_marks["household.interest_ytd"] = ManualMark(7.0, AS_OF)
+    ytd.manual_marks["spouse.wages_ytd"] = ManualMark(5.0, AS_OF)
+    assert ytd.settle_manual_marks(as_of="2026-01-01", owner="spouse") == ("spouse.wages_ytd",)
+    assert ytd.owner_value("you", "wages_ytd") == 999.0
+    assert ytd.household_value("interest_ytd") == 0.0
+    assert set(ytd.manual_marks) == {"you.wages_ytd", "household.interest_ytd", "spouse.wages_ytd"}
+    # The household scope drops (import newer) only household marks.
+    assert ytd.settle_manual_marks(as_of="2026-12-31", owner="household") == ()
+    assert set(ytd.manual_marks) == {"you.wages_ytd", "spouse.wages_ytd"}
+
+
+def test_mirrored_spouse_import_keeps_the_owners_and_household_marks() -> None:
+    from models.ytd_income import ManualMark
+
+    local = _owner_local()
+    local.ytd.manual_marks["you.wages_ytd"] = ManualMark(5.0, AS_OF)
+    local.ytd.manual_marks["household.interest_ytd"] = ManualMark(7.0, AS_OF)
+    result = _import(_exporter_bundle(), local)
+    assert result.ytd.owner_value("you", "wages_ytd") == 900.0
+    assert result.ytd.household_value("interest_ytd") == 70.0
+    assert "you.wages_ytd" in result.ytd.manual_marks
+    assert "household.interest_ytd" in result.ytd.manual_marks
+
+
+def test_slot_only_import_does_not_rederive_the_household_bucket() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import views.setup.data_bridge as data_bridge_mod
+
+    ytd = YTDSnapshot(tax_year=2026).attribute_unowned("you")
+    ytd.set_household("interest_ytd", 500.0)
+    ytd.set_household("crypto_income_ytd", 40.0)
+    mock_st = MagicMock()
+    mock_st.session_state = {"ytd_snapshot": ytd}
+    ledger = {"koinly": {}, "brokerage": {}}
+    result = SimpleNamespace(ytd=None, ledger=ledger)
+    ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
+    with (
+        patch.object(data_bridge_mod, "st", mock_st),
+        patch.object(data_bridge_mod, "save_ytd_snapshot"),
+    ):
+        assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
+    assert ytd.household_value("interest_ytd") == 500.0
+    assert ytd.household_value("crypto_income_ytd") == 40.0
+
+
+def test_set_household_writes_only_the_bucket() -> None:
+    attributed = YTDSnapshot().attribute_unowned("you")
+    attributed.set_owned("you", interest_ytd=3.0)
+    attributed.set_household("interest_ytd", 10.0)
+    assert (attributed.household_value("interest_ytd"), attributed.interest_ytd) == (10.0, 13.0)
+    plain = YTDSnapshot()
+    plain.set_household("interest_ytd", 4.0)
+    assert plain.interest_ytd == 4.0
+    with pytest.raises(ValueError, match="no household bucket"):
+        plain.set_household("wages_ytd", 1.0)
+
+
 def test_older_bundle_into_an_empty_slot_leaves_the_new_fields_at_zero() -> None:
     raw = json.loads(json.dumps(_exporter_bundle()))
     for name in MANUAL_HOUSEHOLD_FIELDS:
