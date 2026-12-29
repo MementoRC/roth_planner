@@ -401,6 +401,30 @@ def test_single_filer_save_moves_the_household_entry_for_a_spouse_operator() -> 
     assert saved.household_value("interest_ytd") == 0.0
 
 
+def test_single_switch_mid_entry_does_not_commit_a_retained_spouse_draft() -> None:
+    from unittest.mock import MagicMock, patch
+
+    import views.ytd_income._partials._manual_entry as entry_mod
+    from models.household import Household
+    from views.ytd_drafts import DRAFT_KEY, put_draft
+
+    hh = Household(filing_status="Single")
+    with patch.object(entry_mod, "operator_slot", return_value="spouse"):
+        owner = entry_mod._default_owner(hh)
+        operator = entry_mod._save_operator(hh, owner)
+    base = _household_entry("interest_ytd", 500.0)
+    # Drafted as Spouse under MFJ, then the filer switched to Single.
+    drafts = put_draft(None, manual_key("interest_ytd", "spouse"), 500.0, base)
+    mock_st = MagicMock()
+    mock_st.session_state = {"ytd_snapshot": base, DRAFT_KEY: drafts}
+    with patch.object(entry_mod, "st", mock_st):
+        entry_mod._save(owner, operator, True)
+    saved = mock_st.session_state["ytd_snapshot"]
+    assert saved.interest_ytd == 500.0  # not 1000
+    assert saved.owner_value("spouse", "interest_ytd") == 0.0
+    assert mock_st.session_state["_ytd_manual_moved"]
+
+
 def test_year_notice_only_when_the_foreign_slot_has_values() -> None:
     raw = _v5_for_year(2025)
     raw["slots"]["you"]["ytd"]["values"] = {}

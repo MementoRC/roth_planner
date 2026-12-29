@@ -126,7 +126,7 @@ def _rendered_keys(owner: str) -> list[str]:
     return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS]
 
 
-def _save(owner: str, operator: str) -> None:
+def _save(owner: str, operator: str, single: bool = False) -> None:
     # Sweep the rendered widgets as well: an edit and the Save click can reach
     # the server in the same rerun, and callback order is not guaranteed.
     for key in _rendered_keys(owner):
@@ -136,6 +136,13 @@ def _save(owner: str, operator: str) -> None:
         _on_meta_edit(owner)
     ytd = _saved_snapshot()
     live, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
+    dropped: list[str] = []
+    if single:
+        # Whose selector hidden (Single filer): only the shown slot is committed.
+        # Drafts retained for the other slot (filing status changed mid-entry) are
+        # discarded, never saved unseen into a slot the form no longer shows.
+        dropped = [k for k in live if split_manual_key(k)[0] != owner]
+        live = {k: v for k, v in live.items() if k not in dropped}
     moved: list[str] = []
     if live:
         committed = commit_drafts(
@@ -148,6 +155,11 @@ def _save(owner: str, operator: str) -> None:
         ).with_snapshot_date()
         st.session_state["ytd_snapshot"] = committed
         moved = moved_household_notes(ytd, committed, live, operator)
+    if dropped:
+        moved.append(
+            "Discarded unsaved edits for the other person (filing status is now Single): "
+            + "; ".join(describe_keys(dropped))
+        )
     st.session_state[_MOVED_FLASH_KEY] = moved
     st.session_state.pop(DRAFT_KEY, None)
     st.session_state.pop(DRAFT_META_KEY, None)
@@ -287,7 +299,7 @@ def _render_draft_status(drafts: dict, stale: list[str]) -> None:
         )
 
 
-def _render_save_discard(owner: str, operator: str, drafts: dict) -> None:
+def _render_save_discard(owner: str, operator: str, drafts: dict, single: bool) -> None:
     save_col, discard_col = st.columns([1, 1])
     with save_col:
         st.button(
@@ -295,7 +307,7 @@ def _render_save_discard(owner: str, operator: str, drafts: dict) -> None:
             type="primary",
             key="ytd_manual_save",
             on_click=_save,
-            args=(owner, operator),
+            args=(owner, operator, single),
         )
     with discard_col:
         if drafts:
@@ -321,7 +333,9 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
         _render_draft_status(drafts, stale)
         if drafts:
             default = _default_owner(hh)
-            _render_save_discard(default, _save_operator(hh, default), drafts)
+            _render_save_discard(
+                default, _save_operator(hh, default), drafts, len(_owner_choices(hh)) == 1
+            )
         return ytd
 
     owner = _select_owner(hh)
@@ -532,7 +546,7 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
             "income for NIIT. Capped at crypto income.",
         )
 
-    _render_save_discard(owner, _save_operator(hh, owner), drafts)
+    _render_save_discard(owner, _save_operator(hh, owner), drafts, not multi)
 
     if multi or any(ytd.household_value(f) for f in MANUAL_HOUSEHOLD_FIELDS):
         st.caption(_breakdown_caption(ytd))
