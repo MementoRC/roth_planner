@@ -43,6 +43,7 @@ from engine.bridge_bundle import (
     parse_v5,
 )
 from engine.pdf_ledger import (
+    dedupe_keep_newer_once,
     extract_owner,
     merge_owner_slots,
     prune_duplicates_elsewhere,
@@ -587,7 +588,11 @@ def _apply_accounts(
 
 
 def _apply_ledger(
-    ledger: Mapping[str, Any], bundle: BundleV5, record_slots: frozenset[str], any_selected: bool
+    ledger: Mapping[str, Any],
+    bundle: BundleV5,
+    record_slots: frozenset[str],
+    any_selected: bool,
+    notices: list[str] | None = None,
 ) -> dict[str, Any]:
     """Replace each record slot's ledger rows; merge household rows, never delete them."""
     out: dict[str, Any] = copy.deepcopy(dict(ledger))
@@ -609,10 +614,15 @@ def _apply_ledger(
             winners.add("household")
     # Move, never copy: the same account / report under a receiver-side owner
     # would be summed twice by derive_*_totals (audit-1018 F-08). A slot this
-    # import did not apply is never pruned: its ledger is not ours to edit.
-    return prune_duplicates_elsewhere(
-        out, frozenset(winners), protected=frozenset(_SLOTS) - record_slots
-    )
+    # import did not apply is never pruned. The one exception: a statement held
+    # both there and in an applied slot is kept once, the newer copy, so the
+    # account is not double-counted ("keep the newer, once").
+    protected = frozenset(_SLOTS) - record_slots
+    out = prune_duplicates_elsewhere(out, frozenset(winners), protected=protected)
+    out, dedupe_notices = dedupe_keep_newer_once(out, frozenset(winners), protected)
+    if notices is not None:
+        notices.extend(dedupe_notices)
+    return out
 
 
 def _apply_ytd(
@@ -688,7 +698,7 @@ def _apply_v5(
         # fetched, so growth and grants are derived from it downstream.
         snapshot.imported_from_bundle = True
     notices: list[str] = []
-    ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected)
+    ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected, notices)
     ytd = _apply_ytd(local.ytd, bundle, ytd_slots, operator)
 
     scalar_updates: dict[str, Any] = {}
