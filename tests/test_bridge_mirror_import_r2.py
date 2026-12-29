@@ -389,7 +389,9 @@ class TestUntickedSlotKeepsItsRecords:
         assert result.ledger["koinly"]["you"] == koinly
         assert result.ledger["brokerage"]["you"] == local.ledger["brokerage"]["you"]
         assert "spouse" in result.ledger["brokerage"]
-        assert "spouse" in result.ledger["koinly"]
+        # The identical report arrives under spouse too: counted once, kept under "you" (#162).
+        assert "spouse" not in result.ledger["koinly"]
+        assert any("Duplicate Koinly report" in n for n in result.notices)
 
     def test_household_records_in_the_file_do_not_delete_the_unticked_slot(self) -> None:
         local = _importer_local()

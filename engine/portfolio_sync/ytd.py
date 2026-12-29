@@ -204,10 +204,14 @@ def _sanitize_by_owner(raw: object) -> dict[str, dict[str, float]]:
     return clean
 
 
-def _sanitize_household_bucket(raw: object) -> dict[str, float] | None:
-    """The saved household bucket, or None when absent/malformed (legacy: top-level is household)."""
+def _sanitize_household_bucket(raw: object) -> dict[str, float]:
+    """The saved household bucket; a present but non-object one is an empty bucket (0).
+
+    Only an ABSENT key takes the legacy path (top-level values are household);
+    the caller handles that before calling this.
+    """
     if not isinstance(raw, dict):
-        return None
+        return {}
     return {
         name: _num(value)
         for name, value in raw.items()
@@ -279,7 +283,11 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
     ]
     # Issue #496: absent -> {} (legacy, unattributed; no migration on load).
     by_owner = _sanitize_by_owner(data.pop("by_owner", {}))
-    household_bucket = _sanitize_household_bucket(data.pop("household_bucket", None))
+    household_bucket = (
+        _sanitize_household_bucket(data.pop("household_bucket"))
+        if "household_bucket" in data
+        else None
+    )
     manual_marks = _sanitize_manual_marks(data.pop("manual_marks", {}))
     ubs_withholding = _sanitize_ubs_withholding(data.pop("ubs_withholding_by_owner", {}))
     if not by_owner:

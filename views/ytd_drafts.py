@@ -156,7 +156,10 @@ def household_entry_warnings(
         if field_name not in MANUAL_HOUSEHOLD_FIELDS:
             continue
         mark = saved.manual_marks.get(manual_key(field_name))
-        if mark is None or mark.value <= 0 or saved.household_value(field_name) <= 0:
+        counted = saved.household_value(field_name)
+        # A mark whose amount a statement has since replaced is stale: the bucket no
+        # longer holds the manual figure, so nothing manual is counted.
+        if mark is None or mark.value <= 0 or abs(counted - mark.value) >= _SAME:
             continue
         seen.add(field_name)
         warnings.append(

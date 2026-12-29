@@ -43,7 +43,13 @@ from engine.bridge_bundle import (
     parse_v5,
 )
 from engine.ledger_overlap import possible_double_counts
-from engine.pdf_ledger import count_rows_in_year, extract_owner, merge_owner_slots, replace_owner
+from engine.pdf_ledger import (
+    count_rows_in_year,
+    drop_duplicate_koinly,
+    extract_owner,
+    merge_owner_slots,
+    replace_owner,
+)
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.portfolio import EmptySnapshotWriteRefusedError
 from engine.portfolio_sync.shapes import (
@@ -774,6 +780,14 @@ def _apply_v5(
         snapshot.imported_from_bundle = True
     notices: list[str] = []
     ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected)
+    skipped: frozenset[tuple[str, str]] = getattr(bundle.records, "skipped_ledger", frozenset())
+    ledger, duplicate_notes = drop_duplicate_koinly(
+        ledger,
+        frozenset(s for s in record_slots if ("koinly", s) not in skipped),
+        # The household slice may itself be merged from the bundle: not a safe original.
+        frozenset(o for o in ledger.get("koinly", {}) if not (any_selected and o == "household")),
+    )
+    notices.extend(duplicate_notes)
     notices.extend(_kept_per_person_notices(local.ytd, bundle, ytd_slots))
     notices.extend(n for s in sorted(selected) if (n := _year_notice(bundle, s, local.ytd)))
     ytd = _apply_ytd(local.ytd, bundle, ytd_slots, operator)

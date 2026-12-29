@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 
 from engine.data_bridge_browser import is_pyodide
-from engine.pdf_ledger import load_ledger, statement_amounts_by_owner
+from engine.pdf_ledger import load_ledger, rederive_ordinary_dividends, statement_amounts_by_owner
 from engine.tax import LTCG_RATES_MFJ
 from models.household import Household
 from models.ytd_income import (
@@ -164,6 +164,9 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
             today=date.today().isoformat(),
             operator=operator,
         ).with_snapshot_date()
+        if any(split_manual_key(k)[1] == "qualified_dividends_ytd" for k in live):
+            # The statement's ordinary part was split before this qualified amount existed.
+            rederive_ordinary_dividends(committed, load_ledger())
         st.session_state["ytd_snapshot"] = committed
         warned = household_entry_warnings(committed, live, joint=not single)
     if dropped:
