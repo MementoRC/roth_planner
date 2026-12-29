@@ -1,3 +1,4 @@
+import math
 from datetime import date
 
 import pandas as pd
@@ -134,9 +135,10 @@ def _save(owner: str) -> None:
             st.session_state.get(DRAFT_META_KEY) or {},
             current_owner=owner,
             today=date.today().isoformat(),
+            operator=operator_slot(),
         ).with_snapshot_date()
         st.session_state["ytd_snapshot"] = committed
-        moved = moved_household_notes(ytd, committed, live)
+        moved = moved_household_notes(ytd, committed, live, operator_slot())
     st.session_state[_MOVED_FLASH_KEY] = moved
     st.session_state.pop(DRAFT_KEY, None)
     st.session_state.pop(DRAFT_META_KEY, None)
@@ -189,6 +191,8 @@ def _number(
     widget's state, and what keeps it from showing a value an import replaced.
     """
     field_name = split_manual_key(key)[1]
+    if not math.isfinite(saved):
+        st.warning(f"The saved {label} is not a valid number; it is shown as 0.")
     entry = drafts.get(key)
     value = entry["value"] if entry else shown(field_name, saved)
     is_float = field_name in FLOAT_FIELDS

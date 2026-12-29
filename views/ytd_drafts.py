@@ -14,6 +14,7 @@ rather than silently overriding newer imported data.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -59,7 +60,12 @@ _OWNER_ORDER = {o: i for i, o in enumerate((*YTD_OWNERS, HOUSEHOLD))}
 
 
 def shown(field_name: str, value: float) -> float:
-    """What the form displays for a saved *value* (int widgets truncate, as before)."""
+    """What the form displays for a saved *value* (int widgets truncate, as before).
+
+    A non-finite stored value displays as 0 (an int widget cannot hold it).
+    """
+    if not math.isfinite(value):
+        return 0.0
     return round(value, 2) if field_name in FLOAT_FIELDS else float(int(value))
 
 
@@ -124,7 +130,7 @@ def reconcile_drafts(
 
 
 def moved_household_notes(
-    before: YTDSnapshot, after: YTDSnapshot, drafts: Mapping[str, Any]
+    before: YTDSnapshot, after: YTDSnapshot, drafts: Mapping[str, Any], operator: str = "you"
 ) -> list[str]:
     """One note per household entry a person's save moved out of the household bucket.
 
@@ -136,13 +142,11 @@ def moved_household_notes(
         parsed = _parse(key)
         if parsed is None or parsed[0] != HOUSEHOLD or key in after.manual_marks:
             continue
-        for owner in YTD_OWNERS:
-            if (owner, parsed[1]) in {p for p in map(_parse, drafts) if p is not None}:
-                notes.append(
-                    f"Moved your earlier household entry for {FIELD_LABELS[parsed[1]]} "
-                    f"into {OWNER_LABELS[owner]}"
-                )
-                break
+        if (operator, parsed[1]) in {p for p in map(_parse, drafts) if p is not None}:
+            notes.append(
+                f"Moved your earlier household entry for {FIELD_LABELS[parsed[1]]} "
+                f"into {OWNER_LABELS[operator]}"
+            )
     return notes
 
 
@@ -165,6 +169,7 @@ def commit_drafts(
     *,
     current_owner: str,
     today: str,
+    operator: str = "you",
 ) -> YTDSnapshot:
     """Write every draft into a new snapshot, marking each with its as-of and note.
 
@@ -189,7 +194,7 @@ def commit_drafts(
         if owned:
             as_of, note = _meta(owner)
             out = out.with_manual_values(
-                owner=owner, owned=owned, household={}, as_of=as_of, note=note
+                owner=owner, owned=owned, household={}, as_of=as_of, note=note, operator=operator
             )
     household = grouped.get(HOUSEHOLD)
     if household:

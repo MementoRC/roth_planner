@@ -299,13 +299,94 @@ def test_moved_household_entry_is_reported_for_the_save_message() -> None:
 
     before = _household_entry("interest_ytd", 500.0)
     after = before.with_manual_values(
-        owner="spouse", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
+        owner="you", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF
     )
-    drafts = {manual_key("interest_ytd", "spouse"): {"value": 500.0, "base": 0.0}}
+    drafts = {
+        manual_key("interest_ytd", "spouse"): {"value": 100.0, "base": 0.0},
+        manual_key("interest_ytd", "you"): {"value": 500.0, "base": 0.0},
+    }
     assert moved_household_notes(before, after, drafts) == [
-        "Moved your earlier household entry for Interest into Spouse"
+        "Moved your earlier household entry for Interest into You"
     ]
     assert moved_household_notes(after, after, drafts) == []
+
+
+def test_operator_save_of_an_equal_value_moves_the_household_entry() -> None:
+    out = _household_entry("interest_ytd", 500.0).with_manual_values(
+        owner="you", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF, operator="you"
+    )
+    assert out.household_value("interest_ytd") == 0.0
+    assert out.interest_ytd == 500.0
+
+
+def test_spouse_save_of_an_equal_value_keeps_the_household_entry() -> None:
+    out = _household_entry("interest_ytd", 500.0).with_manual_values(
+        owner="spouse", owned={"interest_ytd": 500.0}, household={}, as_of=AS_OF, operator="you"
+    )
+    assert out.household_value("interest_ytd") == 500.0
+    assert "household.interest_ytd" in out.manual_marks
+    assert out.interest_ytd == 1_000.0
+
+
+def _v5_for_year(year: int | None, exported_at: str = NOW) -> dict:
+    bundle = json.loads(json.dumps(_exporter_bundle()))
+    bundle["exported_at"] = exported_at
+    if year is None:
+        bundle["slots"]["you"]["ytd"].pop("tax_year", None)
+    else:
+        bundle["slots"]["you"]["ytd"]["tax_year"] = year
+    return bundle
+
+
+def test_export_carries_the_snapshot_tax_year() -> None:
+    assert _exporter_bundle()["slots"]["you"]["ytd"]["tax_year"] == 2026
+
+
+def test_same_year_slot_ytd_imports() -> None:
+    result = _import(_v5_for_year(2026), _owner_local())
+    assert result.ytd.by_owner["spouse"]["interest_ytd"] == 340.0
+    assert not [n for n in result.notices if "not imported" in n]
+
+
+def test_different_year_slot_ytd_is_skipped_with_a_notice() -> None:
+    local = _owner_local()
+    result = _import(_v5_for_year(2025), local)
+    assert result.ytd.by_owner.get("spouse", {}).get("interest_ytd", 0.0) == 0.0
+    assert result.ytd.ltcg_ytd == 1_000.0
+    assert "Spouse's year-to-date figures are for 2025, not 2026; not imported" in result.notices
+
+
+def test_legacy_slot_ytd_without_tax_year_falls_back_to_exported_at() -> None:
+    skipped = _import(_v5_for_year(None, "2025-12-28T10:00:00"), _owner_local())
+    assert skipped.ytd.by_owner.get("spouse", {}).get("interest_ytd", 0.0) == 0.0
+    assert any("are for 2025, not 2026" in n for n in skipped.notices)
+    imported = _import(_v5_for_year(None, "2026-03-01T10:00:00"), _owner_local())
+    assert imported.ytd.by_owner["spouse"]["interest_ytd"] == 340.0
+
+
+def test_non_finite_ytd_value_in_a_bundle_is_dropped_with_a_warning() -> None:
+    raw = json.loads(json.dumps(_exporter_bundle()))
+    raw["slots"]["you"]["ytd"]["values"]["nec_income_ytd"] = 1e309
+    parsed = parse_v5(mirror_bundle(raw))
+    assert "nec_income_ytd" not in parsed.slots["spouse"].ytd.values
+    assert any("non-finite" in w for w in parsed.warnings)
+    result = _import(raw, _owner_local())
+    assert result.ytd.by_owner["spouse"].get("nec_income_ytd", 0.0) == 0.0
+
+
+def test_manual_entry_form_renders_a_stored_non_finite_value() -> None:
+    from unittest.mock import MagicMock, patch
+
+    import views.ytd_income._partials._manual_entry as entry_mod
+    from views.ytd_drafts import shown
+
+    assert shown("nec_income_ytd", float("inf")) == 0.0
+    mock_st = MagicMock()
+    mock_st.session_state = {}
+    with patch.object(entry_mod, "st", mock_st):
+        entry_mod._number("NEC", "you.nec_income_ytd", float("inf"), {}, step=100)
+    mock_st.warning.assert_called_once()
+    assert mock_st.session_state["ytd_w_you_nec_income_ytd"] == 0
 
 
 def test_owner_scoped_settling_leaves_other_slots_marks_alone() -> None:

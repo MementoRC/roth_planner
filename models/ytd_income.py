@@ -604,8 +604,12 @@ class YTDSnapshot:
         household: dict[str, float],
         as_of: str,
         note: str = "",
+        operator: str = "you",
     ) -> YTDSnapshot:
         """Return a copy with hand-entered values written and marked (redesign PR 1b).
+
+        A manual household bucket value moves out only on a save for *operator*
+        (the local planner owner: old household entries were theirs).
 
         Only values that differ from what is stored are written and marked.
         *owned* (any PERSON_YTD_FIELDS) lands in *owner*'s slot exactly as
@@ -638,7 +642,8 @@ class YTDSnapshot:
                 out.manual_marks[manual_key(f, owner)] = ManualMark(
                     out.owner_value(owner, f), as_of, note
                 )
-                out._move_out_manual_household(f, float(v))
+                if owner == operator:
+                    out._move_out_manual_household(f, float(v))
         return out
 
     def _move_out_manual_household(self, field_name: str, person_value: float) -> None:

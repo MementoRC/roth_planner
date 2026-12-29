@@ -1,6 +1,7 @@
 """Pure build/parse/apply for the consolidated .enc data bridge. No Streamlit imports."""
 
 import copy
+import math
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
@@ -287,6 +288,7 @@ def _slot_ytd(ytd, slot: str) -> dict | None:
         "values": {f: v for f, v in ytd.by_owner.get(slot, {}).items() if f in PERSON_YTD_FIELDS},
         "ira_conversions": float(getattr(ytd, _CONVERSION_FIELD[slot])),
         "income_events": [asdict(e) for e in ytd.income_events if e.owner == slot],
+        "tax_year": ytd.tax_year,
     }
     # Redesign PR 1b: values.federal_withholding_ytd stays the person's TOTAL so
     # builds before 1b read the right number; ubs_federal_withholding lets newer
@@ -611,6 +613,7 @@ class SlotYtd:
     income_events: tuple[IncomeEvent, ...]
     manual: dict[str, ManualMark] = field(default_factory=dict)
     ubs_federal_withholding: float | None = None
+    tax_year: int | None = None
 
 
 @dataclass(frozen=True)
@@ -662,9 +665,14 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
             warnings.append(f"slots.{slot}.ytd: dropped non per-person field {name!r}")
             continue
         try:
-            values[name] = float(value)
+            number = float(value)
         except (TypeError, ValueError):
             warnings.append(f"slots.{slot}.ytd: dropped non-numeric {name!r}")
+            continue
+        if not math.isfinite(number):
+            warnings.append(f"slots.{slot}.ytd: dropped non-finite {name!r}")
+            continue
+        values[name] = number
     try:
         conversions = float(raw.get("ira_conversions", 0.0))
     except (TypeError, ValueError) as exc:
@@ -705,7 +713,10 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
             warnings.append(f"slots.{slot}.ytd: dropped malformed manual-entry provenance {name!r}")
             continue
         manual[name] = mark
+    raw_year = raw.get("tax_year")
+    tax_year = raw_year if type(raw_year) is int else None
     return SlotYtd(
+        tax_year=tax_year,
         values=values,
         ira_conversions=conversions,
         income_events=tuple(events),
