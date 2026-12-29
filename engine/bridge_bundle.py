@@ -786,6 +786,9 @@ def _parse_records(raw: Any, warnings: list[str]) -> Records:
                 raise BundleFormatError(
                     f"records.ledger.{section} has owner {owner!r}; expected one of {RECORD_OWNERS}"
                 )
+            if not isinstance(payload, dict):
+                warnings.append(f"records.ledger.{section}.{owner}: skipped a malformed payload")
+                continue
             clean_ledger[section][owner] = payload
     overrides: dict[str, dict[str, str]] = {}
     raw_overrides = _require_dict(

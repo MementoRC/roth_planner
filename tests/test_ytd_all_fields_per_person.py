@@ -454,6 +454,40 @@ def test_manual_entry_form_renders_a_stored_non_finite_value() -> None:
     assert mock_st.session_state["ytd_w_you_nec_income_ytd"] == 0
 
 
+def test_oversized_json_integers_load_as_zero_never_raise() -> None:
+    huge = 10**400
+    data = {
+        "by_owner": {"you": {"interest_ytd": huge}},
+        "household_bucket": {"interest_ytd": huge},
+        "manual_marks": {
+            "household.interest_ytd": {"value": huge, "as_of": "2026-11-30", "note": ""}
+        },
+        "ubs_withholding_by_owner": {"you": huge},
+    }
+    ytd = ytd_from_dict(data)
+    assert ytd.owner_value("you", "interest_ytd") == 0.0
+    assert ytd.household_value("interest_ytd") == 0.0
+    assert "household.interest_ytd" not in ytd.manual_marks
+    assert ytd.ubs_withholding_by_owner in ({}, {"you": 0.0})
+
+
+def test_null_top_level_interest_counts_as_zero() -> None:
+    legacy = ytd_from_dict({"interest_ytd": None, "by_owner": {"you": {"wages_ytd": 5.0}}})
+    assert legacy.household_value("interest_ytd") == 0.0
+    plain = ytd_from_dict({"interest_ytd": None})
+    assert plain.household_value("interest_ytd") == 0.0
+    assert plain.interest_ytd == 0.0
+
+
+def test_non_dict_brokerage_owner_payload_is_skipped_at_parse() -> None:
+    raw = json.loads(json.dumps(_exporter_bundle()))
+    raw["records"] = {"ledger": {"brokerage": {"you": [1, 2], "spouse": {"acct": {}}}}}
+    parsed = parse_v5(raw)
+    assert "you" not in parsed.records.ledger["brokerage"]
+    assert parsed.records.ledger["brokerage"]["spouse"] == {"acct": {}}
+    assert any("malformed payload" in w for w in parsed.warnings)
+
+
 def test_owner_scoped_settling_leaves_other_slots_marks_alone() -> None:
     from models.ytd_income import ManualMark
 

@@ -387,13 +387,13 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     multi = len(_owner_choices(hh)) > 1
     st.session_state[_STATEMENT_NOTES_KEY] = _statement_notes(amounts, owner)
     _render_draft_status(drafts, stale)
-    st.caption(
-        "Boxes show hand-entered figures only; amounts from statements are listed under "
-        "each field and are included in totals."
-    )
     if owner == HOUSEHOLD:
         _render_household_readonly(ytd, amounts)
     else:
+        st.caption(
+            "Boxes show hand-entered figures only; amounts from statements are listed under "
+            "each field and are included in totals."
+        )
         if multi:
             st.caption(
                 f"Every figure below is {owner_possessive(OWNER_LABELS[owner], standalone=True)}. "

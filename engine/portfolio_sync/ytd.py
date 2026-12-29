@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import requests  # type: ignore[import-untyped]
 
 from engine.brokerage_statement_pdf import BrokerageStatementRecord, aggregate_to_ytd_fields
+from engine.pdf_ledger import _num
 from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import YTD
 from models.ytd_income import (
@@ -191,9 +192,13 @@ def _sanitize_by_owner(raw: object) -> dict[str, dict[str, float]]:
             if name not in PERSON_YTD_FIELDS or isinstance(value, bool):
                 continue
             try:
-                entry[name] = float(value)
+                float(value)
+            except OverflowError:
+                entry[name] = 0.0  # oversized integer counts as 0, like pdf_ledger._num
             except (TypeError, ValueError):
                 continue
+            else:
+                entry[name] = _num(value)
         if entry:
             clean[owner] = entry
     return clean
@@ -204,7 +209,7 @@ def _sanitize_household_bucket(raw: object) -> dict[str, float] | None:
     if not isinstance(raw, dict):
         return None
     return {
-        name: float(value)
+        name: _num(value)
         for name, value in raw.items()
         if name in MANUAL_HOUSEHOLD_FIELDS
         and isinstance(value, (int, float))
@@ -234,7 +239,7 @@ def _sanitize_ubs_withholding(raw: object) -> dict[str, float]:
     if not isinstance(raw, dict):
         return {}
     return {
-        owner: float(value)
+        owner: _num(value)
         for owner, value in raw.items()
         if owner in YTD_OWNERS and isinstance(value, (int, float)) and not isinstance(value, bool)
     }
@@ -318,7 +323,12 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         "ubs_withholding_by_owner",
         "household_bucket",
     }
-    data = {k: v for k, v in data.items() if k in valid_field_names}
+    # A legacy null amount counts as 0 (the field default), never a later crash.
+    data = {
+        k: v
+        for k, v in data.items()
+        if k in valid_field_names and not (v is None and k.endswith("_ytd"))
+    }
     return YTDSnapshot(
         **data,
         gain_events=events,

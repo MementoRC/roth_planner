@@ -542,6 +542,15 @@ class TestNoAutomaticHouseholdMoveOut:
         assert not [b for b in at.button if (b.key or "").startswith("ytd_household_clear_")]
         assert not hasattr(YTDSnapshot, "clear_manual_household")
 
+    def test_boxes_caption_shows_for_a_person_not_for_household(self, monkeypatch) -> None:
+        ledger = _statement_ledger("you")
+        ytd = _statement_derived_ytd(ledger).attribute_unowned("you")
+        at = _manual_entry_app(ytd, ledger, monkeypatch)
+        assert any(c.value.startswith("Boxes show hand-entered") for c in at.caption)
+        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
+        assert not at.exception
+        assert not any(c.value.startswith("Boxes show hand-entered") for c in at.caption)
+
     def test_unexplained_remainder_is_not_labelled_entered_by_hand(self, monkeypatch) -> None:
         ledger = _statement_ledger("household")
         ytd = _statement_derived_ytd(ledger)

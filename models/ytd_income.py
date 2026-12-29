@@ -172,7 +172,11 @@ def manual_mark_from_dict(raw: object) -> ManualMark | None:
     value, as_of, note = raw.get("value"), raw.get("as_of"), raw.get("note", "")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value):
+    try:
+        if not math.isfinite(value):
+            return None
+        number = float(value)
+    except OverflowError:
         return None
     if not isinstance(as_of, str):
         return None
@@ -180,7 +184,7 @@ def manual_mark_from_dict(raw: object) -> ManualMark | None:
         date.fromisoformat(as_of[:10])
     except ValueError:
         return None
-    return ManualMark(float(value), as_of[:10], note if isinstance(note, str) else "")
+    return ManualMark(number, as_of[:10], note if isinstance(note, str) else "")
 
 
 def iso_day(value: object) -> str | None:
