@@ -1,0 +1,255 @@
+"""Every manual-entry YTD field is per person (you + spouse) plus a household bucket.
+
+The household bucket holds what statement imports and portfolio sync write. The
+snapshot attribute of each field is the TOTAL: you + spouse + bucket. Synthetic
+figures only.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from engine.bridge_bundle import build_bundle_v5, mirror_bundle, parse_v5
+from engine.bridge_import import LocalState, apply_import, plan_import
+from engine.portfolio_sync.shapes import PortfolioSnapshot
+from engine.portfolio_sync.ytd import (
+    apply_brokerage_totals,
+    ytd_from_dict,
+    ytd_to_dict,
+)
+from models.ytd_income import (
+    MANUAL_HOUSEHOLD_FIELDS,
+    PERSON_YTD_FIELDS,
+    YTDSnapshot,
+    manual_key,
+)
+
+AS_OF = "2026-12-20"
+NOW = "2026-12-28T10:00:00"
+
+
+def _household_snapshot() -> YTDSnapshot:
+    """An attributed snapshot: bucket = 10, you = 1 for every one of the 12 fields."""
+    legacy = YTDSnapshot(**dict.fromkeys(MANUAL_HOUSEHOLD_FIELDS, 10.0))
+    out = legacy.attribute_unowned("you")
+    out.set_owned("you", **dict.fromkeys(MANUAL_HOUSEHOLD_FIELDS, 1.0))
+    return out
+
+
+def _total(ytd: YTDSnapshot, name: str) -> float:
+    return getattr(ytd, name)
+
+
+@pytest.mark.parametrize("name", MANUAL_HOUSEHOLD_FIELDS)
+def test_manual_save_for_spouse_lands_in_spouse_slot(name: str) -> None:
+    base = _household_snapshot()
+    out = base.with_manual_values(
+        owner="spouse", owned={name: 400.0}, household={}, as_of=AS_OF, note="n"
+    )
+    assert out.by_owner["spouse"][name] == 400.0
+    assert out.by_owner["you"][name] == 1.0
+    assert out.household_value(name) == 10.0
+    assert _total(out, name) == 1.0 + 400.0 + 10.0
+    assert manual_key(name, "spouse") in out.manual_marks
+    assert out.manual_marks[manual_key(name, "spouse")].value == 400.0
+    # No other field moved and the household bucket is untouched.
+    for other in MANUAL_HOUSEHOLD_FIELDS:
+        if other != name:
+            assert _total(out, other) == 11.0
+
+
+def test_old_snapshot_with_top_level_values_loads_into_the_bucket() -> None:
+    old = {
+        "tax_year": 2026,
+        "wages_ytd": 5_000.0,
+        "ltcg_ytd": 700.0,
+        "interest_ytd": 30.0,
+        "crypto_income_ytd": 12.0,
+        "by_owner": {"you": {"wages_ytd": 5_000.0}},
+        "manual_marks": {"household.ltcg_ytd": {"value": 700.0, "as_of": AS_OF, "note": ""}},
+    }
+    ytd = ytd_from_dict(old)
+    assert ytd.ltcg_ytd == 700.0
+    assert ytd.interest_ytd == 30.0
+    assert ytd.crypto_income_ytd == 12.0
+    assert ytd.household_value("ltcg_ytd") == 700.0
+    assert ytd.owner_value("you", "ltcg_ytd") == 0.0
+    assert "household.ltcg_ytd" in ytd.manual_marks
+    assert ytd.manual_value("household.ltcg_ytd") == 700.0
+    # A spouse entry adds on top; nothing is lost or counted twice.
+    out = ytd.with_manual_values(
+        owner="spouse", owned={"ltcg_ytd": 50.0}, household={}, as_of=AS_OF
+    )
+    assert out.ltcg_ytd == 750.0
+
+
+def test_unattributed_snapshot_attribution_keeps_values_in_the_bucket() -> None:
+    legacy = YTDSnapshot(wages_ytd=100.0, ltcg_ytd=900.0, stcg_ytd=-40.0)
+    out = legacy.attribute_unowned("spouse")
+    assert out.by_owner["spouse"]["wages_ytd"] == 100.0
+    assert "ltcg_ytd" not in out.by_owner["spouse"]
+    assert out.household_value("ltcg_ytd") == 900.0
+    assert (out.ltcg_ytd, out.stcg_ytd) == (900.0, -40.0)
+
+
+def test_save_and_load_round_trip_keeps_the_bucket() -> None:
+    ytd = _household_snapshot().with_manual_values(
+        owner="spouse", owned={"interest_ytd": 5.0}, household={}, as_of=AS_OF
+    )
+    loaded = ytd_from_dict(json.loads(json.dumps(ytd_to_dict(ytd))))
+    assert loaded.household_bucket == ytd.household_bucket
+    assert loaded.by_owner == ytd.by_owner
+    assert loaded.interest_ytd == 16.0
+
+
+def test_household_write_from_statements_lands_in_the_bucket_and_counts_once() -> None:
+    ytd = _household_snapshot().with_manual_values(
+        owner="spouse", owned={"interest_ytd": 5.0, "ltcg_ytd": 20.0}, household={}, as_of=AS_OF
+    )
+    totals = {
+        "interest_ytd": 300.0,
+        "tax_exempt_interest_ytd": 0.0,
+        "ordinary_dividends_ytd": 0.0,
+        "stcg_ytd": 0.0,
+        "ltcg_ytd": 900.0,
+    }
+    apply_brokerage_totals(ytd, totals)
+    assert ytd.household_value("interest_ytd") == 300.0
+    assert ytd.household_value("ltcg_ytd") == 900.0
+    assert ytd.interest_ytd == 1.0 + 5.0 + 300.0
+    assert ytd.ltcg_ytd == 1.0 + 20.0 + 900.0
+    # The same statement applied again replaces the bucket, never adds.
+    apply_brokerage_totals(ytd, totals)
+    assert ytd.interest_ytd == 306.0
+    # A plain overlay on an attributed snapshot is a household write too.
+    out = ytd.overlay(crypto_ltcg_ytd=77.0)
+    assert out.household_value("crypto_ltcg_ytd") == 77.0
+    assert out.crypto_ltcg_ytd == 1.0 + 77.0
+
+
+def test_totals_include_both_persons_new_fields() -> None:
+    ytd = YTDSnapshot().attribute_unowned("you")
+    ytd.set_owned("you", wages_ytd=1_000.0, ordinary_dividends_ytd=200.0, interest_ytd=30.0)
+    ytd.set_owned(
+        "spouse",
+        ordinary_dividends_ytd=400.0,
+        interest_ytd=60.0,
+        crypto_income_ytd=500.0,
+        ltcg_ytd=3_000.0,
+        tax_exempt_interest_ytd=70.0,
+        hsa_contribution_ytd=100.0,
+    )
+    ytd.interest_ytd = 5.0  # a household (statement) write
+    assert ytd.interest_ytd == 95.0
+    assert ytd.total_ordinary_income == 1_000.0 + 600.0 + 95.0 + 500.0 - 100.0
+    assert ytd.magi_ytd == ytd.total_ordinary_income + 3_000.0 + 70.0
+    assert ytd.total_investment_income == 600.0 + 95.0 + 3_000.0
+
+
+def _exporter_bundle() -> dict:
+    """The spouse's own planner (she is "Me"): her figures are in the "you" slot."""
+    ytd = YTDSnapshot().attribute_unowned("you")
+    ytd.set_owned(
+        "you",
+        wages_ytd=2_000.0,
+        ordinary_dividends_ytd=1_200.0,
+        interest_ytd=340.0,
+        ltcg_ytd=5_000.0,
+        crypto_income_ytd=250.5,
+    )
+    ytd.interest_ytd = 9_999.0  # her household bucket must never travel
+    return build_bundle_v5(
+        setup_scalars={"your_age": 55},
+        snapshot=None,
+        ledger=None,
+        ytd=ytd,
+        grants=None,
+        exporter="you",
+        slot_captured_at=None,
+        now=NOW,
+    )
+
+
+def _owner_local() -> LocalState:
+    ytd = YTDSnapshot(interest_ytd=70.0).attribute_unowned("you")
+    ytd.set_owned("you", wages_ytd=900.0, ltcg_ytd=1_000.0, ordinary_dividends_ytd=15.0)
+    return LocalState(
+        persisted_scalars={"filing_status": "MFJ"},
+        snapshot=PortfolioSnapshot(),
+        ytd=ytd,
+    )
+
+
+def _import(bundle: dict, local: LocalState):
+    parsed = parse_v5(mirror_bundle(json.loads(json.dumps(bundle))))
+    plan = plan_import(parsed, local, operator="you")
+    return apply_import(parsed, plan, local, selected=frozenset({"spouse"}), operator="you")
+
+
+def test_exported_slot_carries_all_per_person_fields_but_not_the_bucket() -> None:
+    values = _exporter_bundle()["slots"]["you"]["ytd"]["values"]
+    assert values["ordinary_dividends_ytd"] == 1_200.0
+    assert values["interest_ytd"] == 340.0
+    assert values["ltcg_ytd"] == 5_000.0
+    assert values["crypto_income_ytd"] == 250.5
+    assert set(values) <= set(PERSON_YTD_FIELDS)
+
+
+def test_mirrored_import_puts_her_numbers_in_the_spouse_slot() -> None:
+    local = _owner_local()
+    result = _import(_exporter_bundle(), local)
+    ytd = result.ytd
+    spouse = ytd.by_owner["spouse"]
+    assert spouse["ordinary_dividends_ytd"] == 1_200.0
+    assert spouse["interest_ytd"] == 340.0
+    assert spouse["ltcg_ytd"] == 5_000.0
+    assert spouse["crypto_income_ytd"] == 250.5
+    # The owner's own values and the household bucket are untouched.
+    assert ytd.by_owner["you"]["ltcg_ytd"] == 1_000.0
+    assert ytd.household_value("interest_ytd") == 70.0
+    assert ytd.ltcg_ytd == 1_000.0 + 5_000.0
+    assert ytd.interest_ytd == 70.0 + 340.0
+    assert ytd.ordinary_dividends_ytd == 15.0 + 1_200.0
+    assert ytd.crypto_income_ytd == 250.5
+    assert local.ytd.ltcg_ytd == 1_000.0  # the caller's snapshot is never mutated
+
+
+def test_reimport_does_not_double_count() -> None:
+    first = _import(_exporter_bundle(), _owner_local())
+    again_local = LocalState(
+        persisted_scalars={"filing_status": "MFJ"}, snapshot=PortfolioSnapshot(), ytd=first.ytd
+    )
+    second = _import(_exporter_bundle(), again_local)
+    for name in MANUAL_HOUSEHOLD_FIELDS:
+        assert getattr(second.ytd, name) == getattr(first.ytd, name)
+    assert second.ytd.household_bucket == first.ytd.household_bucket
+    assert second.ytd.by_owner == first.ytd.by_owner
+
+
+def test_older_bundle_without_the_new_fields_imports_and_keeps_local_values() -> None:
+    raw = json.loads(json.dumps(_exporter_bundle()))
+    values = raw["slots"]["you"]["ytd"]["values"]
+    for name in MANUAL_HOUSEHOLD_FIELDS:
+        values.pop(name, None)
+    local = _owner_local()
+    held = local.ytd.with_manual_values(
+        owner="spouse", owned={"ltcg_ytd": 40.0}, household={}, as_of=AS_OF
+    )
+    local = LocalState(persisted_scalars=local.persisted_scalars, snapshot=local.snapshot, ytd=held)
+    result = _import(raw, local)
+    assert result.ytd.by_owner["spouse"]["wages_ytd"] == 2_000.0
+    assert result.ytd.by_owner["spouse"]["ltcg_ytd"] == 40.0  # kept, not zeroed
+    assert result.ytd.ltcg_ytd == 1_000.0 + 40.0
+    assert any("ltcg_ytd" in n and "kept" in n for n in result.notices)
+
+
+def test_older_bundle_into_an_empty_slot_leaves_the_new_fields_at_zero() -> None:
+    raw = json.loads(json.dumps(_exporter_bundle()))
+    for name in MANUAL_HOUSEHOLD_FIELDS:
+        raw["slots"]["you"]["ytd"]["values"].pop(name, None)
+    result = _import(raw, _owner_local())
+    assert result.ytd.owner_value("spouse", "ltcg_ytd") == 0.0
+    assert result.ytd.ltcg_ytd == 1_000.0
+    assert not [n for n in result.notices if "does not carry" in n]

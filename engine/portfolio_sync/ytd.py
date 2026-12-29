@@ -11,7 +11,8 @@ from engine.brokerage_statement_pdf import BrokerageStatementRecord, aggregate_t
 from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import YTD
 from models.ytd_income import (
-    OWNED_YTD_FIELDS,
+    MANUAL_HOUSEHOLD_FIELDS,
+    PERSON_YTD_FIELDS,
     YTD_OWNERS,
     IncomeEvent,
     ManualMark,
@@ -157,6 +158,10 @@ def ytd_to_dict(ytd: YTDSnapshot) -> dict:
     # stays byte-identical to the pre-#496 format.
     if ytd.by_owner:
         data["by_owner"] = {owner: dict(slot) for owner, slot in ytd.by_owner.items()}
+        # The household part of the per-person fields (PDF/sync values). The
+        # top-level keys above hold the TOTALS; absent on load = an old
+        # snapshot whose top-level values are all household.
+        data["household_bucket"] = dict(ytd.household_bucket or {})
     # Redesign PR 1b: emitted only when present, so a mark-free cache stays
     # byte-identical to the pre-1b format.
     if ytd.manual_marks:
@@ -182,7 +187,7 @@ def _sanitize_by_owner(raw: object) -> dict[str, dict[str, float]]:
             continue
         entry: dict[str, float] = {}
         for name, value in slot.items():
-            if name not in OWNED_YTD_FIELDS or isinstance(value, bool):
+            if name not in PERSON_YTD_FIELDS or isinstance(value, bool):
                 continue
             try:
                 entry[name] = float(value)
@@ -191,6 +196,19 @@ def _sanitize_by_owner(raw: object) -> dict[str, dict[str, float]]:
         if entry:
             clean[owner] = entry
     return clean
+
+
+def _sanitize_household_bucket(raw: object) -> dict[str, float] | None:
+    """The saved household bucket, or None when absent/malformed (legacy: top-level is household)."""
+    if not isinstance(raw, dict):
+        return None
+    return {
+        name: float(value)
+        for name, value in raw.items()
+        if name in MANUAL_HOUSEHOLD_FIELDS
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+    }
 
 
 def _sanitize_manual_marks(raw: object) -> dict[str, ManualMark]:
@@ -242,6 +260,7 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
     ]
     # Issue #496: absent -> {} (legacy, unattributed; no migration on load).
     by_owner = _sanitize_by_owner(data.pop("by_owner", {}))
+    household_bucket = _sanitize_household_bucket(data.pop("household_bucket", None))
     manual_marks = _sanitize_manual_marks(data.pop("manual_marks", {}))
     ubs_withholding = _sanitize_ubs_withholding(data.pop("ubs_withholding_by_owner", {}))
     if not by_owner:
@@ -296,6 +315,7 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         "by_owner",
         "manual_marks",
         "ubs_withholding_by_owner",
+        "household_bucket",
     }
     data = {k: v for k, v in data.items() if k in valid_field_names}
     return YTDSnapshot(
@@ -303,6 +323,7 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         gain_events=events,
         income_events=income_events,
         by_owner=by_owner,
+        household_bucket=household_bucket,
         manual_marks=manual_marks,
         ubs_withholding_by_owner=ubs_withholding,
     )

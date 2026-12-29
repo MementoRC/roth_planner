@@ -374,10 +374,10 @@ class TestParseV5:
 
     def test_parse_v5_drops_non_owned_ytd_value_with_warning(self):
         raw = _build()
-        raw["slots"]["you"]["ytd"]["values"]["ltcg_ytd"] = 1.0
+        raw["slots"]["you"]["ytd"]["values"]["ira_distributions_ytd"] = 1.0
         parsed = parse_v5(raw)
-        assert "ltcg_ytd" not in parsed.slots["you"].ytd.values
-        assert any("ltcg_ytd" in w for w in parsed.warnings)
+        assert "ira_distributions_ytd" not in parsed.slots["you"].ytd.values
+        assert any("ira_distributions_ytd" in w for w in parsed.warnings)
 
     def test_parse_v5_skips_malformed_grant_with_warning(self):
         raw = _build()

@@ -53,7 +53,7 @@ def test_parse_reads_marks_and_drops_malformed_ones_with_a_warning():
     bundle = _spouse_bundle(
         ytd=_sender({"spouse.wages_ytd": ManualMark(80_000.0, "2026-09-29", "W-2 portal")})
     )
-    bundle["slots"]["spouse"]["ytd"]["manual"]["interest_ytd"] = {
+    bundle["slots"]["spouse"]["ytd"]["manual"]["ira_distributions_ytd"] = {
         "value": 1.0,
         "as_of": "2026-09-29",
     }
@@ -62,7 +62,7 @@ def test_parse_reads_marks_and_drops_malformed_ones_with_a_warning():
     assert parsed.slots["spouse"].ytd.manual == {
         "wages_ytd": ManualMark(80_000.0, "2026-09-29", "W-2 portal")
     }
-    assert any("interest_ytd" in w for w in parsed.warnings)
+    assert any("ira_distributions_ytd" in w for w in parsed.warnings)
     assert any("federal_withholding_ytd" in w for w in parsed.warnings)
 
 

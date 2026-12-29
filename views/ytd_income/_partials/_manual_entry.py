@@ -34,9 +34,11 @@ OWNER_WIDGET_KEY = "ytd_manual_owner"
 OWNER_CHOICE_KEY = "ytd_manual_owner_choice"
 _SAVED_FLASH_KEY = "_ytd_manual_saved"
 _STALE_FLASH_KEY = "_ytd_manual_stale"
-# Per-person fields this form edits. nqo_exercise_ytd is per-person too but is
-# deliberately import-only (it is already inside W-2 wages).
-_FORM_OWNED_FIELDS = ("wages_ytd", "federal_withholding_ytd", "qualified_dividends_ytd")
+# Per-person fields this form edits: every one is saved to the selected person.
+# nqo_exercise_ytd is per-person too but is deliberately import-only (it is
+# already inside W-2 wages).
+_PAYCHECK_FIELDS = ("wages_ytd", "federal_withholding_ytd", "qualified_dividends_ytd")
+_FORM_OWNED_FIELDS = (*_PAYCHECK_FIELDS, *MANUAL_HOUSEHOLD_FIELDS)
 
 
 def _mark_manual_entry_explicit() -> None:
@@ -109,9 +111,7 @@ def _on_owner_change() -> None:
 
 
 def _rendered_keys(owner: str) -> list[str]:
-    return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS] + [
-        manual_key(f) for f in MANUAL_HOUSEHOLD_FIELDS
-    ]
+    return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS]
 
 
 def _save(owner: str) -> None:
@@ -160,8 +160,8 @@ def _select_owner(hh: Household) -> str:
         horizontal=True,
         key=OWNER_WIDGET_KEY,
         on_change=_on_owner_change,
-        help="Wages, federal tax withheld and qualified dividends are kept per person. "
-        "Every other field is a household total.",
+        help="Every field below is kept per person. Figures read from statements or "
+        "synced are held as Household and added on top.",
     )
     return picked if picked in choices else default
 
@@ -212,10 +212,13 @@ def _breakdown_caption(ytd: YTDSnapshot) -> str:
             you, spouse = ytd.withholding_total("you"), ytd.withholding_total("spouse")
         else:
             you, spouse = ytd.owner_value("you", f), ytd.owner_value("spouse", f)
-        parts.append(
-            f"{FIELD_LABELS[f]} {_dollars_md(you + spouse)} "
-            f"(You {_dollars_md(you)} + Spouse {_dollars_md(spouse)})"
-        )
+        household = ytd.household_value(f) if f in MANUAL_HOUSEHOLD_FIELDS else 0.0
+        if f not in _PAYCHECK_FIELDS and not (you or spouse or household):
+            continue
+        shares = f"You {_dollars_md(you)} + Spouse {_dollars_md(spouse)}"
+        if household:
+            shares += f" + Household {_dollars_md(household)}"
+        parts.append(f"{FIELD_LABELS[f]} {_dollars_md(you + spouse + household)} ({shares})")
     return "Household totals: " + " · ".join(parts)
 
 
@@ -303,9 +306,9 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     _render_draft_status(drafts, stale)
     if multi:
         st.caption(
-            f"Wages, federal tax withheld and qualified dividends below are "
-            f"{owner_possessive(OWNER_LABELS[owner], standalone=True)}. "
-            "Every other field is a household total."
+            f"Every figure below is {owner_possessive(OWNER_LABELS[owner], standalone=True)}. "
+            "Figures read from statements or synced are held as Household and are not shown "
+            "in these boxes."
         )
 
     meta = (st.session_state.get(DRAFT_META_KEY) or {}).get(owner, {})
@@ -337,9 +340,6 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     def own(f: str) -> str:
         return manual_key(f, owner)
 
-    def hh_key(f: str) -> str:
-        return manual_key(f)
-
     col1, col2, col3 = st.columns(3)
     with col1:
         _number(
@@ -347,23 +347,27 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
         )
         _number(
             "1099-NEC / Self-Employment Income YTD",
-            hh_key("nec_income_ytd"),
-            ytd.nec_income_ytd,
+            own("nec_income_ytd"),
+            ytd.owner_value(owner, "nec_income_ytd"),
             drafts,
             step=1_000,
             help="Self-employment or contractor income year-to-date.",
         )
         _number(
             "Long-Term Capital Gains YTD",
-            hh_key("ltcg_ytd"),
-            ytd.ltcg_ytd,
+            own("ltcg_ytd"),
+            ytd.owner_value(owner, "ltcg_ytd"),
             drafts,
             step=10_000,
             help="From stop-loss triggers, mutual fund distributions, etc.",
         )
     with col2:
         _number(
-            "Short-Term Capital Gains YTD", hh_key("stcg_ytd"), ytd.stcg_ytd, drafts, step=5_000
+            "Short-Term Capital Gains YTD",
+            own("stcg_ytd"),
+            ytd.owner_value(owner, "stcg_ytd"),
+            drafts,
+            step=5_000,
         )
         div_col1, div_col2 = st.columns(2)
         with div_col1:
@@ -378,18 +382,24 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
         with div_col2:
             _number(
                 "Ordinary dividends YTD",
-                hh_key("ordinary_dividends_ytd"),
-                ytd.ordinary_dividends_ytd,
+                own("ordinary_dividends_ytd"),
+                ytd.owner_value(owner, "ordinary_dividends_ytd"),
                 drafts,
                 step=500,
                 help="Taxed as ordinary income; stacks into brackets and SS taxation.",
             )
     with col3:
-        _number("Interest YTD", hh_key("interest_ytd"), ytd.interest_ytd, drafts, step=1_000)
+        _number(
+            "Interest YTD",
+            own("interest_ytd"),
+            ytd.owner_value(owner, "interest_ytd"),
+            drafts,
+            step=1_000,
+        )
         _number(
             "Tax-exempt (muni) interest YTD",
-            hh_key("tax_exempt_interest_ytd"),
-            ytd.tax_exempt_interest_ytd,
+            own("tax_exempt_interest_ytd"),
+            ytd.owner_value(owner, "tax_exempt_interest_ytd"),
             drafts,
             step=1_000,
             help="Muni bond interest — counts toward MAGI/IRMAA and SS provisional income, not ordinary brackets.",
@@ -412,8 +422,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
             )
         _number(
             "Estimated tax payments YTD",
-            hh_key("estimated_payments_ytd"),
-            ytd.estimated_payments_ytd,
+            own("estimated_payments_ytd"),
+            ytd.owner_value(owner, "estimated_payments_ytd"),
             drafts,
             step=1_000,
             help="Quarterly estimated tax payments (Form 1040-ES) made year-to-date; counts as 'Already paid' toward safe-harbor.",
@@ -428,8 +438,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     with atl_col1:
         _number(
             "HSA contribution YTD",
-            hh_key("hsa_contribution_ytd"),
-            ytd.hsa_contribution_ytd,
+            own("hsa_contribution_ytd"),
+            ytd.owner_value(owner, "hsa_contribution_ytd"),
             drafts,
             step=500,
             min_value=0,
@@ -438,8 +448,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     with atl_col2:
         _number(
             "Deductible IRA contribution YTD",
-            hh_key("deductible_ira_contribution_ytd"),
-            ytd.deductible_ira_contribution_ytd,
+            own("deductible_ira_contribution_ytd"),
+            ytd.owner_value(owner, "deductible_ira_contribution_ytd"),
             drafts,
             step=500,
             min_value=0,
@@ -458,8 +468,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     with crypto_col1:
         _number(
             "Crypto short-term gains YTD",
-            hh_key("crypto_stcg_ytd"),
-            ytd.crypto_stcg_ytd,
+            own("crypto_stcg_ytd"),
+            ytd.owner_value(owner, "crypto_stcg_ytd"),
             drafts,
             step=100,
             help="Koinly short-term capital gains. Ordinary-rate: hits brackets, MAGI, and NIIT.",
@@ -467,8 +477,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     with crypto_col2:
         _number(
             "Crypto long-term gains YTD",
-            hh_key("crypto_ltcg_ytd"),
-            ytd.crypto_ltcg_ytd,
+            own("crypto_ltcg_ytd"),
+            ytd.owner_value(owner, "crypto_ltcg_ytd"),
             drafts,
             step=100,
             help="Koinly long-term capital gains. Preferential-rate: hits MAGI and NIIT but not ordinary brackets.",
@@ -476,8 +486,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     with crypto_col3:
         _number(
             "Crypto income YTD (staking/DeFi)",
-            hh_key("crypto_income_ytd"),
-            ytd.crypto_income_ytd,
+            own("crypto_income_ytd"),
+            ytd.owner_value(owner, "crypto_income_ytd"),
             drafts,
             step=100,
             help="Koinly income report (staking, DeFi, airdrops). Ordinary income: hits brackets and MAGI.",
@@ -485,8 +495,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     with crypto_col4:
         _number(
             "Of which: lending interest",
-            hh_key("crypto_interest_ytd"),
-            ytd.crypto_interest_ytd,
+            own("crypto_interest_ytd"),
+            ytd.owner_value(owner, "crypto_interest_ytd"),
             drafts,
             step=100,
             min_value=0.0,
@@ -497,7 +507,7 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
 
     _render_save_discard(owner, drafts)
 
-    if multi:
+    if multi or any(ytd.household_value(f) for f in MANUAL_HOUSEHOLD_FIELDS):
         st.caption(_breakdown_caption(ytd))
     if ytd.manual_marks:
         st.markdown("##### Entered by hand")

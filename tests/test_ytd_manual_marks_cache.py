@@ -29,7 +29,7 @@ def test_legacy_cache_without_marks_loads_empty():
 
 def test_malformed_marks_are_dropped_not_fatal():
     data = ytd_to_dict(_marked())
-    data["manual_marks"]["you.interest_ytd"] = {"value": 1.0, "as_of": "2026-09-30"}
+    data["manual_marks"]["you.ira_distributions_ytd"] = {"value": 1.0, "as_of": "2026-09-30"}
     data["manual_marks"]["household.ltcg_ytd"] = {"value": "x", "as_of": "2026-09-30"}
     data["manual_marks"]["household.stcg_ytd"] = "garbage"
     loaded = ytd_from_dict(data)

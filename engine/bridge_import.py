@@ -57,7 +57,13 @@ from engine.upload_merge import (
     receiver_joint_value_is_set,
     sanitize_session_updates,
 )
-from models.ytd_income import OWNED_YTD_FIELDS, YTDSnapshot, iso_day, manual_key
+from models.ytd_income import (
+    MANUAL_HOUSEHOLD_FIELDS,
+    PERSON_YTD_FIELDS,
+    YTDSnapshot,
+    iso_day,
+    manual_key,
+)
 
 SlotName = Literal["you", "spouse"]
 _SLOTS: tuple[str, ...] = ("you", "spouse")
@@ -341,11 +347,11 @@ def _slot_ytd_after(
 
 def _ytd_fields(ytd: YTDSnapshot | None, slot: str) -> dict[str, float]:
     """The values a slot's YTD import touches, for preview diffs."""
-    names = (*OWNED_YTD_FIELDS, _CONVERSION_FIELD[slot])
+    names = (*PERSON_YTD_FIELDS, _CONVERSION_FIELD[slot])
     if ytd is None:
         return dict.fromkeys(names, 0.0)
     owned = ytd.by_owner.get(slot, {})
-    out = {f: float(owned.get(f, 0.0)) for f in OWNED_YTD_FIELDS}
+    out = {f: float(owned.get(f, 0.0)) for f in PERSON_YTD_FIELDS}
     if ytd.by_owner:
         # Redesign PR 1b: preview the person's withholding TOTAL (base + UBS).
         out["federal_withholding_ytd"] = ytd.withholding_total(slot)
@@ -678,6 +684,33 @@ def _may_replace_grants(
     return (snapshot.equity_grants_owner or operator) == slot
 
 
+def _kept_per_person_notices(
+    local_ytd: YTDSnapshot | None, bundle: BundleV5, ytd_slots: frozenset[str]
+) -> list[str]:
+    """Say which of a slot's per-person income fields the file did not carry and were kept.
+
+    A file from before those fields were per person (or one where the person
+    never entered them) leaves this instance's own values for the slot as they were.
+    """
+    if local_ytd is None:
+        return []
+    out: list[str] = []
+    for slot in sorted(ytd_slots):
+        incoming = bundle.slots[slot].ytd
+        held = local_ytd.by_owner.get(slot, {})
+        kept = [
+            f
+            for f in MANUAL_HOUSEHOLD_FIELDS
+            if incoming is not None and f not in incoming.values and abs(held.get(f, 0.0)) >= 0.005
+        ]
+        if kept:
+            out.append(
+                f"The file's {slot} slot does not carry {', '.join(kept)}, so the values "
+                f"already here for {slot} were kept."
+            )
+    return out
+
+
 def _apply_v5(
     bundle: BundleV5, local: LocalState, selected: frozenset[str], operator: str
 ) -> ImportResult:
@@ -693,6 +726,7 @@ def _apply_v5(
         snapshot.imported_from_bundle = True
     notices: list[str] = []
     ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected)
+    notices.extend(_kept_per_person_notices(local.ytd, bundle, ytd_slots))
     ytd = _apply_ytd(local.ytd, bundle, ytd_slots, operator)
 
     scalar_updates: dict[str, Any] = {}

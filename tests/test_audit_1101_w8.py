@@ -247,7 +247,7 @@ def test_f16_viewing_keeps_the_snapshot_date_and_the_stale_warning() -> None:
 
 def test_f16_save_still_dates_the_snapshot() -> None:
     at = _run_manual(YTDSnapshot(tax_year=_base_year(), snapshot_date=_OLD_DATE))
-    at.number_input(key="ytd_w_household_interest_ytd").set_value(2_500)
+    at.number_input(key="ytd_w_you_interest_ytd").set_value(2_500)
     at.button(key="ytd_manual_save").click().run()
     assert not at.exception, [e.value for e in at.exception]
     ytd = at.session_state["ytd_snapshot"]
