@@ -132,6 +132,9 @@ class TestPreviewCaption:
         for owner in ("you", "spouse", None):
             at = _app(owner=owner)
             _upload(at, _two_slot_from_spouse())
+            # Direct merge (a restore): a "spouse" planner would otherwise mirror
+            # this file by default, and a mirrored file reads viewer-relative.
+            at.radio(key="import_source").set_value("own").run()
             assert any(expected in c for c in _texts(at.caption)), (owner, _texts(at.caption))
 
     def test_v4_caption_says_the_file_cannot_declare_a_slot(self, bridge_env: dict) -> None:
@@ -219,6 +222,8 @@ class TestSlotControls:
         ``value=``, so the stash has to clear them when the upload changes."""
         at = _app(seed={"your_age": 61, "spouse_age": 50})
         _upload(at, _v5(exporter="you", scalars={"your_age": 60, "spouse_age": 40}))
+        # A restore of one's own file; the default for an unidentified file is mirroring.
+        at.radio(key="import_source").set_value("own").run()
         assert at.checkbox(key="import_slot_you").value is True
         assert at.checkbox(key="import_slot_spouse").value is False
 

@@ -5,10 +5,10 @@ stage 4. Renders an :class:`engine.bridge_import.ImportPlan` and collects the
 user's choices, in the same script run as the Apply button beneath it, so
 nothing is written until Apply is clicked.
 
-The labels here are ABSOLUTE: the ``you`` slot is "Your data" (the ``your_*``
-fields) on either person's planner, exactly as ``Household`` stores it. What
-the caption states comes from the file itself, never from this machine's
-instance identity.
+The labels are the ones of :mod:`engine.bridge_direction`: absolute for a direct
+merge (the ``you`` slot is "Your data", the ``your_*`` fields, exactly as
+``Household`` stores it), viewer-relative when the file from the spouse's
+planner was mirrored first ("Your data" / "Spouse data").
 """
 
 from __future__ import annotations
@@ -17,11 +17,16 @@ from typing import Any
 
 import streamlit as st
 
+from engine.bridge_direction import (
+    SOURCE_LABELS,
+    SPOUSE_COPY_OF_YOU_WARNING,
+    exporter_label,
+    slot_labels,
+)
 from engine.bridge_import import ImportPlan, SlotPlan
 
 SLOT_ORDER: tuple[str, ...] = ("you", "spouse")
-SLOT_LABELS: dict[str, str] = {"you": "Your data", "spouse": "Spouse's data"}
-_EXPORTER_LABELS: dict[str, str] = {"you": "You", "spouse": "Spouse"}
+SLOT_LABELS: dict[str, str] = slot_labels(False)
 _V4_SLOT_LABELS: dict[str, str] = {
     "spouse": "Spouse's slot",
     "you": "Your slot — restore my own backup",
@@ -70,6 +75,23 @@ def render_v4_slot_picker() -> str:
     return str(choice)
 
 
+def render_source_picker(default: str) -> str:
+    """ "This file is from:" for a v5 file; returns "own" or "spouse".
+
+    *default* is the preselection (:func:`engine.bridge_direction.default_source`);
+    the user can always change it.
+    """
+    options = list(SOURCE_LABELS)
+    choice = st.radio(
+        "This file is from:",
+        options,
+        index=options.index(default),
+        key="import_source",
+        format_func=SOURCE_LABELS.__getitem__,
+    )
+    return str(choice)
+
+
 def slot_details_markdown(sp: SlotPlan) -> str:
     """The markdown for one slot's changes.
 
@@ -103,8 +125,10 @@ def slot_details_markdown(sp: SlotPlan) -> str:
     return "\n\n".join(blocks) if blocks else "Nothing here would change."
 
 
-def _render_slot_details(sp: SlotPlan, *, show_freshness: bool) -> None:
-    label = SLOT_LABELS[sp.slot]
+def _render_slot_details(
+    sp: SlotPlan, *, show_freshness: bool, labels: dict[str, str] = SLOT_LABELS
+) -> None:
+    label = labels[sp.slot]
     st.markdown(slot_details_markdown(sp))
     if sp.stale is True:
         st.warning(
@@ -117,7 +141,39 @@ def _render_slot_details(sp: SlotPlan, *, show_freshness: bool) -> None:
         st.caption("Freshness unknown — one or both sides have no capture time to compare.")
 
 
-def render_import_preview(plan: ImportPlan) -> frozenset[str]:
+def _render_v5_slot_choice(
+    slot: str, declared_by: str | None, labels: dict[str, str], *, own_slot: str | None
+) -> bool:
+    """One v5 slot's checkbox and its notes; True when ticked.
+
+    *own_slot* is set for a mirrored file: the slot that is the exporter's copy
+    of this planner's owner, opt-in, with a warning whenever it is ticked.
+    """
+    is_exporters = slot == declared_by
+    ticked = st.checkbox(f"Import {labels[slot]}", value=is_exporters, key=f"import_slot_{slot}")
+    if slot == own_slot:
+        if ticked:
+            st.warning(SPOUSE_COPY_OF_YOU_WARNING)
+        else:
+            st.caption("This is your spouse's copy of your data — not imported unless you tick it.")
+    elif not is_exporters and declared_by is not None:
+        # No possessive built from the exporter label: "You's copy"
+        # read wrongly. The caption above already names the exporter.
+        st.caption(
+            f"This is a copy of {labels[slot]} held by the exporter, not "
+            "the original — tick it only to restore it (e.g. both people "
+            "from your own backup)."
+        )
+    return bool(ticked)
+
+
+def render_import_preview(
+    plan: ImportPlan,
+    *,
+    source: str | None = None,
+    flipped: bool = False,
+    local_owner: str = "you",
+) -> frozenset[str]:
     """Render *plan* and return the slots the user has selected for import.
 
     A v5 file gets one checkbox per slot it carries. Only the exporter's own
@@ -126,12 +182,18 @@ def render_import_preview(plan: ImportPlan) -> frozenset[str]:
     opt-in -- one Apply click must never overwrite the receiver's own figures.
     A v4 file carries exactly one slot, already chosen by
     :func:`render_v4_slot_picker`, so there is nothing to deselect.
+
+    *source* ("own"/"spouse") and *flipped* come from the import's direction
+    (:mod:`engine.bridge_direction`). When *flipped*, *plan* describes the
+    mirrored file: the *local_owner* slot is the exporter's copy of THIS
+    planner's owner, and ticking it always shows a warning.
     """
+    labels = slot_labels(flipped)
     ordered = [s for s in SLOT_ORDER if s in plan.slots]
     if plan.version == "v5" and plan.declared_by is not None:
-        contents = ", ".join(SLOT_LABELS[s] for s in ordered)
+        contents = ", ".join(labels[s] for s in ordered)
         st.caption(
-            f"This file was exported by **{_EXPORTER_LABELS[plan.declared_by]}** "
+            f"This file was exported by **{exporter_label(plan.declared_by, source)}** "
             f"and contains: {contents}."
         )
 
@@ -139,23 +201,13 @@ def render_import_preview(plan: ImportPlan) -> frozenset[str]:
     for slot in ordered:
         sp = plan.slots[slot]
         if plan.version == "v5":
-            is_exporters = slot == plan.declared_by
-            if st.checkbox(
-                f"Import {SLOT_LABELS[slot]}", value=is_exporters, key=f"import_slot_{slot}"
-            ):
+            own_slot = local_owner if flipped else None
+            if _render_v5_slot_choice(slot, plan.declared_by, labels, own_slot=own_slot):
                 selected.add(slot)
-            if not is_exporters and plan.declared_by is not None:
-                # No possessive built from the exporter label: "You's copy"
-                # read wrongly. The caption above already names the exporter.
-                st.caption(
-                    f"This is a copy of {SLOT_LABELS[slot]} held by the exporter, not "
-                    "the original — tick it only to restore it (e.g. both people "
-                    "from your own backup)."
-                )
         else:
-            st.markdown(f"**Into {SLOT_LABELS[slot]}**")
+            st.markdown(f"**Into {labels[slot]}**")
             selected.add(slot)
-        _render_slot_details(sp, show_freshness=plan.version == "v5")
+        _render_slot_details(sp, show_freshness=plan.version == "v5", labels=labels)
 
     household = plan.household
     if household.accounts_added or household.accounts_upserted:

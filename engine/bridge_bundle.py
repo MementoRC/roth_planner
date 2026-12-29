@@ -319,6 +319,7 @@ def build_bundle_v5(
     slot_captured_at: dict | None,
     now: str,
     grants_owner: str | None = None,
+    instance_id: str | None = None,
 ) -> dict:
     """Assemble a v5 envelope. Pure: inputs are deep-copied, never mutated.
 
@@ -387,7 +388,7 @@ def build_bundle_v5(
     }
     joint = {k: v for k, v in scalars.items() if k in _JOINT_SCALAR_KEYS}
 
-    return {
+    envelope: dict = {
         "format_version": BUNDLE_FORMAT_VERSION_V6,
         "exported_at": now,
         "exported_by": exporter,
@@ -395,6 +396,89 @@ def build_bundle_v5(
         "records": records,
         "joint": joint,
     }
+    if instance_id:
+        # Additive: lets an importer tell its own backup from another planner's file.
+        envelope["instance_id"] = instance_id
+    return envelope
+
+
+def _swap_slot(name: Any) -> Any:
+    """ "you" <-> "spouse"; anything else (household, unknown) is returned as is."""
+    return {"you": "spouse", "spouse": "you"}.get(name, name) if isinstance(name, str) else name
+
+
+def _swap_prefix(key: Any) -> Any:
+    """``your_x`` <-> ``spouse_x``; a key with neither prefix is returned as is."""
+    if not isinstance(key, str):
+        return key
+    for slot, prefix in SLOT_PREFIX.items():
+        if key.startswith(prefix):
+            return SLOT_PREFIX[_swap_slot(slot)] + key[len(prefix) :]
+    return key
+
+
+def _swap_owner_field(entry: Any) -> Any:
+    if isinstance(entry, dict) and "owner" in entry:
+        entry["owner"] = _swap_slot(entry["owner"])
+    return entry
+
+
+def _mirror_slot(slot: Any) -> Any:
+    if not isinstance(slot, dict):
+        return slot
+    scalars = slot.get("setup_scalars")
+    if isinstance(scalars, dict):
+        slot["setup_scalars"] = {_swap_prefix(k): v for k, v in scalars.items()}
+    ytd = slot.get("ytd")
+    if isinstance(ytd, dict):
+        events = ytd.get("income_events")
+        if isinstance(events, list):
+            for event in events:
+                _swap_owner_field(event)
+    return slot
+
+
+def _mirror_records(records: Any) -> Any:
+    if not isinstance(records, dict):
+        return records
+    portfolio = records.get("portfolio")
+    if isinstance(portfolio, list):
+        for account in portfolio:
+            _swap_owner_field(account)
+    ledger = records.get("ledger")
+    if isinstance(ledger, dict):
+        for section in ("koinly", "brokerage"):
+            by_owner = ledger.get(section)
+            if isinstance(by_owner, dict):
+                ledger[section] = {_swap_slot(o): payload for o, payload in by_owner.items()}
+    overrides = records.get("account_type_overrides")
+    if isinstance(overrides, dict):
+        for account_id, entry in _normalise_overrides(overrides).items():
+            overrides[account_id] = _swap_owner_field(entry)
+    return records
+
+
+def mirror_bundle(bundle: dict) -> dict:
+    """The same v5 envelope as the OTHER person's planner reads it. Pure.
+
+    Swaps everything keyed by person: the slot names, the ``your_``/``spouse_``
+    prefix of each slot's scalars, ``exported_by``, income-event owners,
+    ``records.portfolio`` owners, the ledger's per-owner keys and the
+    ``account_type_overrides`` owners (grants and per-slot YTD marks ride in
+    their slot, so the slot swap carries them). ``household`` owners, ``joint``
+    and personal strings inside records (account holder names, owner keys) are
+    left alone, as is ``instance_id``. ``mirror_bundle(mirror_bundle(b)) == b``;
+    the input is never mutated.
+    """
+    out = copy.deepcopy(bundle)
+    if "exported_by" in out:
+        out["exported_by"] = _swap_slot(out["exported_by"])
+    slots = out.get("slots")
+    if isinstance(slots, dict):
+        out["slots"] = {_swap_slot(name): _mirror_slot(slot) for name, slot in slots.items()}
+    if "records" in out:
+        out["records"] = _mirror_records(out["records"])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +585,7 @@ class BundleV5:
     records: Records
     joint: dict[str, Any]
     warnings: tuple[str, ...]
+    instance_id: str | None = None
 
 
 def _require_dict(value: Any, where: str) -> dict:
@@ -685,6 +770,7 @@ def parse_v5(raw: Any) -> BundleV5:
         else:
             warnings.append(f"joint: dropped unknown key {key!r}")
     exported_at = raw.get("exported_at")
+    instance_id = raw.get("instance_id")
     return BundleV5(
         exported_at=exported_at if isinstance(exported_at, str) else None,
         exported_by=exporter,
@@ -692,4 +778,5 @@ def parse_v5(raw: Any) -> BundleV5:
         records=records,
         joint=joint,
         warnings=tuple(warnings),
+        instance_id=instance_id if isinstance(instance_id, str) and instance_id else None,
     )

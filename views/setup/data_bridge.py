@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 from dataclasses import dataclass
@@ -16,10 +17,12 @@ from engine.bridge_bundle import (
     BundleV5,
     apply_bundle,
     classify_bundle,
+    mirror_bundle,
     parse_v5,
     read_bundle_ytd,
     read_format_version,
 )
+from engine.bridge_direction import default_source, should_flip
 from engine.bridge_import import (
     ImportPlan,
     ImportResult,
@@ -46,7 +49,13 @@ from engine.data_sources.committed import (
 from engine.data_sources.orchestrator import BUNDLE_SCALARS_KEY, stamp_bundle_scalars
 from engine.data_sources.record import discard_pdf_balance_candidates, record_magi_candidates
 from engine.demo_mode import is_demo_mode
-from engine.instance_identity import CorruptInstanceOwnerError, load_instance_owner
+from engine.instance_identity import (
+    CorruptInstanceOwnerError,
+    get_or_create_instance_id,
+    load_instance_owner,
+    load_known_sources,
+    remember_known_source,
+)
 from engine.pdf_ledger import load_ledger as _load_pdf_ledger
 from engine.pdf_ledger import save_ledger as _save_pdf_ledger
 from engine.portfolio_sync import PortfolioSnapshot, load_ytd_snapshot, save_ytd_snapshot
@@ -62,7 +71,12 @@ from models.ytd_income import YTDSnapshot
 from views._shared import auto_deselect_manual_entry, operator_slot
 from views._store_transaction import store_transaction
 
-from ._partials._import_preview import SLOT_ORDER, render_import_preview, render_v4_slot_picker
+from ._partials._import_preview import (
+    SLOT_ORDER,
+    render_import_preview,
+    render_source_picker,
+    render_v4_slot_picker,
+)
 from ._state import (
     _clear_personal_session_state,
     _portfolio_snapshot_from_dict,
@@ -348,6 +362,7 @@ _IMPORT_SLOT_WIDGET_KEYS: tuple[str, ...] = (
     "import_slot_you",
     "import_slot_spouse",
     "import_v4_slot",
+    "import_source",
 )
 
 
@@ -381,7 +396,7 @@ def _stash_upload(uploaded: object) -> bytes | None:
         or "_bundle_upload_bytes" not in st.session_state
     ):
         if st.session_state.get("_bundle_upload_id") != upload_id:
-            for key in _IMPORT_SLOT_WIDGET_KEYS:
+            for key in (*_IMPORT_SLOT_WIDGET_KEYS, "_import_source_seen"):
                 st.session_state.pop(key, None)
         st.session_state["_bundle_upload_bytes"] = uploaded.getvalue()  # type: ignore[attr-defined]
         st.session_state["_bundle_upload_id"] = upload_id
@@ -541,6 +556,31 @@ class _ReadyImport:
     selected: frozenset[str]
     local: LocalState
     operator: str
+    # v5 only: the chosen direction ("own"/"spouse"), and the file's instance id.
+    source: str | None = None
+    file_instance_id: str | None = None
+
+
+def _known_sources() -> tuple[str, dict[str, str]]:
+    """This planner's instance id and remembered file sources.
+
+    A corrupt identity record degrades to "no id, nothing remembered" (every
+    file then preselects Spouse); the identity gate is where the user fixes it.
+    """
+    try:
+        return get_or_create_instance_id(), load_known_sources()
+    except CorruptInstanceOwnerError:
+        return "", {}
+
+
+def _remember_source(ready: _ReadyImport) -> None:
+    """Remember the chosen direction for this file's planner id (v5 files that carry one).
+
+    A corrupt identity record only means the choice is not remembered.
+    """
+    if ready.source and ready.file_instance_id:
+        with contextlib.suppress(CorruptInstanceOwnerError):
+            remember_known_source(ready.file_instance_id, ready.source)
 
 
 def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _ReadyImport | None:
@@ -567,10 +607,31 @@ def _preview_upload(upload_bytes: bytes, privkey: bytes | None, name: str) -> _R
         return None
     v4_target = render_v4_slot_picker() if version == "v4" else "spouse"
     operator = operator_slot()
+    source: str | None = None
+    file_instance_id: str | None = None
+    flipped = False
+    if isinstance(bundle, BundleV5):
+        file_instance_id = bundle.instance_id
+        local_id, remembered = _known_sources()
+        source = render_source_picker(default_source(file_instance_id, local_id, remembered))
+        if st.session_state.get("_import_source_seen") not in (None, source):
+            # The slot ticks default per direction (the exporter's slot); keyed
+            # checkboxes ignore a changed default, so drop the stale ticks.
+            for key in ("import_slot_you", "import_slot_spouse"):
+                st.session_state.pop(key, None)
+        st.session_state["_import_source_seen"] = source
+        if should_flip(source, bundle.exported_by, operator):
+            # The file is the spouse's planner's, whose "Me" is this planner's
+            # spouse: mirror it so plan/apply run unchanged on local roles.
+            data = mirror_bundle(data)
+            bundle = parse_v5(data)
+            flipped = True
     local = _local_state()
     plan = plan_import(bundle, local, v4_target=v4_target, operator=operator)
-    selected = render_import_preview(plan)
-    return _ReadyImport(version, bundle, data, plan, selected, local, operator)
+    selected = render_import_preview(plan, source=source, flipped=flipped, local_owner=operator)
+    return _ReadyImport(
+        version, bundle, data, plan, selected, local, operator, source, file_instance_id
+    )
 
 
 def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
@@ -868,6 +929,9 @@ def _handle_personal_uploads() -> None:
         # A disabled button cannot be clicked in a browser, but its stale value
         # can still read True, so the handler honours the same condition.
         if apply_clicked and not apply_disabled and ready is not None and bundle_file is not None:
+            # Before the apply, which ends in st.rerun(): a refused import
+            # still records where the user said the file came from.
+            _remember_source(ready)
             _apply_ready_import(ready, bundle_file.name)
         if col_b.button("Reset to demo", key="reset_demo", use_container_width=True):
             _clear_personal_session_state()
@@ -1059,6 +1123,7 @@ def _handle_personal_exports() -> None:
                     exporter=export_owner,
                     slot_captured_at=_slot_captured_at(),
                     now=export_now,
+                    instance_id=get_or_create_instance_id(),
                 )
                 payload = json.dumps(bundle).encode("utf-8")
                 export_data: bytes = seal(payload, pubkey)
