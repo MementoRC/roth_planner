@@ -808,9 +808,17 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
 
     Either way the ledger-derived fields still combine both people.
     """
+    sections = ("brokerage", "koinly")
     if ready.version == "v5":
         if result.ytd is not None:
             st.session_state["ytd_snapshot"] = result.ytd
+        # A slot-only import leaves the local household amounts in place:
+        # re-derive only a ledger section that the import changed.
+        sections = tuple(
+            name
+            for name in sections
+            if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
+        )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
         incoming_ytd = result.ytd
@@ -823,7 +831,9 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # no saved YTD snapshot to load, so without this seed the re-derive was
         # a permanent no-op in the browser.
         st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
-    return _rederive_ytd_from_ledger(result.ledger)
+    if not sections:
+        return None
+    return _rederive_ytd_from_ledger(result.ledger, sections=sections)
 
 
 def slots_with_replaced_accounts(plan: ImportPlan, selected: frozenset[str]) -> list[str]:
@@ -1116,7 +1126,9 @@ def _handle_personal_uploads() -> None:
                 st.rerun()
 
 
-def _rederive_ytd_from_ledger(ledger: object) -> list[str] | None:
+def _rederive_ytd_from_ledger(
+    ledger: object, *, sections: tuple[str, ...] = ("brokerage", "koinly")
+) -> list[str] | None:
     """Re-derive brokerage + Koinly YTD fields onto the session snapshot after an import.
 
     Mirrors the exact field assignments in ``views/ytd_income.py`` (scan-folder
@@ -1137,18 +1149,22 @@ def _rederive_ytd_from_ledger(ledger: object) -> list[str] | None:
         latest_brokerage_period_end,
     )
     from engine.portfolio_sync.ytd import apply_brokerage_totals
-    from models.ytd_income import describe_kept_manual
+    from models.ytd_income import HOUSEHOLD, describe_kept_manual
 
     snap = st.session_state.get("ytd_snapshot")
     if snap is None:
         return None
 
-    brokerage_totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
-    apply_brokerage_totals(snap, brokerage_totals)
-    kept = snap.settle_manual_marks(
-        as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
-    )
-    kept += apply_koinly_totals(snap, ledger)  # type: ignore[arg-type]
+    kept: tuple[str, ...] = ()
+    if "brokerage" in sections:
+        brokerage_totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
+        apply_brokerage_totals(snap, brokerage_totals)
+        kept = snap.settle_manual_marks(
+            as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
+            owner=HOUSEHOLD,
+        )
+    if "koinly" in sections:
+        kept += apply_koinly_totals(snap, ledger)  # type: ignore[arg-type]
     snap.with_snapshot_date()
     st.session_state["ytd_snapshot"] = snap
     save_ytd_snapshot(snap)

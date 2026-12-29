@@ -97,10 +97,10 @@ def test_f24_manual_entry_caption_reads_yours() -> None:
     at.session_state["ytd_manual_entry"] = True
     at.run()
     assert not at.exception, [e.value for e in at.exception]
-    captions = [c.value for c in at.caption if "Wages" in c.value]
+    captions = [c.value for c in at.caption if "Every figure below" in c.value]
     assert captions, [c.value for c in at.caption]
     assert "You's" not in captions[0]
-    assert "below are yours." in captions[0]
+    assert "below is yours." in captions[0]
 
 
 # --- F-25: small values never read "$0.0M" -----------------------------------

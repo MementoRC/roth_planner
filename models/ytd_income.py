@@ -72,15 +72,19 @@ def _check_owner(owner: str) -> None:
 
 
 def _check_owned_fields(names: Any) -> None:
-    unknown = sorted(set(names) - set(OWNED_YTD_FIELDS))
+    unknown = sorted(set(names) - set(PERSON_YTD_FIELDS))
     if unknown:
         raise ValueError(
-            f"not per-owner YTD fields: {unknown}; expected a subset of {OWNED_YTD_FIELDS}"
+            f"not per-owner YTD fields: {unknown}; expected a subset of {PERSON_YTD_FIELDS}"
         )
 
 
-# Redesign PR 1b: household-wide fields the manual-entry form sets by hand.
-# Per-person hand entries use OWNED_YTD_FIELDS keyed by owner instead.
+# Fields the manual-entry form sets by hand. Every one is per person: the value
+# lives in by_owner[owner], and the snapshot attribute is the TOTAL
+# (you + spouse + household bucket). The bucket (``YTDSnapshot.household_bucket``)
+# holds what non-manual paths write (PDF statements, portfolio sync, Koinly):
+# those keep assigning the plain attribute and land in the bucket.
+# "household.<field>" manual marks refer to the bucket.
 MANUAL_HOUSEHOLD_FIELDS: tuple[str, ...] = (
     "nec_income_ytd",
     "ltcg_ytd",
@@ -99,6 +103,19 @@ MANUAL_HOUSEHOLD_FIELDS: tuple[str, ...] = (
     "crypto_interest_ytd",
 )
 HOUSEHOLD = "household"
+# Every field a person can hold in by_owner (and a v5 slot's ytd.values can carry).
+PERSON_YTD_FIELDS: tuple[str, ...] = (*OWNED_YTD_FIELDS, *MANUAL_HOUSEHOLD_FIELDS)
+_BUCKET_FIELD_SET: frozenset[str] = frozenset(MANUAL_HOUSEHOLD_FIELDS)
+# Above-the-line adjustments are subtracted from income, so they never go negative.
+_NONNEGATIVE_FIELDS: frozenset[str] = frozenset(
+    {"hsa_contribution_ytd", "deductible_ira_contribution_ytd"}
+)
+
+
+def _floor(field_name: str, value: float) -> float:
+    return max(0.0, value) if field_name in _NONNEGATIVE_FIELDS else value
+
+
 # Non-field attributes the FinExtract option-exercise sync sets on a snapshot
 # (engine/portfolio_sync/exercises.py: per-grant spread and sale info). They are
 # transient by design -- never saved -- but every copy helper below carries them,
@@ -392,6 +409,28 @@ class YTDSnapshot:
     # v5 bridge carries it as a separate optional key.
     ubs_withholding_by_owner: dict[str, float] = field(default_factory=dict)
 
+    # The household part of the MANUAL_HOUSEHOLD_FIELDS totals: what PDF
+    # statements, portfolio sync and Koinly wrote. None = unattributed snapshot
+    # (by_owner empty), whose plain attributes ARE the household values. On an
+    # attributed snapshot each such attribute is DERIVED as
+    # you + spouse + bucket, and assigning the attribute writes the bucket.
+    # It is shared data: attribute_unowned never moves it into a person and a
+    # v5 import never touches it.
+    household_bucket: dict[str, float] | None = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Non-manual writers assign e.g. ``ytd.ltcg_ytd = total``. On an
+        # attributed snapshot that value is the HOUSEHOLD part, not the total.
+        # WARNING: this silent routing is kept for back compat only. New code
+        # must call set_household(); a plain assignment of a person's total
+        # here would land in the bucket and be double counted.
+        if name in _BUCKET_FIELD_SET and self.__dict__.get("household_bucket") is not None:
+            assert self.household_bucket is not None
+            self.household_bucket = {**self.household_bucket, name: float(value)}
+            self._recompute_owned_totals()
+            return
+        object.__setattr__(self, name, value)
+
     def __post_init__(self) -> None:
         # Non-negative guard (audit 2026-07-13, R1+R2): these two fields are
         # SUBTRACTED in above_the_line_adjustments_ytd. Without a floor, a
@@ -400,8 +439,8 @@ class YTDSnapshot:
         # at the model level so the invariant holds regardless of widget
         # config. ltcg_ytd/stcg_ytd are intentionally NOT clamped — they can
         # legitimately be negative (losses; see PR #368).
-        self.hsa_contribution_ytd = max(0.0, self.hsa_contribution_ytd)
-        self.deductible_ira_contribution_ytd = max(0.0, self.deductible_ira_contribution_ytd)
+        for name in _NONNEGATIVE_FIELDS:
+            object.__setattr__(self, name, _floor(name, getattr(self, name)))
         # Validate and deep-copy the per-owner store so a snapshot produced by
         # dataclasses.replace() never shares inner dicts with its source
         # (set_owned mutates in place).
@@ -409,8 +448,19 @@ class YTDSnapshot:
         for owner, slot in self.by_owner.items():
             _check_owner(owner)
             _check_owned_fields(slot)
-            normalised[owner] = {f: float(v) for f, v in slot.items()}
+            normalised[owner] = {f: _floor(f, float(v)) for f, v in slot.items()}
         self.by_owner = normalised
+        if self.by_owner:
+            # A snapshot built attributed without a bucket (an old saved one) keeps
+            # its top-level values as the household part: totals unchanged.
+            source = self.household_bucket
+            if source is None:
+                source = {f: getattr(self, f) for f in MANUAL_HOUSEHOLD_FIELDS}
+            self.household_bucket = {
+                f: _floor(f, float(v)) for f, v in source.items() if f in _BUCKET_FIELD_SET
+            }
+        else:
+            self.household_bucket = None
         for key in self.manual_marks:
             split_manual_key(key)
         self.manual_marks = dict(self.manual_marks)
@@ -425,6 +475,12 @@ class YTDSnapshot:
 
     def _copy(self, **fields: Any) -> YTDSnapshot:
         """dataclasses.replace() that also carries TRANSIENT_ATTRS (audit-1008 F-87)."""
+        if self.by_owner and self.household_bucket is not None:
+            # An attributed snapshot's plain attributes are derived totals, so a
+            # value passed for one is the household part: route it to the bucket.
+            routed = {k: float(fields.pop(k)) for k in list(fields) if k in _BUCKET_FIELD_SET}
+            if routed:
+                fields["household_bucket"] = {**self.household_bucket, **routed}
         out = replace(self, **fields)
         for name in TRANSIENT_ATTRS:
             value = getattr(self, name, None)
@@ -435,16 +491,34 @@ class YTDSnapshot:
     def _recompute_owned_totals(self) -> None:
         if not self.by_owner:
             return
-        for f in OWNED_YTD_FIELDS:
-            setattr(self, f, sum(slot.get(f, 0.0) for slot in self.by_owner.values()))
+        bucket = self.household_bucket or {}
+        for f in PERSON_YTD_FIELDS:
+            total = sum(slot.get(f, 0.0) for slot in self.by_owner.values())
+            if f in _BUCKET_FIELD_SET:
+                total += bucket.get(f, 0.0)
+            object.__setattr__(self, f, total)
         # Redesign PR 1b: the slots hold BASE withholding; add the UBS components.
         self.federal_withholding_ytd += sum(self.ubs_withholding_by_owner.values())
+
+    def household_value(self, field_name: str) -> float:
+        """The household-bucket part of one MANUAL_HOUSEHOLD_FIELDS value.
+
+        An unattributed snapshot has no persons, so its plain attribute is
+        entirely household.
+        """
+        if field_name not in _BUCKET_FIELD_SET:
+            raise ValueError(f"{field_name!r} has no household bucket")
+        if self.household_bucket is None:
+            return float(getattr(self, field_name))
+        return float(self.household_bucket.get(field_name, 0.0))
 
     def attribute_unowned(self, owner: str) -> YTDSnapshot:
         """Return a copy whose legacy household totals are attributed to *owner*.
 
         No-op (returns an equal copy) when the snapshot is already attributed.
-        Household totals are unchanged either way.
+        Household totals are unchanged either way. Only the OWNED_YTD_FIELDS
+        move to *owner*; the MANUAL_HOUSEHOLD_FIELDS stay in the household
+        bucket (shared data).
         """
         _check_owner(owner)
         if self.by_owner:
@@ -454,16 +528,26 @@ class YTDSnapshot:
     def replace_owner_values(self, owner: str, values: dict[str, float]) -> YTDSnapshot:
         """Return a copy whose *owner* slot is REPLACED by *values* (never added).
 
-        Fields absent from *values* become 0 for that owner, so re-applying the
-        same values is idempotent. The snapshot must already be attributed --
-        on a legacy snapshot this would silently discard the stored totals.
+        OWNED_YTD_FIELDS absent from *values* become 0 for that owner, so
+        re-applying the same values is idempotent. A MANUAL_HOUSEHOLD_FIELDS
+        field absent from *values* (a bundle from before those were per
+        person) keeps the owner's current value. The household bucket is never
+        touched. The snapshot must already be attributed -- on a legacy
+        snapshot this would silently discard the stored totals.
         """
         _check_owner(owner)
         _check_owned_fields(values)
         if not self.by_owner:
             raise ValueError("snapshot is unattributed; call attribute_unowned(owner) first")
+        current = self.by_owner.get(owner, {})
+        new_slot = {f: float(values.get(f, 0.0)) for f in OWNED_YTD_FIELDS}
+        for f in MANUAL_HOUSEHOLD_FIELDS:
+            if f in values:
+                new_slot[f] = float(values[f])
+            elif f in current:
+                new_slot[f] = current[f]
         new_store = dict(self.by_owner)
-        new_store[owner] = {f: float(values.get(f, 0.0)) for f in OWNED_YTD_FIELDS}
+        new_store[owner] = new_slot
         return self._copy(by_owner=new_store)
 
     def set_owned(self, owner: str, **values: float) -> None:
@@ -479,7 +563,7 @@ class YTDSnapshot:
                 setattr(self, f, float(v))
             return
         new_store = {o: dict(slot) for o, slot in self.by_owner.items()}
-        new_store.setdefault(owner, {}).update({f: float(v) for f, v in values.items()})
+        new_store.setdefault(owner, {}).update({f: _floor(f, float(v)) for f, v in values.items()})
         self.by_owner = new_store
         self._recompute_owned_totals()
 
@@ -507,6 +591,7 @@ class YTDSnapshot:
         """
         _check_owner(owner)
         if not self.by_owner:
+            self.household_bucket = {f: float(getattr(self, f)) for f in MANUAL_HOUSEHOLD_FIELDS}
             self.by_owner = {owner: {f: float(getattr(self, f)) for f in OWNED_YTD_FIELDS}}
         self.ubs_withholding_by_owner = {**self.ubs_withholding_by_owner, owner: float(amount)}
         self._recompute_owned_totals()
@@ -519,12 +604,17 @@ class YTDSnapshot:
         household: dict[str, float],
         as_of: str,
         note: str = "",
+        operator: str = "you",
     ) -> YTDSnapshot:
         """Return a copy with hand-entered values written and marked (redesign PR 1b).
 
+        A manual household bucket value moves out only on a save for *operator*
+        (the local planner owner: old household entries were theirs).
+
         Only values that differ from what is stored are written and marked.
-        *owned* lands in *owner*'s slot exactly as typed -- never "household
-        total minus the other owners", so no typed value can be floored away.
+        *owned* (any PERSON_YTD_FIELDS) lands in *owner*'s slot exactly as
+        typed -- never "household total minus the other owners", so no typed
+        value can be floored away. *household* writes the household bucket.
         Requires an attributed snapshot when *owned* is non-empty.
         """
         _check_owner(owner)
@@ -540,33 +630,71 @@ class YTDSnapshot:
         changed: dict[str, Any] = {
             f: float(v)
             for f, v in household.items()
-            if abs(getattr(self, f) - float(v)) >= _SAME_VALUE
+            if abs(self.household_value(f) - float(v)) >= _SAME_VALUE
         }
         out = self._copy(**changed)  # re-runs __post_init__ (HSA/IRA clamp)
         for f in changed:
-            if abs(getattr(self, f) - getattr(out, f)) >= _SAME_VALUE:
-                out.manual_marks[manual_key(f)] = ManualMark(getattr(out, f), as_of, note)
+            if abs(self.household_value(f) - out.household_value(f)) >= _SAME_VALUE:
+                out.manual_marks[manual_key(f)] = ManualMark(out.household_value(f), as_of, note)
         for f, v in owned.items():
             if abs(out.owner_value(owner, f) - float(v)) >= _SAME_VALUE:
                 out.set_owned(owner, **{f: float(v)})
-                out.manual_marks[manual_key(f, owner)] = ManualMark(float(v), as_of, note)
+                out.manual_marks[manual_key(f, owner)] = ManualMark(
+                    out.owner_value(owner, f), as_of, note
+                )
+                if owner == operator:
+                    out._move_out_manual_household(f, float(v))
         return out
+
+    def _move_out_manual_household(self, field_name: str, person_value: float) -> None:
+        """Zero a manual-origin household bucket value a person now owns (no double count).
+
+        Only a bucket value that still equals its household mark (hand-entered)
+        AND equals the value just saved for the person (the same figure entered
+        twice) moves; an unmarked or differing one (PDF/sync origin, or a
+        different figure that is meant to add) is left alone.
+        The caller finds the moved fields by the household mark that vanished.
+        """
+        if field_name not in _BUCKET_FIELD_SET or self.household_bucket is None:
+            return
+        key = manual_key(field_name)
+        mark = self.manual_marks.get(key)
+        bucket_value = self.household_bucket.get(field_name, 0.0)
+        if mark is None or bucket_value == 0.0 or abs(bucket_value - mark.value) >= _SAME_VALUE:
+            return
+        if abs(bucket_value - person_value) >= _SAME_VALUE:
+            return
+        self.set_household(field_name, 0.0)
+        del self.manual_marks[key]
+
+    def set_household(self, field_name: str, value: float) -> None:
+        """IN PLACE: write the household part of a MANUAL_HOUSEHOLD_FIELDS value.
+
+        On an unattributed snapshot this is the plain attribute; on an
+        attributed one it is the household bucket (the total stays
+        you + spouse + bucket). Prefer this over plain assignment.
+        """
+        if field_name not in _BUCKET_FIELD_SET:
+            raise ValueError(f"{field_name!r} has no household bucket")
+        setattr(self, field_name, float(value))
 
     def manual_value(self, key: str) -> float:
         """The live value a manual_key() refers to (the BASE for withholding)."""
         owner, field_name = split_manual_key(key)
         if owner == HOUSEHOLD:
-            return float(getattr(self, field_name))
+            return self.household_value(field_name)
         return self.owner_value(owner, field_name)
 
     def _write_manual_value(self, key: str, value: float) -> None:
         owner, field_name = split_manual_key(key)
         if owner == HOUSEHOLD:
-            setattr(self, field_name, value)
+            self.set_household(field_name, value)
         else:
             self.set_owned(owner, **{field_name: value})
 
-    def settle_manual_marks(self, *, as_of: str | None) -> tuple[str, ...]:
+    def settle_manual_marks(
+        self, *, as_of: str | None, owner: str | None = None
+    ) -> tuple[str, ...]:
         """Reconcile hand-entered values with what an import just wrote. IN PLACE.
 
         Call right after an import writer, with the date the imported data is
@@ -575,13 +703,15 @@ class YTDSnapshot:
         is restored and keeps its mark; otherwise the import supersedes it and
         the mark is dropped. An undated import (None/"") supersedes, which is
         the pre-PR-1b behaviour; so does an unparsable date. Returns the keys
-        restored.
+        restored. With *owner*, only marks in that slot are reconciled.
         """
         cutoff = iso_day(as_of)
         kept: dict[str, ManualMark] = {}
         restored: list[str] = []
         for key, mark in self.manual_marks.items():
-            if abs(self.manual_value(key) - mark.value) < _SAME_VALUE:
+            if (owner is not None and split_manual_key(key)[0] != owner) or (
+                abs(self.manual_value(key) - mark.value) < _SAME_VALUE
+            ):
                 kept[key] = mark
             elif cutoff and mark.as_of > cutoff:
                 self._write_manual_value(key, mark.value)

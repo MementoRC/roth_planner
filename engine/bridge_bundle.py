@@ -1,6 +1,7 @@
 """Pure build/parse/apply for the consolidated .enc data bridge. No Streamlit imports."""
 
 import copy
+import math
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
@@ -11,7 +12,7 @@ from engine.portfolio_sync.shapes import AccountSummary, EquityGrant, account_su
 from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
 from models.legacy_keys import migrate_legacy_keys
 from models.ytd_income import (
-    OWNED_YTD_FIELDS,
+    PERSON_YTD_FIELDS,
     IncomeEvent,
     ManualMark,
     manual_mark_from_dict,
@@ -283,9 +284,11 @@ def _slot_ytd(ytd, slot: str) -> dict | None:
     if ytd is None:
         return None
     payload: dict = {
-        "values": {f: v for f, v in ytd.by_owner.get(slot, {}).items() if f in OWNED_YTD_FIELDS},
+        # Per-person fields only: the household bucket never travels.
+        "values": {f: v for f, v in ytd.by_owner.get(slot, {}).items() if f in PERSON_YTD_FIELDS},
         "ira_conversions": float(getattr(ytd, _CONVERSION_FIELD[slot])),
         "income_events": [asdict(e) for e in ytd.income_events if e.owner == slot],
+        "tax_year": ytd.tax_year,
     }
     # Redesign PR 1b: values.federal_withholding_ytd stays the person's TOTAL so
     # builds before 1b read the right number; ubs_federal_withholding lets newer
@@ -297,7 +300,7 @@ def _slot_ytd(ytd, slot: str) -> dict | None:
         payload["ubs_federal_withholding"] = ubs
     # Redesign PR 1b: provenance of this person's hand-entered values. Optional
     # and emitted only when present: builds before 1b ignore unknown keys here.
-    # Household marks stay local (household YTD fields never travel in v5).
+    # Household marks stay local (the household bucket never travels in v5).
     manual = {}
     for key, mark in sorted(ytd.manual_marks.items()):
         owner, field_name = split_manual_key(key)
@@ -610,6 +613,7 @@ class SlotYtd:
     income_events: tuple[IncomeEvent, ...]
     manual: dict[str, ManualMark] = field(default_factory=dict)
     ubs_federal_withholding: float | None = None
+    tax_year: int | None = None
 
 
 @dataclass(frozen=True)
@@ -657,13 +661,18 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
     raw = _require_dict(raw, f"slots.{slot}.ytd")
     values: dict[str, float] = {}
     for name, value in _require_dict(raw.get("values", {}), f"slots.{slot}.ytd.values").items():
-        if name not in OWNED_YTD_FIELDS or isinstance(value, bool):
+        if name not in PERSON_YTD_FIELDS or isinstance(value, bool):
             warnings.append(f"slots.{slot}.ytd: dropped non per-person field {name!r}")
             continue
         try:
-            values[name] = float(value)
+            number = float(value)
         except (TypeError, ValueError):
             warnings.append(f"slots.{slot}.ytd: dropped non-numeric {name!r}")
+            continue
+        if not math.isfinite(number):
+            warnings.append(f"slots.{slot}.ytd: dropped non-finite {name!r}")
+            continue
+        values[name] = number
     try:
         conversions = float(raw.get("ira_conversions", 0.0))
     except (TypeError, ValueError) as exc:
@@ -700,11 +709,14 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
         raw_manual = {}
     for name, entry in raw_manual.items():
         mark = manual_mark_from_dict(entry)
-        if name not in OWNED_YTD_FIELDS or mark is None:
+        if name not in PERSON_YTD_FIELDS or mark is None:
             warnings.append(f"slots.{slot}.ytd: dropped malformed manual-entry provenance {name!r}")
             continue
         manual[name] = mark
+    raw_year = raw.get("tax_year")
+    tax_year = raw_year if type(raw_year) is int else None
     return SlotYtd(
+        tax_year=tax_year,
         values=values,
         ira_conversions=conversions,
         income_events=tuple(events),

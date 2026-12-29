@@ -57,7 +57,13 @@ from engine.upload_merge import (
     receiver_joint_value_is_set,
     sanitize_session_updates,
 )
-from models.ytd_income import OWNED_YTD_FIELDS, YTDSnapshot, iso_day, manual_key
+from models.ytd_income import (
+    MANUAL_HOUSEHOLD_FIELDS,
+    PERSON_YTD_FIELDS,
+    YTDSnapshot,
+    iso_day,
+    manual_key,
+)
 
 SlotName = Literal["you", "spouse"]
 _SLOTS: tuple[str, ...] = ("you", "spouse")
@@ -216,10 +222,39 @@ def _applies_records(bundle: BundleV5, slot: str) -> bool:
     return slot == bundle.exported_by or _slot_has_records(bundle, slot)
 
 
-def _applies_ytd(bundle: BundleV5, slot: str) -> bool:
-    """Same rule for YTD: a zero-filled other-slot ytd is "nothing known", not zeros."""
+def _foreign_ytd_year(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None) -> int | None:
+    """The slot's YTD tax year when it differs from the local snapshot's, else None.
+
+    Only an explicit integer ``tax_year`` counts; a slot without one (an older
+    file) is legacy and imports unchecked, as does any import with no local YTD.
+    """
     payload = bundle.slots[slot].ytd
-    if payload is None:
+    if payload is None or local_ytd is None:
+        return None
+    year = payload.tax_year
+    if year is None or year == local_ytd.tax_year:
+        return None
+    return year
+
+
+def _year_notice(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None) -> str | None:
+    year = _foreign_ytd_year(bundle, slot, local_ytd)
+    payload = bundle.slots[slot].ytd
+    if year is None or local_ytd is None or payload is None:
+        return None
+    if not (payload.values or payload.income_events or payload.ira_conversions):
+        return None  # nothing to skip, so nothing to warn about
+    who = "Spouse" if slot == "spouse" else "You"
+    return f"{who}'s year-to-date figures are for {year}, not {local_ytd.tax_year}; not imported"
+
+
+def _applies_ytd(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None = None) -> bool:
+    """Same rule for YTD: a zero-filled other-slot ytd is "nothing known", not zeros.
+
+    A slot whose tax year is not the local snapshot's year is skipped.
+    """
+    payload = bundle.slots[slot].ytd
+    if payload is None or _foreign_ytd_year(bundle, slot, local_ytd) is not None:
         return False
     if slot == bundle.exported_by:
         return True
@@ -319,7 +354,7 @@ def _slot_ytd_after(
         values["federal_withholding_ytd"] = _pre_1b_withholding_base(base, slot, payload)
     out = base.replace_owner_values(slot, values)
     out = replace(out, ubs_withholding_by_owner=components)
-    kept = set(out.settle_manual_marks(as_of=as_of))
+    kept = set(out.settle_manual_marks(as_of=as_of, owner=slot))
     cutoff = as_of or date.today().isoformat()
     for name, mark in payload.manual.items():
         key = manual_key(name, slot)
@@ -341,11 +376,11 @@ def _slot_ytd_after(
 
 def _ytd_fields(ytd: YTDSnapshot | None, slot: str) -> dict[str, float]:
     """The values a slot's YTD import touches, for preview diffs."""
-    names = (*OWNED_YTD_FIELDS, _CONVERSION_FIELD[slot])
+    names = (*PERSON_YTD_FIELDS, _CONVERSION_FIELD[slot])
     if ytd is None:
         return dict.fromkeys(names, 0.0)
     owned = ytd.by_owner.get(slot, {})
-    out = {f: float(owned.get(f, 0.0)) for f in OWNED_YTD_FIELDS}
+    out = {f: float(owned.get(f, 0.0)) for f in PERSON_YTD_FIELDS}
     if ytd.by_owner:
         # Redesign PR 1b: preview the person's withholding TOTAL (base + UBS).
         out["federal_withholding_ytd"] = ytd.withholding_total(slot)
@@ -378,7 +413,7 @@ def _plan_v5_slot(
     )
 
     ytd_writes: dict[str, tuple[float, float]] = {}
-    if _applies_ytd(bundle, slot) and payload.ytd is not None:
+    if _applies_ytd(bundle, slot, local.ytd) and payload.ytd is not None:
         # Same legacy migration apply performs (plan R5): an unattributed
         # local total belongs to the operator before any slot is replaced.
         base = (local.ytd or YTDSnapshot()).attribute_unowned(operator)
@@ -418,10 +453,13 @@ def _plan_v5(bundle: BundleV5, local: LocalState, operator: str) -> ImportPlan:
     slots: dict[str, SlotPlan] = {}
     for slot, payload in bundle.slots.items():
         slots[slot] = _plan_v5_slot(bundle, slot, payload, local, operator)
-        if _applies_ytd(bundle, slot):
+        if _applies_ytd(bundle, slot, local.ytd):
             low = _pre_1b_withholding_warning(local.ytd, slot, payload.ytd)
             if low:
                 warnings.append(low)
+        year_note = _year_notice(bundle, slot, local.ytd)
+        if year_note:
+            warnings.append(year_note)
         if not _applies_records(bundle, slot):
             warnings.append(
                 f"The {slot} slot carries no accounts or ledger rows; "
@@ -678,12 +716,39 @@ def _may_replace_grants(
     return (snapshot.equity_grants_owner or operator) == slot
 
 
+def _kept_per_person_notices(
+    local_ytd: YTDSnapshot | None, bundle: BundleV5, ytd_slots: frozenset[str]
+) -> list[str]:
+    """Say which of a slot's per-person income fields the file did not carry and were kept.
+
+    A file from before those fields were per person (or one where the person
+    never entered them) leaves this instance's own values for the slot as they were.
+    """
+    if local_ytd is None:
+        return []
+    out: list[str] = []
+    for slot in sorted(ytd_slots):
+        incoming = bundle.slots[slot].ytd
+        held = local_ytd.by_owner.get(slot, {})
+        kept = [
+            f
+            for f in MANUAL_HOUSEHOLD_FIELDS
+            if incoming is not None and f not in incoming.values and abs(held.get(f, 0.0)) >= 0.005
+        ]
+        if kept:
+            out.append(
+                f"The file's {slot} slot does not carry {', '.join(kept)}, so the values "
+                f"already here for {slot} were kept."
+            )
+    return out
+
+
 def _apply_v5(
     bundle: BundleV5, local: LocalState, selected: frozenset[str], operator: str
 ) -> ImportResult:
     any_selected = bool(selected)
     record_slots = frozenset(s for s in selected if _applies_records(bundle, s))
-    ytd_slots = frozenset(s for s in selected if _applies_ytd(bundle, s))
+    ytd_slots = frozenset(s for s in selected if _applies_ytd(bundle, s, local.ytd))
 
     snapshot = copy.deepcopy(local.snapshot) if local.snapshot is not None else PortfolioSnapshot()
     _apply_accounts(snapshot, bundle, record_slots, any_selected)
@@ -693,6 +758,8 @@ def _apply_v5(
         snapshot.imported_from_bundle = True
     notices: list[str] = []
     ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected)
+    notices.extend(_kept_per_person_notices(local.ytd, bundle, ytd_slots))
+    notices.extend(n for s in sorted(selected) if (n := _year_notice(bundle, s, local.ytd)))
     ytd = _apply_ytd(local.ytd, bundle, ytd_slots, operator)
 
     scalar_updates: dict[str, Any] = {}

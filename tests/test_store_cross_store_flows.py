@@ -251,7 +251,7 @@ def test_a_bridge_import_that_fails_last_changes_no_store_and_stages_nothing(sto
     ready = SimpleNamespace(
         bundle=None,
         plan=None,
-        local=SimpleNamespace(account_type_overrides={}, slot_captured_at={}),
+        local=SimpleNamespace(account_type_overrides={}, slot_captured_at={}, ledger={}),
         selected=frozenset(),
         operator=None,
         data={"sections": {"setup_scalars": {}}},
@@ -305,7 +305,7 @@ def _kept_manual_import(monkeypatch, session: dict, warnings: list) -> tuple:
     ready = SimpleNamespace(
         bundle=None,
         plan=None,
-        local=SimpleNamespace(account_type_overrides={}, slot_captured_at={}),
+        local=SimpleNamespace(account_type_overrides={}, slot_captured_at={}, ledger={}),
         selected=frozenset(),
         operator=None,
         data={"sections": {"setup_scalars": {}}},

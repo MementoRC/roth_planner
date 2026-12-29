@@ -182,8 +182,8 @@ def test_entered_by_hand_table_lists_marks(run_ytd):
 
 def test_input_bounds(run_ytd):
     at = run_ytd(_two_people())
-    assert _num(at, "ytd_w_household_hsa_contribution_ytd").min == 0
-    assert _num(at, "ytd_w_household_deductible_ira_contribution_ytd").min == 0
+    assert _num(at, "ytd_w_you_hsa_contribution_ytd").min == 0
+    assert _num(at, "ytd_w_you_deductible_ira_contribution_ytd").min == 0
     assert at.date_input(key="ytd_manual_as_of_you").max == date.today()
 
 

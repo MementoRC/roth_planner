@@ -162,18 +162,22 @@ class TestCryptoInterestField:
         assert "crypto_interest_ytd" in FLOAT_FIELDS
 
     def test_form_shows_the_imported_interest(self):
-        ytd = YTDSnapshot(crypto_income_ytd=3_000.0, crypto_interest_ytd=1_200.0)
+        ytd = YTDSnapshot(
+            by_owner={"you": {"crypto_income_ytd": 3_000.0, "crypto_interest_ytd": 1_200.0}}
+        )
         at = _run(ytd)
-        widget = at.number_input(key="ytd_w_household_crypto_interest_ytd")
+        widget = at.number_input(key="ytd_w_you_crypto_interest_ytd")
         assert widget.value == pytest.approx(1_200.0)
 
     def test_hand_entered_interest_is_saved_and_counts_as_nii(self):
-        ytd = YTDSnapshot(crypto_income_ytd=3_000.0, crypto_interest_ytd=1_200.0)
+        ytd = YTDSnapshot(
+            by_owner={"you": {"crypto_income_ytd": 3_000.0, "crypto_interest_ytd": 1_200.0}}
+        )
         at = _run(ytd)
-        at.number_input(key="ytd_w_household_crypto_interest_ytd").set_value(400.0).run()
+        at.number_input(key="ytd_w_you_crypto_interest_ytd").set_value(400.0).run()
         next(b for b in at.button if b.label == "Save entries").click().run()
         assert not at.exception
         saved = at.session_state["ytd_snapshot"]
         assert saved.crypto_interest_ytd == pytest.approx(400.0)
         assert saved.total_investment_income == pytest.approx(400.0)
-        assert "household.crypto_interest_ytd" in saved.manual_marks
+        assert "you.crypto_interest_ytd" in saved.manual_marks

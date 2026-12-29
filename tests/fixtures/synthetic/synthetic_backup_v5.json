@@ -87,6 +87,7 @@
       "ytd": {
         "income_events": [],
         "ira_conversions": 0.0,
+        "tax_year": 2026,
         "values": {
           "wages_ytd": 40000.0
         }
@@ -130,6 +131,7 @@
           }
         ],
         "ira_conversions": 20000.0,
+        "tax_year": 2026,
         "values": {
           "federal_withholding_ytd": 8000.0,
           "wages_ytd": 50000.0

@@ -30,7 +30,7 @@ class TestManualKeys:
 
     @pytest.mark.parametrize(
         ("field_name", "owner"),
-        [("interest_ytd", "you"), ("wages_ytd", None), ("wages_ytd", "household")],
+        [("ira_distributions_ytd", "you"), ("wages_ytd", None), ("wages_ytd", "household")],
     )
     def test_wrong_field_owner_pairing_raises(self, field_name, owner):
         with pytest.raises(ValueError, match=_BAD_KEY):
@@ -40,7 +40,9 @@ class TestManualKeys:
         assert split_manual_key("you.federal_withholding_ytd") == ("you", "federal_withholding_ytd")
         assert split_manual_key("household.ltcg_ytd") == ("household", "ltcg_ytd")
 
-    @pytest.mark.parametrize("bad", ["wages_ytd", "you.interest_ytd", "neighbour.wages_ytd", ""])
+    @pytest.mark.parametrize(
+        "bad", ["wages_ytd", "you.ira_distributions_ytd", "neighbour.wages_ytd", ""]
+    )
     def test_split_rejects_malformed(self, bad):
         with pytest.raises(ValueError, match=_BAD_KEY):
             split_manual_key(bad)
@@ -78,7 +80,7 @@ class TestSnapshotMarks:
 
     def test_rejects_a_malformed_key(self):
         with pytest.raises(ValueError, match="not per-owner YTD fields"):
-            YTDSnapshot(manual_marks={"you.interest_ytd": ManualMark(1.0, "2026-09-30")})
+            YTDSnapshot(manual_marks={"you.ira_distributions_ytd": ManualMark(1.0, "2026-09-30")})
 
     def test_replace_copies_the_marks_dict(self):
         from dataclasses import replace
