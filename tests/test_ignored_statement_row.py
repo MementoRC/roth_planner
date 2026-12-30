@@ -342,7 +342,7 @@ def test_an_ignored_ubs_record_neither_funds_nor_covers() -> None:
     ignored = set_ignored(ledger, "brokerage", "you", "ACCT123", ignored=True)
     corrected, warnings = correct_ubs_option_basis(totals, ignored, [order], tax_year=2026)
     assert corrected["stcg_ytd"] == 20_000.0
-    assert any("not covered" in w for w in warnings)
+    assert any("no applied UBS taxable statement" in w for w in warnings)
 
 
 # --- Koinly ---------------------------------------------------------------------------
