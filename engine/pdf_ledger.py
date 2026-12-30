@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from engine.brokerage_statement_pdf import (
@@ -36,6 +36,7 @@ from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import PDF_LEDGER
 from models.ytd_income import (
     HOUSEHOLD,
+    SIGNED_STATEMENT_FIELDS,
     STATEMENT_OVERRIDE_FIELDS,
     YTD_OWNERS,
     YTDSnapshot,
@@ -813,48 +814,123 @@ def _owner_statement_date(
 
 
 def take_over_statement_fields(
-    ytd: YTDSnapshot, ledger: PdfLedger, owner: str, fields: Iterable[str], *, as_of: str
+    ytd: YTDSnapshot,
+    ledger: PdfLedger,
+    owner: str,
+    fields: Iterable[str],
+    *,
+    as_of: str,
+    prior_hand: Mapping[str, float] | None = None,
 ) -> None:
     """IN PLACE: *owner*'s hand figure replaces their statement share of each field.
 
     The override is dated the later of *as_of* and the newest of *owner*'s
     statements for the field: the person saw that statement when taking it
-    over, so only a strictly newer one takes the field back.
+    over, so only a strictly newer one takes the field back. *prior_hand* is
+    the person's hand figure per field BEFORE the typed one was saved (default:
+    the current value); a take-back or revert restores it. A field already
+    overridden keeps its original prior hand figure and share.
     """
     amounts = statement_amounts_by_owner(ledger, ytd)
+    prior = prior_hand or {}
     for field_name in fields:
         seen = _owner_statement_date(ledger, owner, field_name, ytd.tax_year)
         day = max(iso_day(as_of) or as_of, seen or "")
-        share = amounts.get(field_name, {}).get(owner, 0.0)
-        ytd.set_statement_override(owner, field_name, as_of=day, share=share)
+        existing = ytd.statement_overrides.get(f"{owner}.{field_name}")
+        if existing is not None:
+            ytd.set_statement_override(
+                owner, field_name, as_of=max(day, existing.as_of), share=existing.statement_share
+            )
+            continue
+        ytd.set_statement_override(
+            owner,
+            field_name,
+            as_of=day,
+            share=_bucket_share(ytd, ledger, amounts, owner, field_name),
+            prior_hand=prior.get(field_name, ytd.owner_value(owner, field_name)),
+        )
 
 
-def settle_statement_overrides(ytd: YTDSnapshot, ledger: PdfLedger) -> list[str]:
-    """Reconcile statement overrides with the ledger. IN PLACE; returns notices.
+def _bucket_share(
+    ytd: YTDSnapshot,
+    ledger: PdfLedger,
+    amounts: dict[str, dict[str, float]],
+    owner: str,
+    field_name: str,
+) -> float:
+    """*owner*'s part of the household bucket for *field_name*, from *ledger*.
 
-    For each override: when the person's newest statement for the field is
-    dated strictly after the override, the statement takes the field back (the
-    override and its hand figure are cleared) and a notice says so. Otherwise
-    the override stays (same day: the hand correction wins) and its dropped
-    share is refreshed from the ledger.
+    When the bucket matches the ledger's statement total (it was derived from
+    it) this is the owner's ledger amount. When it does not -- a statement was
+    added to or removed from the ledger without re-deriving the bucket -- the
+    gap is taken to be this owner's unsynced change, so the share is what the
+    bucket holds for them: their ledger amount plus the gap. A bucket set by
+    hand for the household (a household mark equal to it) is not a gap.
+    Never-negative fields are clamped to [0, bucket].
     """
-    if not ytd.statement_overrides:
-        return []
-    amounts = statement_amounts_by_owner(ledger, ytd)
+    parts = amounts.get(field_name, {})
+    share = parts.get(owner, 0.0)
+    bucket = ytd.household_value(field_name)
+    gap = bucket - sum(parts.values())
+    mark = ytd.manual_marks.get(f"{HOUSEHOLD}.{field_name}")
+    hand_set = mark is not None and abs(mark.value - bucket) < 0.005
+    if abs(gap) >= 0.005 and not hand_set:
+        share += gap
+    if field_name not in SIGNED_STATEMENT_FIELDS:
+        share = min(max(share, 0.0), max(bucket, 0.0))
+    return round(share, 2)
+
+
+def _owner_label(owner: str) -> str:
+    return "You" if owner == "you" else "Spouse"
+
+
+def check_statement_takebacks(ytd: YTDSnapshot, ledger: PdfLedger) -> list[str]:
+    """IN PLACE: a statement newer than an override takes its field back. Returns notices.
+
+    Shares are NOT refreshed here: the bucket was not just written from
+    *ledger*, so the stored share (the person's part of the bucket) stays. The
+    take-back restores the person's hand figure from before the takeover.
+    """
     notices: list[str] = []
     for key, override in sorted(ytd.statement_overrides.items()):
         owner, field_name = split_override_key(key)
         seen = _owner_statement_date(ledger, owner, field_name, ytd.tax_year)
         if seen and seen > override.as_of:
+            typed = ytd.owner_value(owner, field_name)
             ytd.clear_statement_override(owner, field_name)
             label = field_name.removesuffix("_ytd").replace("_", " ")
             notices.append(
-                f"A newer statement (dated {seen}) replaced your override of "
-                f"{label} ({'You' if owner == 'you' else 'Spouse'}, as of {override.as_of}); "
-                "the statement amount counts again."
+                f"Your typed {label} figure ({_owner_label(owner)}, {typed:,.2f} as of "
+                f"{override.as_of}) was replaced by the statement dated {seen}; the "
+                "statement amount counts again, plus the hand figure held before the "
+                f"override ({override.prior_hand:,.2f})."
             )
+    return notices
+
+
+def settle_statement_overrides(
+    ytd: YTDSnapshot, ledger: PdfLedger, fields: Iterable[str] | None = None
+) -> list[str]:
+    """Reconcile statement overrides right AFTER the bucket was written from *ledger*.
+
+    IN PLACE; returns notices. Call it only where the bucket was just derived
+    from this same *ledger* (scan, Koinly landing, bundle import, dividend
+    re-split; *fields* limits the refresh to the fields that were written).
+    A statement newer than an override takes the field back
+    (check_statement_takebacks); every other override's dropped share is set
+    to the person's part of the bucket. Same day: the override wins.
+    """
+    if not ytd.statement_overrides:
+        return []
+    notices = check_statement_takebacks(ytd, ledger)
+    amounts = statement_amounts_by_owner(ledger, ytd)
+    wanted = set(fields) if fields is not None else None
+    for key, override in sorted(ytd.statement_overrides.items()):
+        owner, field_name = split_override_key(key)
+        if wanted is not None and field_name not in wanted:
             continue
-        share = amounts.get(field_name, {}).get(owner, 0.0)
+        share = _bucket_share(ytd, ledger, amounts, owner, field_name)
         if abs(share - override.statement_share) >= 0.005:
             ytd.set_statement_override(owner, field_name, as_of=override.as_of, share=share)
     return notices

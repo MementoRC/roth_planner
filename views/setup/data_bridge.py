@@ -832,8 +832,26 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # a permanent no-op in the browser.
         st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
     if not sections:
-        return None
+        # Nothing re-derived, but the bucket is in step with the (unchanged)
+        # ledger: the imported overrides' shares still need setting from it.
+        return _settle_imported_overrides(result.ledger)
     return _rederive_ytd_from_ledger(result.ledger, sections=sections)
+
+
+def _settle_imported_overrides(ledger: object) -> list[str] | None:
+    """Refresh statement-override shares after an import that re-derived nothing.
+
+    The sender's shares are its own bucket's; here they become this planner's.
+    Returns the take-back notices, or None when there was nothing to settle.
+    """
+    from engine.pdf_ledger import settle_statement_overrides
+
+    snap = st.session_state.get("ytd_snapshot")
+    if snap is None or not snap.statement_overrides:
+        return None
+    notices = settle_statement_overrides(snap, ledger)  # type: ignore[arg-type]
+    save_ytd_snapshot(snap)
+    return notices or None
 
 
 def slots_with_replaced_accounts(plan: ImportPlan, selected: frozenset[str]) -> list[str]:

@@ -7,6 +7,7 @@ import streamlit as st
 
 from engine.data_bridge_browser import is_pyodide
 from engine.pdf_ledger import (
+    check_statement_takebacks,
     load_ledger,
     rederive_ordinary_dividends,
     settle_statement_overrides,
@@ -215,16 +216,25 @@ def _rendered_keys(owner: str) -> list[str]:
     return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS]
 
 
-def _apply_takeovers(committed: YTDSnapshot, takeover: set[str], ledger: dict) -> list[str]:
-    """Record each taken-over field as an override; returns re-take notices."""
+def _apply_takeovers(
+    before: YTDSnapshot, committed: YTDSnapshot, takeover: set[str], ledger: dict
+) -> list[str]:
+    """Record each taken-over field as an override; returns take-back notices.
+
+    The prior hand figure of each field is read from *before* (the snapshot
+    as it was before this Save wrote the typed figures).
+    """
     meta = st.session_state.get(DRAFT_META_KEY) or {}
     for owner in YTD_OWNERS:
         fields = sorted(split_manual_key(k)[1] for k in takeover if split_manual_key(k)[0] == owner)
         if fields:
             as_of = (meta.get(owner) or {}).get("as_of") or date.today().isoformat()
-            take_over_statement_fields(committed, ledger, owner, fields, as_of=as_of)
-    # Refreshes every override's dropped share (a qualified-dividend change moves it).
-    return settle_statement_overrides(committed, ledger)
+            prior = {f: before.owner_value(owner, f) if before.by_owner else 0.0 for f in fields}
+            take_over_statement_fields(
+                committed, ledger, owner, fields, as_of=as_of, prior_hand=prior
+            )
+    # No share refresh here: the bucket was not re-derived by this Save.
+    return check_statement_takebacks(committed, ledger)
 
 
 def _save(owner: str, operator: str, single: bool = False) -> None:
@@ -268,8 +278,12 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
         if qualified:
             # The statement's ordinary part was split before this qualified amount existed.
             rederive_ordinary_dividends(committed, ledger)
+            # The re-split wrote the bucket's ordinary part: refresh that share only.
+            retaken = settle_statement_overrides(
+                committed, ledger, fields=("ordinary_dividends_ytd",)
+            )
         if takeover or committed.statement_overrides:
-            retaken = _apply_takeovers(committed, takeover, ledger)
+            retaken += _apply_takeovers(ytd, committed, takeover, ledger)
         st.session_state["ytd_snapshot"] = committed
         warned = household_entry_warnings(committed, live, joint=not single)
     if dropped:
@@ -517,7 +531,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     ytd: YTDSnapshot = st.session_state.get("ytd_snapshot", YTDSnapshot())
     ledger = load_ledger()
     # A statement newer than an override takes the field back (notice shown once).
-    retaken = settle_statement_overrides(ytd, ledger) if ytd.statement_overrides else []
+    # Only a take-back here: the bucket was not re-derived, so shares stay.
+    retaken = check_statement_takebacks(ytd, ledger) if ytd.statement_overrides else []
     amounts = statement_amounts_by_owner(ledger, ytd)
     drafts, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
     drafts = {k: v for k, v in drafts.items() if split_manual_key(k)[0] != HOUSEHOLD}

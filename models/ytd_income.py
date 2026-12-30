@@ -156,35 +156,51 @@ STATEMENT_OVERRIDE_FIELDS: tuple[str, ...] = (
     "crypto_income_ytd",
     "crypto_interest_ytd",
 )
+# Gains and losses: a statement share of these may be negative (a net loss).
+SIGNED_STATEMENT_FIELDS: frozenset[str] = frozenset(
+    {"stcg_ytd", "ltcg_ytd", "crypto_stcg_ytd", "crypto_ltcg_ytd"}
+)
 
 
 @dataclass(frozen=True)
 class StatementOverride:
     """One person's hand figure REPLACES their statement amount for one field.
 
-    ``statement_share`` is that person's statement amount, dropped from the
-    total (the bucket still holds it); it is refreshed from the ledger by
-    engine.pdf_ledger.settle_statement_overrides. ``as_of`` is the date the
-    override is current to: a statement for that person with a strictly later
-    date takes the field back.
+    ``statement_share`` is that person's part of the household bucket for the
+    field, dropped from the total (the bucket still holds it). It is set from
+    the ledger only when the bucket was just written from that ledger
+    (engine.pdf_ledger.settle_statement_overrides), so it is the amount the
+    total actually adds for that person. ``as_of`` is the date the override is
+    current to: a statement for that person with a strictly later date takes
+    the field back. ``prior_hand`` is the person's hand figure before the
+    takeover; a take-back or a revert restores it.
     """
 
     as_of: str
     statement_share: float = 0.0
+    prior_hand: float = 0.0
+
+
+def _finite(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def statement_override_from_dict(raw: object) -> StatementOverride | None:
     """A StatementOverride from its JSON form, or None when malformed (callers drop it)."""
     if not isinstance(raw, dict):
         return None
-    as_of, share = iso_day(raw.get("as_of")), raw.get("statement_share", 0.0)
-    if as_of is None or isinstance(share, bool) or not isinstance(share, (int, float)):
+    as_of = iso_day(raw.get("as_of"))
+    share = _finite(raw.get("statement_share", 0.0))
+    prior = _finite(raw.get("prior_hand", 0.0))
+    if as_of is None or share is None or prior is None:
         return None
-    try:
-        number = float(share)
-    except OverflowError:
-        return None
-    return StatementOverride(as_of, number) if math.isfinite(number) else None
+    return StatementOverride(as_of, share, prior)
 
 
 def split_override_key(key: str) -> tuple[str, str]:
@@ -571,10 +587,10 @@ class YTDSnapshot:
             if f in _BUCKET_FIELD_SET:
                 part = bucket.get(f, 0.0)
                 cut = dropped.get(f, 0.0)
-                if f == "ordinary_dividends_ytd":
-                    # The bucket's ordinary part is taxable minus qualified, floored;
-                    # per-owner shares can add up to more, so never cut below 0.
-                    cut = min(cut, max(part, 0.0))
+                if f not in SIGNED_STATEMENT_FIELDS:
+                    # Income that is never negative: the cut is clamped to what the
+                    # bucket holds, so a stale share can never drive it below 0.
+                    cut = min(max(cut, 0.0), max(part, 0.0))
                 total += part - cut
             object.__setattr__(self, f, total)
         # Redesign PR 1b: the slots hold BASE withholding; add the UBS components.
@@ -777,9 +793,19 @@ class YTDSnapshot:
         return tuple(restored)
 
     def set_statement_override(
-        self, owner: str, field_name: str, *, as_of: str, share: float
+        self,
+        owner: str,
+        field_name: str,
+        *,
+        as_of: str,
+        share: float,
+        prior_hand: float | None = None,
     ) -> None:
-        """IN PLACE: *owner*'s hand figure replaces their *share* of *field_name*."""
+        """IN PLACE: *owner*'s hand figure replaces their *share* of *field_name*.
+
+        *prior_hand* None keeps an existing override's prior hand figure (0 for
+        a new one).
+        """
         key = f"{owner}.{field_name}"
         split_override_key(key)
         if not self.by_owner:
@@ -787,26 +813,31 @@ class YTDSnapshot:
         day = iso_day(as_of)
         if day is None:
             raise ValueError(f"invalid override as-of {as_of!r}")
+        if prior_hand is None:
+            existing = self.statement_overrides.get(key)
+            prior_hand = existing.prior_hand if existing else 0.0
         self.statement_overrides = {
             **self.statement_overrides,
-            key: StatementOverride(day, float(share)),
+            key: StatementOverride(day, float(share), float(prior_hand)),
         }
         self._recompute_owned_totals()
 
     def clear_statement_override(
-        self, owner: str, field_name: str, *, clear_value: bool = True
+        self, owner: str, field_name: str, *, restore_hand: bool = True
     ) -> None:
         """IN PLACE: *owner*'s statement share of *field_name* counts again.
 
-        With *clear_value* the hand figure that replaced it is cleared too
-        (value 0, mark dropped), so nothing is counted twice.
+        With *restore_hand* the typed figure that replaced it gives way to the
+        hand figure held before the takeover (its mark is dropped), so the
+        total is that figure + the statement, never the typed figure twice.
         """
         key = f"{owner}.{field_name}"
         split_override_key(key)
+        override = self.statement_overrides.get(key)
         self.statement_overrides = {k: v for k, v in self.statement_overrides.items() if k != key}
-        if clear_value and self.by_owner:
+        if restore_hand and override is not None and self.by_owner:
             self.manual_marks = {k: v for k, v in self.manual_marks.items() if k != key}
-            self.set_owned(owner, **{field_name: 0.0})
+            self.set_owned(owner, **{field_name: override.prior_hand})
         self._recompute_owned_totals()
 
     @property

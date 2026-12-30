@@ -23,6 +23,7 @@ from engine.pdf_ledger import (
 )
 from engine.portfolio_sync.ytd import apply_brokerage_totals, ytd_from_dict, ytd_to_dict
 from models.ytd_income import StatementOverride, YTDSnapshot
+from tests.test_data_bridge_preview import bridge_env as _bridge_env_base  # noqa: F401
 from views.ytd_drafts import commit_drafts, prefill_from_statements
 
 AS_OF = "2026-11-30"
@@ -77,9 +78,10 @@ def _land(ledger: dict, ytd: YTDSnapshot | None = None) -> YTDSnapshot:
 
 def _override(ytd: YTDSnapshot, ledger: dict, owner: str, values: dict[str, float]) -> YTDSnapshot:
     """Save *values* for *owner* as taken-over fields (the Save path, minus Streamlit)."""
+    prior = {f: ytd.owner_value(owner, f) for f in values}
     drafts = {f"{owner}.{f}": {"value": v, "base": 0.0} for f, v in values.items()}
     out = commit_drafts(ytd, drafts, {owner: {"as_of": AS_OF}}, current_owner=owner, today=AS_OF)
-    take_over_statement_fields(out, ledger, owner, values, as_of=AS_OF)
+    take_over_statement_fields(out, ledger, owner, values, as_of=AS_OF, prior_hand=prior)
     return out
 
 
@@ -270,7 +272,7 @@ class TestBundle:
         ytd, ledger = self._sender()
         slot = _bundle(ytd, ledger)["slots"]["you"]["ytd"]
         assert slot["statement_overrides"] == {
-            "ltcg_ytd": {"as_of": AS_OF, "statement_share": 200_000.0}
+            "ltcg_ytd": {"as_of": AS_OF, "statement_share": 200_000.0, "prior_hand": 0.0}
         }
 
     def test_own_round_trip_applies_the_override(self) -> None:
@@ -307,23 +309,31 @@ def _button(at, key: str):
     return next(b for b in at.button if b.key == key)
 
 
+def _spouse_view(monkeypatch, ytd: YTDSnapshot | None = None, ledger: dict | None = None):
+    from tests.test_spouse_import_ytd_visible import _manual_entry_app
+
+    ledger = ledger or _ledger()
+    at = _manual_entry_app(ytd or _land(ledger), ledger, monkeypatch)
+    next(r for r in at.radio if r.label == "Whose numbers?").set_value("spouse").run()
+    assert not at.exception
+    return at
+
+
+def _override_spouse_ltcg_to_zero(at, prefilled: float = 200_000) -> None:
+    _button(at, "ytd_update_from_statements_spouse").click().run()
+    box = next(n for n in at.number_input if n.key == "ytd_w_spouse_ltcg_ytd")
+    assert box.value == prefilled
+    box.set_value(0).run()
+    _button(at, "ytd_manual_save").click().run()
+    assert not at.exception
+
+
 class TestManualEntryView:
     def _spouse_view(self, monkeypatch):
-        from tests.test_spouse_import_ytd_visible import _manual_entry_app
-
-        ledger = _ledger()
-        at = _manual_entry_app(_land(ledger), ledger, monkeypatch)
-        next(r for r in at.radio if r.label == "Whose numbers?").set_value("spouse").run()
-        assert not at.exception
-        return at
+        return _spouse_view(monkeypatch)
 
     def _override_spouse_ltcg_to_zero(self, at) -> None:
-        _button(at, "ytd_update_from_statements_spouse").click().run()
-        box = next(n for n in at.number_input if n.key == "ytd_w_spouse_ltcg_ytd")
-        assert box.value == 200_000
-        box.set_value(0).run()
-        _button(at, "ytd_manual_save").click().run()
-        assert not at.exception
+        _override_spouse_ltcg_to_zero(at)
 
     def test_update_then_save_overrides_the_statement(self, monkeypatch) -> None:
         at = self._spouse_view(monkeypatch)
@@ -353,3 +363,156 @@ class TestManualEntryView:
         snap = at.session_state["ytd_snapshot"]
         assert not snap.statement_overrides
         assert snap.ltcg_ytd == 211_000.0  # no double count of the pre-filled figure
+
+
+# --- review of dc0c45de -------------------------------------------------------
+
+
+def _with_spouse_hand(hand: float) -> YTDSnapshot:
+    ytd = _land(_ledger())
+    ytd.set_owned("spouse", ltcg_ytd=hand)
+    return ytd
+
+
+def _set_ledger(monkeypatch, ledger: dict) -> None:
+    import views.ytd_income._partials._manual_entry as mod
+
+    monkeypatch.setattr(mod, "load_ledger", lambda: ledger)
+
+
+def _save_spouse_wages(at, wages: int = 40_000) -> None:
+    next(n for n in at.number_input if n.key == "ytd_w_spouse_wages_ytd").set_value(wages).run()
+    _button(at, "ytd_manual_save").click().run()
+    assert not at.exception
+
+
+class TestTakeBackKeepsTheHandAmount:
+    def test_newer_statement_restores_the_prior_hand_figure(self, monkeypatch) -> None:
+        at = _spouse_view(monkeypatch, _with_spouse_hand(300.0))
+        _override_spouse_ltcg_to_zero(at, prefilled=200_300)
+        snap = at.session_state["ytd_snapshot"]
+        assert snap.ltcg_ytd == 11_000.0
+        newer = _ledger(3_000.0, spouse_end="2026-12-31")
+        _land(newer, snap)  # what a statement scan writes ...
+        notices = settle_statement_overrides(snap, newer)  # ... then settles
+        assert snap.owner_value("spouse", "ltcg_ytd") == 300.0
+        assert snap.ltcg_ytd == 10_000.0 + 1_000.0 + 3_000.0 + 300.0
+        assert len(notices) == 1
+        assert "replaced by the statement" in notices[0]
+
+    def test_revert_restores_the_prior_hand_figure(self, monkeypatch) -> None:
+        at = _spouse_view(monkeypatch, _with_spouse_hand(300.0))
+        _override_spouse_ltcg_to_zero(at, prefilled=200_300)
+        _button(at, "ytd_revert_spouse_ltcg_ytd").click().run()
+        snap = at.session_state["ytd_snapshot"]
+        assert snap.owner_value("spouse", "ltcg_ytd") == 300.0
+        assert snap.ltcg_ytd == 211_300.0
+
+
+class TestLedgerChangedWithoutRederive:
+    """The dropped share is the spouse's part of the BUCKET, not of the live ledger."""
+
+    def test_statement_removed_from_the_ledger_is_not_double_counted(self, monkeypatch) -> None:
+        at = _spouse_view(monkeypatch)
+        _override_spouse_ltcg_to_zero(at)
+        removed = _ledger()
+        del removed["brokerage"]["spouse"]
+        _set_ledger(monkeypatch, removed)
+        _save_spouse_wages(at)  # Save with an existing override and no new takeover
+        snap = at.session_state["ytd_snapshot"]
+        assert snap.household_value("ltcg_ytd") == 211_000.0  # bucket not re-derived
+        assert snap.ltcg_ytd == 11_000.0
+
+    def test_statement_added_to_the_ledger_is_not_dropped_early(self, monkeypatch) -> None:
+        at = _spouse_view(monkeypatch)
+        _override_spouse_ltcg_to_zero(at)
+        added = _ledger()
+        added["brokerage"]["spouse"]["A-3"] = _row("A-3", 50_000.0)
+        _set_ledger(monkeypatch, added)
+        _save_spouse_wages(at)
+        snap = at.session_state["ytd_snapshot"]
+        assert snap.ltcg_ytd == 11_000.0
+        assert snap.statement_overrides["spouse.ltcg_ytd"].statement_share == 200_000.0
+
+    def test_save_with_existing_override_and_no_new_takeover(self, monkeypatch) -> None:
+        at = _spouse_view(monkeypatch)
+        _override_spouse_ltcg_to_zero(at)
+        _save_spouse_wages(at)
+        snap = at.session_state["ytd_snapshot"]
+        assert snap.owner_value("spouse", "wages_ytd") == 40_000.0
+        assert snap.statement_overrides["spouse.ltcg_ytd"].statement_share == 200_000.0
+        assert snap.ltcg_ytd == 11_000.0
+
+    def test_cache_load_after_the_ledger_changed(self, monkeypatch) -> None:
+        from tests.test_spouse_import_ytd_visible import _manual_entry_app
+
+        ledger = _ledger()
+        saved = ytd_to_dict(_override(_land(ledger), ledger, "spouse", {"ltcg_ytd": 0.0}))
+        added = _ledger()
+        added["brokerage"]["spouse"]["A-3"] = _row("A-3", 50_000.0)
+        at = _manual_entry_app(ytd_from_dict(saved), added, monkeypatch)
+        assert at.session_state["ytd_snapshot"].ltcg_ytd == 11_000.0
+
+    def test_negative_ltcg_share_is_dropped_as_a_negative(self, monkeypatch) -> None:
+        ledger = _ledger(-5_000.0)
+        ytd = _override(_land(ledger), ledger, "spouse", {"ltcg_ytd": 0.0})
+        assert ytd.ltcg_ytd == 11_000.0
+        removed = _ledger(-5_000.0)
+        del removed["brokerage"]["spouse"]
+        at = _spouse_view(monkeypatch, ytd, removed)
+        assert at.session_state["ytd_snapshot"].ltcg_ytd == 11_000.0
+
+
+def _receiver_import(env: dict, raw: dict, local_ytd: YTDSnapshot, local_ledger: dict):
+    import copy
+
+    from tests.test_data_bridge_preview import _app, _click_apply, _upload, _widget
+
+    env["ledger"] = copy.deepcopy(local_ledger)
+    env["ytd"] = copy.deepcopy(local_ytd)
+    at = _app(owner="you", seed={"ytd_snapshot": copy.deepcopy(local_ytd)})
+    _upload(at, raw)
+    source = _widget(at.radio, "import_source")
+    if source.value != "spouse":
+        source.set_value("spouse").run()
+    _click_apply(at)
+    at.run()
+    assert not at.exception
+    return at.session_state["ytd_snapshot"]
+
+
+@pytest.fixture(name="bridge_env")
+def _bridge_env(request: pytest.FixtureRequest) -> dict:
+    """The data-bridge isolation fixture (imported above under a private name)."""
+    return request.getfixturevalue("_bridge_env_base")
+
+
+class TestBundleImportRefreshesShares:
+    def test_unchanged_ledger_and_stale_share(self, bridge_env: dict) -> None:
+        sender_ledger = _you_ledger()
+        sender = YTDSnapshot(
+            by_owner={"you": {"ltcg_ytd": 0.0}},
+            household_bucket={"ltcg_ytd": 200_000.0},
+            statement_overrides={"you.ltcg_ytd": StatementOverride(AS_OF, 150_000.0)},
+        )
+        raw = _bundle(sender, sender_ledger)
+        first = _receiver_import(bridge_env, raw, _land(_ledger()), _ledger())
+        # Re-import the same file: the ledger is unchanged, so no section is re-derived.
+        snap = _receiver_import(bridge_env, raw, first, bridge_env["saved"]["ledger"])
+        assert snap.statement_overrides["spouse.ltcg_ytd"].statement_share == 200_000.0
+        assert snap.ltcg_ytd == 11_000.0
+
+    def test_koinly_duplicate_drop_with_a_crypto_override(self, bridge_env: dict) -> None:
+        report = _koinly(2_000.0)
+        local_ledger = {"brokerage": {}, "koinly": {"you": {"2026": dict(report)}}}
+        sender_ledger = {"brokerage": {}, "koinly": {"you": {"2026": dict(report)}}}
+        sender = YTDSnapshot(
+            by_owner={"you": {"crypto_ltcg_ytd": 100.0}},
+            household_bucket={"crypto_ltcg_ytd": 2_000.0},
+            statement_overrides={"you.crypto_ltcg_ytd": StatementOverride(AS_OF, 2_000.0)},
+        )
+        snap = _receiver_import(
+            bridge_env, _bundle(sender, sender_ledger), _land(local_ledger), local_ledger
+        )
+        assert snap.crypto_ltcg_ytd == 2_100.0
+        assert snap.statement_overrides["spouse.crypto_ltcg_ytd"].statement_share == 0.0
