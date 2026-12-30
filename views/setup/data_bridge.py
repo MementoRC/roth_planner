@@ -809,21 +809,21 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
     Either way the ledger-derived fields still combine both people.
     """
     sections = ("brokerage", "koinly")
+    stcg_only = False
     if ready.version == "v5":
         if result.ytd is not None:
             st.session_state["ytd_snapshot"] = result.ytd
         # A slot-only import leaves the local household amounts in place:
         # re-derive only a ledger section that the import changed.
-        # Brokerage is also re-derived when the UBS option-basis correction can
-        # apply: the adopted snapshot's STCG may predate it.
         sections = tuple(
             name
             for name in sections
             if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
-            or (
-                name == "brokerage"
-                and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger)
-            )
+        )
+        # Brokerage unchanged, but the adopted snapshot's STCG may predate the
+        # UBS option-basis correction: land the corrected STCG and nothing else.
+        stcg_only = "brokerage" not in sections and _ubs_correction_possible(
+            st.session_state.get("ytd_snapshot"), result.ledger
         )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
@@ -837,9 +837,26 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # no saved YTD snapshot to load, so without this seed the re-derive was
         # a permanent no-op in the browser.
         st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
+    ubs_notes = _land_corrected_stcg(result.ledger) if stcg_only else None
     if not sections:
-        return None
-    return _rederive_ytd_from_ledger(result.ledger, sections=sections)
+        return ubs_notes
+    derived = _rederive_ytd_from_ledger(result.ledger, sections=sections)
+    return derived if ubs_notes is None else ubs_notes + (derived or [])
+
+
+def _land_corrected_stcg(ledger: object) -> list[str]:
+    """Write ONLY the UBS-corrected household STCG onto the session snapshot;
+    every other brokerage field keeps its imported value. Returns warnings."""
+    from engine.pdf_ledger import derive_brokerage_totals
+
+    snap = st.session_state["ytd_snapshot"]
+    totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
+    corrected, warnings = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    snap.set_household("stcg_ytd", corrected["stcg_ytd"])
+    snap.with_snapshot_date()
+    st.session_state["ytd_snapshot"] = snap
+    save_ytd_snapshot(snap)
+    return warnings
 
 
 def slots_with_replaced_accounts(plan: ImportPlan, selected: frozenset[str]) -> list[str]:

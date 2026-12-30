@@ -482,6 +482,35 @@ class TestBundleImport:
             assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
         assert snap.household_value("stcg_ytd") == 777.0
 
+    def test_unchanged_ledger_correction_writes_only_stcg(self, stored_order, monkeypatch) -> None:
+        monkeypatch.setattr(data_bridge_mod, "operator_slot", lambda: "you")
+        snap = YTDSnapshot(tax_year=2026)
+        imported = {
+            "interest_ytd": 111.0,
+            "ordinary_dividends_ytd": 222.0,
+            "ltcg_ytd": 333.0,
+            "stcg_ytd": BARGAIN - FEES,
+        }
+        for field, value in imported.items():
+            snap.set_household(field, value)
+        record = _record("ubs", BARGAIN - FEES)
+        record.update(interest_taxable_ytd=9_000.0, dividends_taxable_ytd=8_000.0)
+        record["ltcg_net_ytd"] = 7_000.0
+        ledger = {"koinly": {}, "brokerage": {"you": {"U1": record}}}
+        result = SimpleNamespace(ytd=None, ledger=ledger)
+        ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
+        mock_st = MagicMock()
+        mock_st.session_state = {"ytd_snapshot": snap}
+        with (
+            patch.object(data_bridge_mod, "st", mock_st),
+            patch.object(data_bridge_mod, "save_ytd_snapshot"),
+        ):
+            data_bridge_mod._settle_ytd(result, ready)  # type: ignore[arg-type]
+        assert snap.household_value("interest_ytd") == 111.0
+        assert snap.household_value("ordinary_dividends_ytd") == 222.0
+        assert snap.household_value("ltcg_ytd") == 333.0
+        assert snap.household_value("stcg_ytd") == pytest.approx(-FEES)
+
     def test_bundle_import_with_a_hold_warns_and_keeps_zero(self, stored_order) -> None:
         snap = YTDSnapshot(tax_year=2026)
         warnings = _rederive(_ledger(0.0), snap)
