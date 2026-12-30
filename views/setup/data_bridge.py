@@ -809,35 +809,11 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
 
     Either way the ledger-derived fields still combine both people.
     """
-    sections = ("brokerage", "koinly")
-    stcg_only = False
+    from engine.pdf_ledger import needs_rederive
+
     if ready.version == "v5":
         if result.ytd is not None:
             st.session_state["ytd_snapshot"] = result.ytd
-        # A slot-only import leaves the local household amounts in place:
-        # re-derive only a ledger section whose COUNTED rows the import
-        # changed (an ignore flag or note on an already-ignored row, or a
-        # flags-only import that matched nothing, changes no total).
-        # Only the snapshot's tax year counts: a prior-year row's change must
-        # not re-derive (and so zero) this year's figures.
-        from engine.pdf_ledger import needs_rederive
-
-        snap_year = getattr(st.session_state.get("ytd_snapshot"), "tax_year", None)
-        sections = tuple(
-            name
-            for name in sections
-            if needs_rederive(ready.local.ledger, result.ledger, name, snap_year)
-        )
-        # Brokerage unchanged, but the adopted snapshot's STCG may predate the
-        # UBS option-basis correction: land the corrected STCG and nothing else.
-        # A flags-only import (every selected slot carries only ignore
-        # decisions) whose counted rows did not change re-derives nothing --
-        # not even the UBS correction -- so saved figures stay as they are.
-        stcg_only = (
-            "brokerage" not in sections
-            and not (not sections and _flags_only_import(ready))
-            and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger)
-        )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
         incoming_ytd = result.ytd
@@ -850,6 +826,27 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # no saved YTD snapshot to load, so without this seed the re-derive was
         # a permanent no-op in the browser.
         st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
+    # The ONE gate for every ledger re-derive of an import (v5 and legacy):
+    # re-derive only a section whose ACTIVE rows counting toward the
+    # snapshot's tax year changed, so a prior-year row (or an ignore flag on
+    # one) never re-derives -- and so zeroes -- this year's figures.
+    snap_year = getattr(st.session_state.get("ytd_snapshot"), "tax_year", None)
+    local_ledger = getattr(ready.local, "ledger", None) or {}
+    sections = tuple(
+        name
+        for name in ("brokerage", "koinly")
+        if needs_rederive(local_ledger, result.ledger, name, snap_year)
+    )
+    # Brokerage unchanged, but the adopted snapshot's STCG may predate the
+    # UBS option-basis correction: land the corrected STCG and nothing else
+    # (#165). A flags-only import whose counted rows did not change
+    # re-derives nothing -- not even the UBS correction.
+    stcg_only = (
+        ready.version == "v5"
+        and "brokerage" not in sections
+        and not (not sections and _flags_only_import(ready))
+        and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger)
+    )
     ubs_notes = _land_corrected_stcg(result.ledger) if stcg_only else None
     if ready.version == "v5" and "brokerage" not in sections:
         _resplit_dividends_if_qualified_changed(result, ready)
