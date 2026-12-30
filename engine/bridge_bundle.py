@@ -7,7 +7,8 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
 from config.scalar_registry import SCALAR_REGISTRY, joint_keys
-from engine.pdf_ledger import _num, extract_owner, replace_owner
+from engine.ledger_ignore import keep_local_ignores
+from engine.pdf_ledger import _num, _well_formed, extract_owner, replace_owner
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.shapes import AccountSummary, EquityGrant, account_summary_from_dict
 from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
@@ -226,6 +227,9 @@ def apply_bundle(target_owner, bundle, *, existing_snapshot, existing_ledger):
     incoming_ledger_slice = _legacy_ledger_slice(
         sections.get("ledger"), existing_ledger, target_owner
     )
+    # A row ignored here stays ignored when the file's copy is the same row.
+    local_slice = extract_owner(_well_formed(existing_ledger), target_owner)
+    incoming_ledger_slice = keep_local_ignores(local_slice, incoming_ledger_slice)
     new_ledger = replace_owner(existing_ledger or {}, target_owner, incoming_ledger_slice)
 
     kept = [

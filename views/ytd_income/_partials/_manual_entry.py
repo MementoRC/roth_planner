@@ -5,6 +5,7 @@ import pandas as pd
 import streamlit as st
 
 from engine.data_bridge_browser import is_pyodide
+from engine.ledger_ignore import ledger_rows
 from engine.pdf_ledger import load_ledger, rederive_ordinary_dividends, statement_amounts_by_owner
 from engine.tax import LTCG_RATES_MFJ
 from models.household import Household
@@ -366,7 +367,9 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
 
     # Get existing snapshot or create empty
     ytd: YTDSnapshot = st.session_state.get("ytd_snapshot", YTDSnapshot())
-    amounts = statement_amounts_by_owner(load_ledger(), ytd)
+    ledger = load_ledger()
+    amounts = statement_amounts_by_owner(ledger, ytd)
+    has_ignored = any(row.ignored for row in ledger_rows(ledger))
     drafts, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
     drafts = {k: v for k, v in drafts.items() if split_manual_key(k)[0] != HOUSEHOLD}
     st.session_state[DRAFT_KEY] = drafts
@@ -397,6 +400,8 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
             "Boxes show hand-entered figures only; amounts from statements are listed under "
             "each field and are included in totals."
         )
+        if has_ignored:
+            st.caption("Ignored statements are excluded; manage on Import Statements.")
         if multi:
             st.caption(
                 f"Every figure below is {owner_possessive(OWNER_LABELS[owner], standalone=True)}. "

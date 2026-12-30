@@ -77,6 +77,48 @@ _REPORT_IDENTITY_FIELDS = (
 )
 
 
+# A row the user marked as ignored (see engine.ledger_ignore): kept in the
+# ledger, carried ON the row through export/import/mirror, but left out of every
+# total. A missing flag means active, so older ledgers and bundles read as before.
+IGNORE_KEYS: tuple[str, ...] = ("ignored", "ignored_note", "ignored_at")
+
+
+def is_ignored(rec: Any) -> bool:
+    """True when the ledger row *rec* is marked ignored (only a literal ``True`` counts)."""
+    return isinstance(rec, dict) and rec.get("ignored") is True
+
+
+def ignore_fields(rec: Any) -> dict[str, Any]:
+    """The ignore keys an ignored row holds; empty for an active row."""
+    if not is_ignored(rec):
+        return {}
+    return {k: rec[k] for k in IGNORE_KEYS if k in rec}
+
+
+def without_ignore(rec: dict[str, Any]) -> dict[str, Any]:
+    """*rec* without its ignore keys (a new dict)."""
+    return {k: v for k, v in rec.items() if k not in IGNORE_KEYS}
+
+
+def active_records(ledger: Any) -> PdfLedger:
+    """The well-formed *ledger* without ignored rows: what every total reads.
+
+    Koinly entries come back as per-year maps (koinly_slots reads both shapes);
+    an owner left with no active row is dropped from that section. Shallow:
+    the row dicts are the input's own.
+    """
+    out: PdfLedger = {}
+    for section, entries in _well_formed(ledger).items():
+        kept: dict[str, Any] = {}
+        for owner, entry in entries.items():
+            rows = koinly_slots(entry) if section == "koinly" else entry
+            active = {k: r for k, r in rows.items() if not is_ignored(r)}
+            if active:
+                kept[owner] = active
+        out[section] = kept
+    return out
+
+
 def _same_report(slot: dict[str, Any], other: dict[str, Any]) -> bool:
     """True when two Koinly slots are the identical report (see
     write_koinly_contribution for why identity is inferred from content)."""
@@ -99,11 +141,11 @@ def koinly_slots(owner_entry: Any) -> dict[str, dict[str, Any]]:
 
 
 def _iter_koinly(ledger: PdfLedger) -> list[tuple[str, dict[str, Any]]]:
-    """Every (owner, slot) Koinly pair in *ledger*, across all tax years."""
+    """Every active (owner, slot) Koinly pair in *ledger*, across all tax years."""
     return [
         (owner, slot)
-        for owner, entry in _well_formed(ledger).get("koinly", {}).items()
-        for slot in koinly_slots(entry).values()
+        for owner, entry in active_records(ledger).get("koinly", {}).items()
+        for slot in entry.values()
     ]
 
 
@@ -162,12 +204,15 @@ def drop_duplicate_koinly(
     under its own owner can arrive again under the mirrored one and be summed
     twice. The copy that was there before the import is the original; it keeps
     its owner. Reports that differ in any identity field are all kept.
+
+    Only active reports take part: an ignored original counts nothing, so it
+    never drops a copy, and an ignored import is never counted, so it is kept.
     """
     out = copy.deepcopy(ledger)
     koinly = out.get("koinly", {})
     notes: list[str] = []
     kept = {
-        o: list(koinly_slots(koinly[o]).values())
+        o: [s for s in koinly_slots(koinly[o]).values() if not is_ignored(s)]
         for o in sorted(originals - imported)
         if o in koinly
     }
@@ -177,9 +222,12 @@ def drop_duplicate_koinly(
         slots = koinly_slots(koinly[owner])
         remaining: dict[str, dict[str, Any]] = {}
         for year, slot in slots.items():
-            holder = next(
-                (o for o, held in kept.items() if any(_same_report(slot, k) for k in held)), None
-            )
+            holder = None
+            if not is_ignored(slot):
+                holder = next(
+                    (o for o, held in kept.items() if any(_same_report(slot, k) for k in held)),
+                    None,
+                )
             if holder is None:
                 remaining[year] = slot
             else:
@@ -275,6 +323,19 @@ def write_koinly_contribution(ledger: PdfLedger, owner: str, report: KoinlyRepor
         "provenance": report.provenance,
         "owner_key": report.owner_key,
     }
+    # Re-scanning the SAME report (under any owner) keeps the user's ignore
+    # flag; a different report for the year is a new row and is active.
+    new_slot.update(
+        next(
+            (
+                ignore_fields(s)
+                for entry in updated["koinly"].values()
+                for s in koinly_slots(entry).values()
+                if is_ignored(s) and _same_report(s, new_slot)
+            ),
+            {},
+        )
+    )
 
     # Prune the same report from every OTHER owner so a stale owner
     # assignment (e.g. the "household" fallback later corrected to a named
@@ -337,6 +398,9 @@ def write_brokerage_contribution(
             and str(accounts[key].get("statement_period_end", "")) > record.statement_period_end
         ):
             return updated
+    # Re-importing the SAME statement keeps the user's ignore flag; a newer
+    # one replacing it is a new statement and is active.
+    carried = same_statement_ignore(updated, record)
 
     # Prune the same account from every OTHER owner so an owner change MOVES
     # the slot rather than leaving a duplicate that derive_brokerage_totals
@@ -357,9 +421,26 @@ def write_brokerage_contribution(
         key = new_slot_key(
             owner_accounts, record.broker, record.account_number, record.statement_period_end
         )
-    owner_accounts[key] = record.to_dict()
+    owner_accounts[key] = {**record.to_dict(), **carried}
     updated["brokerage"][owner] = owner_accounts
     return updated
+
+
+def same_statement_ignore(ledger: Any, record: BrokerageStatementRecord) -> dict[str, Any]:
+    """The ignore keys of the ledgered row that IS *record* (any owner, same
+    account, tax year and period end), or empty when there is none or it is active."""
+    for accounts in _well_formed(ledger).get("brokerage", {}).values():
+        key = _slot_key_for(accounts, record)
+        if key is not None and str(accounts[key].get("statement_period_end", "")) == (
+            record.statement_period_end
+        ):
+            return ignore_fields(accounts[key])
+    return {}
+
+
+def statement_is_ignored(ledger: Any, record: BrokerageStatementRecord) -> bool:
+    """True when *record* is already in the ledger and the user ignored it."""
+    return bool(same_statement_ignore(ledger, record))
 
 
 def _slot_key_for(accounts: dict[str, Any], record: BrokerageStatementRecord) -> str | None:
@@ -425,9 +506,9 @@ def count_rows_in_year(ledger: Any, owner: str, tax_year: int | None) -> int:
     """Rows (Koinly reports + brokerage accounts) of *owner* that count for *tax_year*.
 
     The same year gate the derive_* totals use, so a preview can say how many
-    rows will actually land in this year's totals.
+    rows will actually land in this year's totals (ignored rows never do).
     """
-    ledger = _well_formed(ledger)
+    ledger = active_records(ledger)
     koinly = sum(
         1
         for slot in koinly_slots(ledger.get("koinly", {}).get(owner)).values()
@@ -470,7 +551,7 @@ def off_year_contributions(
                 f"Koinly report for {year} ({owner}) was not counted: "
                 f"the YTD snapshot is for {tax_year}."
             )
-    held = _well_formed(ledger).get("brokerage", {}) if brokerage else {}
+    held = active_records(ledger).get("brokerage", {}) if brokerage else {}
     for owner, accounts in sorted(held.items()):
         for rec in accounts.values():
             if not isinstance(rec, dict):
@@ -585,7 +666,7 @@ def latest_brokerage_period_end(ledger: PdfLedger, tax_year: int | None = None) 
     """
     dates = [
         iso_day(rec.get("statement_period_end"))
-        for accounts in _well_formed(ledger).get("brokerage", {}).values()
+        for accounts in active_records(ledger).get("brokerage", {}).values()
         for rec in accounts.values()
         if isinstance(rec, dict) and _in_year(_record_year(rec), tax_year)
     ]
@@ -642,6 +723,7 @@ def derive_brokerage_totals(ledger: PdfLedger, tax_year: int | None = None) -> d
     With *tax_year*, a statement whose period ends in another year is skipped:
     its YTD columns are that year's figures, not this one's (audit-1008 F-10).
     Pass the YTD snapshot's tax_year at every call site that lands totals.
+    Rows the user ignored are skipped (active_records).
     """
     totals = {
         "interest_ytd": 0.0,
@@ -650,7 +732,7 @@ def derive_brokerage_totals(ledger: PdfLedger, tax_year: int | None = None) -> d
         "stcg_ytd": 0.0,
         "ltcg_ytd": 0.0,
     }
-    for owner_accounts in _well_formed(ledger).get("brokerage", {}).values():
+    for owner_accounts in active_records(ledger).get("brokerage", {}).values():
         for rec_dict in owner_accounts.values():
             if not isinstance(rec_dict, dict):
                 continue
@@ -706,7 +788,7 @@ def rederive_ordinary_dividends(ytd: YTDSnapshot, ledger: PdfLedger) -> None:
     """
     if not ytd.by_owner:
         return
-    clean = _well_formed(ledger)
+    clean = active_records(ledger)
     taxable = {
         owner: derive_brokerage_totals({"brokerage": {owner: accounts}}, ytd.tax_year)[
             "ordinary_dividends_ytd"
@@ -740,7 +822,7 @@ def statement_amounts_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str,
     """
     tax_year = ytd.tax_year
     raw: dict[str, dict[str, float]] = {}
-    ledger = _well_formed(ledger)
+    ledger = active_records(ledger)
     owners = {o for s in _SECTIONS for o in ledger.get(s, {})}
     for owner in sorted(owners):
         part = _owner_ledger(ledger, owner)

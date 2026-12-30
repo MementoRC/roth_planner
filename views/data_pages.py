@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from engine.pdf_ledger import load_ledger
 from models.household import Household
 from views._shared import edit_link_button
 from views._style import render_page_header
@@ -22,6 +23,7 @@ from views.ytd_income._partials import (
     render_sync_scan_results,
     render_ytd_finextract_sync,
 )
+from views.ytd_income._partials._statement_ignore import render_statement_ignore_list
 
 # Page ids held as constants: "review" is not a registered id until Task 2 of
 # PR 3b, and tests/test_navigation.py scans views/ for page-id keyword literals.
@@ -68,6 +70,8 @@ def render_import(hh: Household) -> None:
     # scan_ctx is None only when the owner gate replaced the scan body.
     if scan_ctx is not None:
         render_sync_scan_results(scan_ctx)
+    # Not owner-gated: ignoring a saved row only edits that row's flag.
+    render_statement_ignore_list(load_ledger())
     # Gated like the scan above (the whole partial was owner-gated before).
     if identity_set:
         with st.expander("Legacy: FinExtract", expanded=False):

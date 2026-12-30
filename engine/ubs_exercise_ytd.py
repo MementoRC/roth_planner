@@ -31,7 +31,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date
 
-from engine.pdf_ledger import PdfLedger
+from engine.pdf_ledger import PdfLedger, active_records
 from engine.ubs_activity_csv import (
     UbsActivityOrder,
     federal_withholding,
@@ -276,7 +276,8 @@ def correct_ubs_option_basis(
         orders = [order for order in orders if order.execution_date.year == tax_year]
 
     ubs_period_ends: list[date] = []
-    for owner_accounts in ledger.get("brokerage", {}).values():
+    # An ignored UBS statement neither funds nor covers the correction.
+    for owner_accounts in active_records(ledger).get("brokerage", {}).values():
         if not isinstance(owner_accounts, dict):
             continue
         for record in owner_accounts.values():

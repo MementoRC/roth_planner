@@ -1,0 +1,102 @@
+"""Import Statements: ignore one saved statement row so no total counts it.
+
+Each saved ledger row (brokerage statement or Koinly report) gets an "Ignore
+this statement in totals" switch and an optional note. The flag is stored on
+the row (engine.ledger_ignore), so it travels with it in export/import; turning
+the switch off counts the row again. The YTD snapshot is re-derived from the
+ledger at once, so Manual Entry's "From statements" lines and every total
+follow.
+"""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from engine.ledger_ignore import LedgerRow, ledger_rows, set_ignored
+from engine.pdf_ledger import PdfLedger, apply_koinly_totals, derive_brokerage_totals, save_ledger
+from engine.portfolio_sync import save_ytd_snapshot
+from models.ytd_income import describe_kept_manual
+from views._format import fmt_dollars, md_dollars
+from views._store_transaction import store_transaction
+from views.ytd_income._partials._sync_scan import _apply_ubs_correction
+
+_FLASH_KEY = "_stmt_ignore_flash"
+
+
+def _widget_key(prefix: str, row: LedgerRow) -> str:
+    return f"{prefix}_{row.section}_{row.owner}_{row.key}"
+
+
+def _rederive(ledger: PdfLedger, section: str) -> list[str]:
+    """Re-land the toggled section's totals on the session snapshot IN PLACE; return warnings.
+
+    No-op without a snapshot this session (nothing to overwrite onto).
+    """
+    snap = st.session_state.get("ytd_snapshot")
+    if snap is None:
+        return []
+    if section == "brokerage":
+        totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)
+        warnings = _apply_ubs_correction(totals, ledger, snap)
+    else:
+        warnings = describe_kept_manual(snap, apply_koinly_totals(snap, ledger))
+    snap.with_snapshot_date()
+    st.session_state["ytd_snapshot"] = snap
+    save_ytd_snapshot(snap)
+    return warnings
+
+
+def _apply(ledger: PdfLedger, row: LedgerRow, ignored: bool, note: str) -> None:
+    updated = set_ignored(ledger, row.section, row.owner, row.key, ignored=ignored, note=note)
+    # One transaction (spec §2): the ledger and the YTD snapshot together or not at all.
+    with store_transaction(st.session_state, "ytd_snapshot"):
+        save_ledger(updated)
+        warnings = _rederive(updated, row.section)
+    done = "now ignored in totals" if ignored else "counted in totals again"
+    st.session_state[_FLASH_KEY] = [
+        ("success", f"{row.label}: {done}."),
+        *(("warning", w) for w in warnings),
+    ]
+    st.rerun()
+
+
+def _render_row(ledger: PdfLedger, row: LedgerRow) -> None:
+    figures = ", ".join(f"{name} {fmt_dollars(value)}" for name, value in row.figures)
+    text = md_dollars(f"**{row.label}**: {figures}")
+    if row.ignored:
+        note = f" ({md_dollars(row.note)})" if row.note else ""
+        text = f"~~{text}~~ · **Ignored**{note}"
+    st.markdown(text)
+    note_col, toggle_col = st.columns([2, 1])
+    with note_col:
+        note = st.text_input(
+            "Note (optional, saved when you ignore the statement)",
+            value=row.note,
+            key=_widget_key("stmt_ignore_note", row),
+        )
+    with toggle_col:
+        choice = st.toggle(
+            "Ignore this statement in totals",
+            value=row.ignored,
+            key=_widget_key("stmt_ignore", row),
+        )
+    if choice != row.ignored:
+        _apply(ledger, row, choice, note)
+
+
+def render_statement_ignore_list(ledger: PdfLedger) -> None:
+    """The saved statements, each with its ignore switch. Nothing when the ledger is empty."""
+    for kind, message in st.session_state.pop(_FLASH_KEY, None) or []:
+        (st.success if kind == "success" else st.warning)(message)
+    rows = ledger_rows(ledger)
+    if not rows:
+        return
+    ignored = sum(r.ignored for r in rows)
+    title = f"Saved statements ({len(rows)}" + (f", {ignored} ignored)" if ignored else ")")
+    with st.expander(title, expanded=bool(ignored)):
+        st.caption(
+            "An ignored statement stays saved but is left out of every total. "
+            "Turn the switch off to count it again."
+        )
+        for row in rows:
+            _render_row(ledger, row)

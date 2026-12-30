@@ -42,6 +42,7 @@ from engine.bridge_bundle import (
     classify_bundle,
     parse_v5,
 )
+from engine.ledger_ignore import keep_local_ignores
 from engine.ledger_overlap import possible_double_counts
 from engine.pdf_ledger import (
     count_rows_in_year,
@@ -648,21 +649,20 @@ def _apply_ledger(
     skipped: frozenset[tuple[str, str]] = getattr(bundle.records, "skipped_ledger", frozenset())
     for slot in sorted(record_slots):
         local_slice = extract_owner(out, slot)
-        out = replace_owner(
-            out,
-            slot,
-            {
-                s: local_slice[s] if (s, slot) in skipped else incoming.get(s, {}).get(slot) or {}
-                for s in ("koinly", "brokerage")
-            },
-        )
+        new_slice = {
+            s: local_slice[s] if (s, slot) in skipped else incoming.get(s, {}).get(slot) or {}
+            for s in ("koinly", "brokerage")
+        }
+        # The incoming ignore flag wins, but a row ignored here stays ignored
+        # when the file's copy is the same row (engine.ledger_ignore).
+        out = replace_owner(out, slot, keep_local_ignores(local_slice, new_slice))
     if any_selected:
         household = {s: incoming.get(s, {}).get("household") or {} for s in ("koinly", "brokerage")}
         if household["koinly"] or household["brokerage"]:
             # Matched by tax year / account-and-year, not by storage key (audit-1101 F-08).
-            out = replace_owner(
-                out, "household", merge_owner_slots(extract_owner(out, "household"), household)
-            )
+            local_household = extract_owner(out, "household")
+            merged = merge_owner_slots(local_household, household)
+            out = replace_owner(out, "household", keep_local_ignores(local_household, merged))
     # An import never deletes a row outside the slots it replaces. The same
     # statement under two owners is only flagged (_double_count_notices).
     return out

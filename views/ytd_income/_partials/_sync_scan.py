@@ -54,6 +54,7 @@ from engine.pdf_ledger import (
     off_year_statement_note,
     save_ledger,
     statement_in_tax_year,
+    statement_is_ignored,
     write_brokerage_contribution,
     write_koinly_contribution,
 )
@@ -1934,9 +1935,14 @@ def _render_scan_review(
         counted_recs = [
             rec for rec in stmt_taxable.values() if statement_in_tax_year(rec, snap_year)
         ]
-        counted = [_slot_label(rec) for rec in counted_recs]
+        # A statement the user ignored on Import Statements stays ignored when
+        # applied again (same statement), so it is listed apart, not as counted.
+        ignored = [_slot_label(r) for r in counted_recs if statement_is_ignored(ledger, r)]
+        counted = [_slot_label(r) for r in counted_recs if not statement_is_ignored(ledger, r)]
         if counted:
             st.caption(f"Counted toward YTD income: {', '.join(counted)}")
+        if ignored:
+            st.caption(f"Ignored (not counted): {', '.join(ignored)}")
         for rec in stmt_taxable.values():
             note = off_year_statement_note(
                 rec,
@@ -1993,10 +1999,11 @@ def _render_scan_review(
             st.success(
                 f"Applied {len(counted)} taxable account(s) to YTD snapshot"
                 + (
-                    f" ({len(stmt_taxable) - len(counted)} from another tax year not counted)"
-                    if len(counted) < len(stmt_taxable)
+                    f" ({len(stmt_taxable) - len(counted_recs)} from another tax year not counted)"
+                    if len(counted_recs) < len(stmt_taxable)
                     else ""
                 )
+                + (f" ({len(ignored)} ignored, not counted)" if ignored else "")
             )
             if _manual_entry_kept_explicit:
                 st.caption(
