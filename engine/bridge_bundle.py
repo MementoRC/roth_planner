@@ -13,6 +13,7 @@ from engine.pdf_ledger import (
     _well_formed,
     extract_owner,
     has_ignored_rows,
+    koinly_slots,
     replace_owner,
     without_ignored_rows,
 )
@@ -363,6 +364,14 @@ def _slot_ytd(ytd, slot: str) -> dict | None:
     return payload
 
 
+def _holds_ledger_rows(ledger: Any, slot: str) -> bool:
+    """True when *ledger* holds any brokerage or Koinly row for *slot*, ignored or not."""
+    clean = _well_formed(ledger)
+    return bool(clean.get("brokerage", {}).get(slot)) or bool(
+        koinly_slots(clean.get("koinly", {}).get(slot))
+    )
+
+
 def build_bundle_v5(
     *,
     setup_scalars: dict | None,
@@ -422,7 +431,16 @@ def build_bundle_v5(
         slot_scalars = {k: v for k, v in scalars.items() if k in _SLOT_SCALAR_KEYS[slot]}
         has_ytd_values = ytd is not None and bool(ytd.by_owner.get(slot))
         holds_grants = slot == grants_slot and bool(grant_list or grant_strikes)
-        if slot != exporter and not slot_scalars and not has_ytd_values and not holds_grants:
+        # Ledger rows (ignored-only included) need a selectable slot, or a
+        # restore skips them and a rescan counts an ignored row again.
+        holds_rows = _holds_ledger_rows(ledger, slot)
+        if (
+            slot != exporter
+            and not slot_scalars
+            and not has_ytd_values
+            and not holds_grants
+            and not holds_rows
+        ):
             continue
         is_exporter = slot == exporter
         owns_grants = slot == grants_slot

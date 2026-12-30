@@ -13,13 +13,11 @@ from __future__ import annotations
 import streamlit as st
 
 from engine.ledger_ignore import LedgerRow, active_duplicate, ledger_rows, set_ignored
-from engine.pdf_ledger import PdfLedger, apply_koinly_totals, derive_brokerage_totals, save_ledger
-from engine.portfolio_sync import save_ytd_snapshot
+from engine.pdf_ledger import PdfLedger, save_ledger
 from engine.portfolio_sync.ytd import load_ytd_snapshot
-from models.ytd_income import describe_kept_manual
 from views._format import fmt_dollars, md_dollars
 from views._store_transaction import store_transaction
-from views.ytd_income._partials._sync_scan import _apply_ubs_correction
+from views.setup.data_bridge import _rederive_ytd_from_ledger
 
 _FLASH_KEY = "_stmt_ignore_flash"
 
@@ -32,23 +30,20 @@ def _rederive(ledger: PdfLedger, section: str) -> list[str]:
     """Re-land the toggled section's totals on the YTD snapshot and persist it; return warnings.
 
     The session snapshot, else the saved one (so a snapshot held only on disk
-    does not keep stale totals), as the Apply path does. No-op when there is
-    neither (nothing to overwrite onto).
+    does not keep stale totals). No-op when there is neither.
+
+    The same re-derive a bundle import runs (#165): brokerage totals with the
+    UBS option-basis correction, or the Koinly totals. Toggling a statement
+    changes no exercise order, so UBS withholding and the option fields are
+    left exactly as they are (re-running the exercise apply would zero an
+    imported withholding when the local store holds only prior-year orders).
     """
-    snap = st.session_state.get("ytd_snapshot")
-    if snap is None:
-        snap = load_ytd_snapshot()
-    if snap is None:
-        return []
-    if section == "brokerage":
-        totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)
-        warnings = _apply_ubs_correction(totals, ledger, snap)
-    else:
-        warnings = describe_kept_manual(snap, apply_koinly_totals(snap, ledger))
-    snap.with_snapshot_date()
-    st.session_state["ytd_snapshot"] = snap
-    save_ytd_snapshot(snap)
-    return warnings
+    if st.session_state.get("ytd_snapshot") is None:
+        saved = load_ytd_snapshot()
+        if saved is None:
+            return []
+        st.session_state["ytd_snapshot"] = saved
+    return _rederive_ytd_from_ledger(ledger, sections=(section,)) or []
 
 
 def _apply(ledger: PdfLedger, row: LedgerRow, ignored: bool, note: str) -> None:
