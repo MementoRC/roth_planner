@@ -511,6 +511,42 @@ class TestBundleImport:
         assert snap.household_value("ltcg_ytd") == 333.0
         assert snap.household_value("stcg_ytd") == pytest.approx(-FEES)
 
+    @pytest.mark.parametrize(("mark_as_of", "kept"), [("2026-12-01", True), ("2026-01-01", False)])
+    def test_stcg_only_write_settles_the_stcg_manual_mark(
+        self, stored_order, monkeypatch, mark_as_of, kept
+    ) -> None:
+        from models.ytd_income import ManualMark
+
+        monkeypatch.setattr(data_bridge_mod, "operator_slot", lambda: "you")
+        snap = YTDSnapshot(tax_year=2026)
+        snap.set_household("stcg_ytd", 555.0)
+        snap.set_household("interest_ytd", 111.0)
+        snap.manual_marks = {
+            "household.stcg_ytd": ManualMark(555.0, mark_as_of, "typed"),
+            # Not written by the STCG-only path, so never reconciled by it.
+            "household.interest_ytd": ManualMark(42.0, "2026-01-01", "typed"),
+        }
+        ledger = {"koinly": {}, "brokerage": {"you": {"U1": _record("ubs", BARGAIN - FEES)}}}
+        result = SimpleNamespace(ytd=None, ledger=ledger)
+        ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
+        mock_st = MagicMock()
+        mock_st.session_state = {"ytd_snapshot": snap}
+        with (
+            patch.object(data_bridge_mod, "st", mock_st),
+            patch.object(data_bridge_mod, "save_ytd_snapshot"),
+        ):
+            notes = data_bridge_mod._settle_ytd(result, ready)  # type: ignore[arg-type]
+        assert notes is not None
+        assert snap.household_value("interest_ytd") == 111.0
+        assert "household.interest_ytd" in snap.manual_marks
+        if kept:
+            assert snap.household_value("stcg_ytd") == 555.0
+            assert "household.stcg_ytd" in snap.manual_marks
+            assert any("2026-12-01" in n for n in notes)
+        else:
+            assert snap.household_value("stcg_ytd") == pytest.approx(-FEES)
+            assert "household.stcg_ytd" not in snap.manual_marks
+
     def test_bundle_import_with_a_hold_warns_and_keeps_zero(self, stored_order) -> None:
         snap = YTDSnapshot(tax_year=2026)
         warnings = _rederive(_ledger(0.0), snap)

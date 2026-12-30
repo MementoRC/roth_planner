@@ -846,17 +846,25 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
 
 def _land_corrected_stcg(ledger: object) -> list[str]:
     """Write ONLY the UBS-corrected household STCG onto the session snapshot;
-    every other brokerage field keeps its imported value. Returns warnings."""
-    from engine.pdf_ledger import derive_brokerage_totals
+    every other brokerage field keeps its imported value. A household STCG
+    hand entry is settled as the full brokerage landing settles it. Returns
+    the UBS and kept-manual warnings."""
+    from engine.pdf_ledger import derive_brokerage_totals, latest_brokerage_period_end
+    from models.ytd_income import HOUSEHOLD, describe_kept_manual
 
     snap = st.session_state["ytd_snapshot"]
     totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
     corrected, warnings = _correct_ubs_basis(totals, ledger, snap.tax_year)
     snap.set_household("stcg_ytd", corrected["stcg_ytd"])
+    kept = snap.settle_manual_marks(
+        as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
+        owner=HOUSEHOLD,
+        fields=("stcg_ytd",),
+    )
     snap.with_snapshot_date()
     st.session_state["ytd_snapshot"] = snap
     save_ytd_snapshot(snap)
-    return warnings
+    return warnings + describe_kept_manual(snap, kept)
 
 
 def slots_with_replaced_accounts(plan: ImportPlan, selected: frozenset[str]) -> list[str]:
