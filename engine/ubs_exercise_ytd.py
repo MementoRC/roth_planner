@@ -29,6 +29,7 @@ or blocks on a data-quality concern that is expected to occur legitimately.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date
 
 from engine.pdf_ledger import PdfLedger, _num
@@ -219,6 +220,7 @@ def correct_ubs_option_basis(
     orders: Sequence[UbsActivityOrder],
     *,
     tax_year: int | None = None,
+    owner: str | None = None,
 ) -> tuple[dict[str, float], list[str]]:
     """Return a NEW totals dict (never mutates *totals*) with ``stcg_ytd``
     reduced by the covered bargain element, plus warnings.
@@ -270,18 +272,23 @@ def correct_ubs_option_basis(
     Orders from other years are skipped silently here --
     apply_ubs_exercise_income already names them.
 
-    Cap (exercise-and-hold)
-    -----------------------
-    The correction only removes gain UBS actually reported. When the covering
-    UBS records' own STCG is positive and, in whole cents, at least the
-    covered orders' bargain element minus their fees (the same-day-sale
-    reconciliation above), the full bargain element is subtracted. Otherwise
-    the statements do not report the sale (an exercise-and-hold, or a sale
-    UBS reports elsewhere): the reduction is UBS's own STCG floored at 0 and
-    capped at the bargain element, so neither the
-    UBS part nor any other broker's or owner's STCG goes below what it
-    reported, and a warning says so. Every accepted order is a same-day sale
-    (engine.ubs_activity_csv refuses other types), so the cap, not the
+    Per-order funding (exercise-and-hold)
+    -------------------------------------
+    The correction only removes gain UBS actually reported. Each UBS account
+    contributes its LATEST in-year record only (stcg_net_ytd is year to date),
+    floored at 0. The orders carry no UBS account number, so an order is
+    funded from *owner*'s UBS accounts (the owner its income is written to)
+    when that owner has any, else from the single UBS holder's accounts, else
+    from every UBS account with an "attribution uncertain" warning.
+
+    Orders are allocated latest first. An order may only draw on statements
+    ending on or after its execution date, and draws ``min(bargain, what is
+    left)``, so two orders never use the same dollars. It gets the full cut
+    when what is left is positive and, in whole cents, at least its bargain
+    element minus its fees (the same-day-sale reconciliation above);
+    otherwise its cut is what is left (floor 0) and a warning names it as
+    treated as exercise-and-hold. Every accepted order is a same-day sale
+    (engine.ubs_activity_csv refuses other types), so funding, not the
     transaction type, is what tells a held exercise apart.
     """
     corrected = dict(totals)
@@ -292,13 +299,13 @@ def correct_ubs_option_basis(
     if not statements:
         return corrected, [_no_statement_warning(order, tax_year) for order in orders]
 
-    latest_period_end = max(period_end for period_end, _ in statements)
-    warnings: list[str] = []
-    covered: list[UbsActivityOrder] = []
-    for order in orders:
-        if order.execution_date <= latest_period_end:
-            covered.append(order)
-        else:
+    pool, warnings = _funding_pool(statements, owner, has_orders=bool(orders))
+    latest_period_end = max(statement.period_end for statement in pool)
+    reduction = 0.0
+    held: list[str] = []
+    for order in sorted(orders, key=lambda o: o.execution_date, reverse=True):
+        eligible = [s for s in pool if s.period_end >= order.execution_date]
+        if not eligible:
             warnings.append(
                 f"UBS exercise order {order.reference_number} (executed "
                 f"{order.execution_date.isoformat()}) not covered: the latest UBS "
@@ -307,33 +314,72 @@ def correct_ubs_option_basis(
                 "date, so its bargain element was NOT subtracted from stcg_ytd "
                 "(the statement could not have reported it yet)."
             )
-
-    covered_bargain = sum(order.bargain_element for order in covered)
-    covered_fees = sum(lot.total_fees for order in covered for lot in order.lots)
-    # Only statements ending on or after the earliest covered exercise can
-    # hold its sale: gains reported before it never count toward the cap.
-    earliest = min((order.execution_date for order in covered), default=latest_period_end)
-    ubs_stcg = sum(stcg for period_end, stcg in statements if period_end >= earliest)
-    reduction = covered_bargain
-    # Compared in whole cents, no tolerance: a figure even one cent short of
-    # the same-day-sale gain takes the capped path.
-    reports_sale = ubs_stcg > 0.0 and round(ubs_stcg, 2) >= round(covered_bargain - covered_fees, 2)
-    if covered and not reports_sale:
-        reduction = min(covered_bargain, max(0.0, ubs_stcg))
+            continue
+        cut, full = _fund_order(order, eligible)
+        reduction += cut
+        if not full:
+            held.append(order.reference_number)
+    if held:
         warnings.append(
             "UBS statements report less short-term gain than this exercise's bargain "
             "element — treated as exercise-and-hold; STCG not reduced beyond what UBS "
-            "reported. Orders: " + ", ".join(order.reference_number for order in covered) + "."
+            "reported. Orders: " + ", ".join(sorted(held)) + "."
         )
     corrected["stcg_ytd"] = corrected.get("stcg_ytd", 0.0) - reduction
     return corrected, warnings
 
 
-def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[tuple[date, float]]:
-    """(period end, reported STCG) of the LATEST UBS taxable record per account
-    (in *tax_year* when given). stcg_net_ytd is year-to-date, so two statements
-    of one account are never summed. Broker matched case-insensitively."""
-    latest: dict[tuple[str, str], tuple[date, float]] = {}
+@dataclass
+class _UbsStatement:
+    """The latest in-year record of one UBS taxable account, with the STCG
+    (floored at 0) not yet used to fund an order."""
+
+    owner: str
+    period_end: date
+    remaining: float
+
+
+def _funding_pool(
+    statements: list[_UbsStatement], owner: str | None, *, has_orders: bool
+) -> tuple[list[_UbsStatement], list[str]]:
+    """The statements orders may draw on: *owner*'s, else the single UBS
+    holder's, else all of them with an attribution warning."""
+    if owner is not None and any(s.owner == owner for s in statements):
+        return [s for s in statements if s.owner == owner], []
+    if len({s.owner for s in statements}) == 1 or not has_orders:
+        return statements, []
+    return statements, [
+        "UBS exercise orders carry no account number and more than one person has "
+        "UBS taxable statements: attribution is uncertain, so the option-basis "
+        "correction drew on every UBS statement. Check which person's statement "
+        "reports the sale."
+    ]
+
+
+def _fund_order(order: UbsActivityOrder, eligible: list[_UbsStatement]) -> tuple[float, bool]:
+    """Draw *order*'s funding from *eligible* IN PLACE; return (cut, full cut?).
+
+    Compared in whole cents, no tolerance: what is left must reach the
+    same-day-sale gain (bargain - fees) for the full cut.
+    """
+    bargain = order.bargain_element
+    fees = sum(lot.total_fees for lot in order.lots)
+    available = sum(s.remaining for s in eligible)
+    full = available > 0.0 and round(available, 2) >= round(bargain - fees, 2)
+    draw = min(bargain, available)
+    left = draw
+    for statement in eligible:
+        used = min(statement.remaining, left)
+        statement.remaining -= used
+        left -= used
+    return (bargain if full else draw), full
+
+
+def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[_UbsStatement]:
+    """The LATEST UBS taxable record per account (in *tax_year* when given).
+    stcg_net_ytd is year-to-date, so two statements of one account are never
+    summed. Broker matched case-insensitively."""
+    latest: dict[tuple[str, str], _UbsStatement] = {}
     for owner, owner_accounts in ledger.get("brokerage", {}).items():
         if not isinstance(owner_accounts, dict):
             continue
@@ -351,9 +397,20 @@ def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[tup
             if tax_year is not None and period_end.year != tax_year:
                 continue
             account = (str(owner), str(record.get("account_number") or key))
-            if account not in latest or period_end > latest[account][0]:
-                latest[account] = (period_end, _num(record.get("stcg_net_ytd")))
+            if account not in latest or period_end > latest[account].period_end:
+                stcg = max(0.0, _num(record.get("stcg_net_ytd")))
+                latest[account] = _UbsStatement(str(owner), period_end, stcg)
     return list(latest.values())
+
+
+def ubs_correction_possible(
+    ledger: PdfLedger, orders: Sequence[UbsActivityOrder], tax_year: int
+) -> bool:
+    """True when *tax_year* has both a stored order and a UBS taxable record,
+    i.e. correct_ubs_option_basis could change that year's STCG."""
+    return any(o.execution_date.year == tax_year for o in orders) and bool(
+        _ubs_taxable_statements(ledger, tax_year)
+    )
 
 
 def _no_statement_warning(order: UbsActivityOrder, tax_year: int | None) -> str:

@@ -814,14 +814,15 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
             st.session_state["ytd_snapshot"] = result.ytd
         # A slot-only import leaves the local household amounts in place:
         # re-derive only a ledger section that the import changed.
-        # Brokerage is always re-derived while UBS exercise orders are stored:
-        # the adopted snapshot's STCG may predate the option-basis correction.
+        # Brokerage is also re-derived when the UBS option-basis correction can
+        # apply: the adopted snapshot's STCG may predate it.
         sections = tuple(
             name
             for name in sections
             if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
             or (
-                name == "brokerage" and _has_stored_ubs_orders(st.session_state.get("ytd_snapshot"))
+                name == "brokerage"
+                and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger)
             )
         )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
@@ -1178,11 +1179,13 @@ def _rederive_ytd_from_ledger(
     return ubs_warnings + describe_kept_manual(snap, kept)
 
 
-def _has_stored_ubs_orders(snap: YTDSnapshot | None) -> bool:
-    """True when saved UBS exercise orders fall in *snap*'s tax year (the only
-    ones the correction can use). No snapshot, or an unreadable store, counts
-    as none, so an import never swaps a corrected STCG for an uncorrected one."""
+def _ubs_correction_possible(snap: YTDSnapshot | None, ledger: object) -> bool:
+    """True when *snap*'s tax year has both a saved UBS exercise order and a
+    UBS taxable record in *ledger*, so the correction could change its STCG.
+    No snapshot, or an unreadable store, counts as no, so an import never
+    swaps a corrected or imported STCG for an uncorrected one."""
     from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+    from engine.ubs_exercise_ytd import ubs_correction_possible
 
     if snap is None:
         return False
@@ -1190,7 +1193,7 @@ def _has_stored_ubs_orders(snap: YTDSnapshot | None) -> bool:
         orders = load_ubs_orders()
     except UbsActivityStoreError:
         return False
-    return any(order.execution_date.year == snap.tax_year for order in orders)
+    return ubs_correction_possible(ledger, orders, snap.tax_year)  # type: ignore[arg-type]
 
 
 def _correct_ubs_basis(
@@ -1207,7 +1210,9 @@ def _correct_ubs_basis(
         orders = load_ubs_orders()
     except UbsActivityStoreError as exc:
         return totals, [f"UBS exercise data could not be loaded, STCG not corrected: {exc}"]
-    return correct_ubs_option_basis(totals, ledger, orders, tax_year=tax_year)  # type: ignore[arg-type]
+    return correct_ubs_option_basis(  # type: ignore[arg-type]
+        totals, ledger, orders, tax_year=tax_year, owner=operator_slot()
+    )
 
 
 def _handle_personal_exports() -> None:

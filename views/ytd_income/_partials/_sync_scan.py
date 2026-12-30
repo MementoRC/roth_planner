@@ -425,14 +425,14 @@ def _apply_ubs_correction(
     CSV upload, which merges new orders first and passes its pre-merge list.
     """
     ubs_orders = _load_ubs_orders_safe()
+    owner = operator_slot()
     corrected_totals, warnings = correct_ubs_option_basis(
-        brokerage_totals, ledger, ubs_orders, tax_year=snap.tax_year
+        brokerage_totals, ledger, ubs_orders, tax_year=snap.tax_year, owner=owner
     )
     apply_brokerage_totals(snap, corrected_totals)
     kept = snap.settle_manual_marks(
         as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year)
     )
-    owner = operator_slot()
     warnings += split_legacy_ubs_withholding(
         snap, ubs_orders if applied_orders is None else applied_orders, ubs_orders, owner=owner
     )

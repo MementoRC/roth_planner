@@ -124,6 +124,51 @@ class TestCap:
         assert warnings == []
 
 
+def _run(ledger: dict, orders: list, **kwargs) -> tuple[float, list[str]]:
+    totals = derive_brokerage_totals(ledger, tax_year=2026)
+    corrected, warnings = correct_ubs_option_basis(totals, ledger, orders, tax_year=2026, **kwargs)
+    return corrected["stcg_ytd"], warnings
+
+
+class TestPerOrderFunding:
+    def test_a_may_statement_does_not_fund_a_july_exercise(self) -> None:
+        may = _make_order("MAY", date(2026, 5, 10), bargain_element=BARGAIN, fees=FEES)
+        july = _make_order("JULY", date(2026, 7, 10), bargain_element=5_000.0, fees=10.0)
+        ledger = {
+            "koinly": {},
+            "brokerage": {
+                "you": {
+                    "U1": _record("ubs", BARGAIN - FEES, period_end="2026-05-31"),
+                    "U2": _record("ubs", 0.0, period_end="2026-07-31"),
+                }
+            },
+        }
+        stcg, warnings = _run(ledger, [may, july])
+        assert stcg == pytest.approx(-FEES)
+        assert any(HOLD_WARNING in w and "JULY" in w and "MAY" not in w for w in warnings)
+
+    def test_spouse_ubs_gains_do_not_fund_your_exercise(self) -> None:
+        ledger = _ledger(0.0)
+        ledger["brokerage"]["spouse"] = {"V1": _record("ubs", BARGAIN)}
+        stcg, warnings = _run(ledger, [_order()], owner="you")
+        assert stcg == pytest.approx(BARGAIN)
+        assert any(HOLD_WARNING in w for w in warnings)
+
+    def test_two_ubs_holders_without_an_owner_warn_attribution_is_uncertain(self) -> None:
+        ledger = _ledger(0.0)
+        ledger["brokerage"]["spouse"] = {"V1": _record("ubs", BARGAIN - FEES)}
+        _, warnings = _run(ledger, [_order()])
+        assert any("attribution" in w for w in warnings)
+
+    def test_two_orders_never_share_the_same_dollars(self) -> None:
+        first = _make_order("FIRST", date(2026, 5, 10), bargain_element=BARGAIN, fees=FEES)
+        second = _make_order("SECOND", date(2026, 6, 10), bargain_element=BARGAIN, fees=FEES)
+        ledger = _ledger(BARGAIN - FEES)  # one sale reported, June statement
+        stcg, warnings = _run(ledger, [first, second])
+        assert stcg == pytest.approx(-FEES)
+        assert any(HOLD_WARNING in w and "FIRST" in w and "SECOND" not in w for w in warnings)
+
+
 @pytest.fixture
 def stored_order(monkeypatch):
     monkeypatch.setattr(sync_scan_mod, "operator_slot", lambda: "you")
@@ -247,6 +292,23 @@ class TestBundleImport:
         ):
             assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
         assert snap.household_value("interest_ytd") == 500.0
+
+    def test_unchanged_ledger_without_a_ubs_statement_keeps_imported_stcg(
+        self, stored_order
+    ) -> None:
+        snap = YTDSnapshot(tax_year=2026)
+        snap.set_household("stcg_ytd", 777.0)
+        ledger = {"koinly": {}, "brokerage": {"you": {"S1": _record("schwab", 100.0)}}}
+        result = SimpleNamespace(ytd=None, ledger=ledger)
+        ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
+        mock_st = MagicMock()
+        mock_st.session_state = {"ytd_snapshot": snap}
+        with (
+            patch.object(data_bridge_mod, "st", mock_st),
+            patch.object(data_bridge_mod, "save_ytd_snapshot"),
+        ):
+            assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
+        assert snap.household_value("stcg_ytd") == 777.0
 
     def test_bundle_import_with_a_hold_warns_and_keeps_zero(self, stored_order) -> None:
         snap = YTDSnapshot(tax_year=2026)
