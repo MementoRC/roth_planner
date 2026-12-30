@@ -230,15 +230,25 @@ def _random_case(rng: random.Random) -> tuple[dict, list]:
     return {"koinly": {}, "brokerage": brokerage}, orders
 
 
-def _net_ubs_stcg(ledger: dict) -> float:
-    return sum(
-        rec["stcg_net_ytd"]
-        for accounts in ledger["brokerage"].values()
+def _in_year_records(ledger: dict) -> list[tuple[str, dict]]:
+    """(owner, record) for 2026 records; every generated record is its own account."""
+    return [
+        (owner, rec)
+        for owner, accounts in ledger["brokerage"].items()
         for rec in accounts.values()
-        if rec["broker"].lower() == "ubs"
-        and rec["account_type"] == "taxable"
-        and rec["statement_period_end"].startswith("2026")
-    )
+        if rec["statement_period_end"].startswith("2026")
+    ]
+
+
+def _is_ubs_taxable(rec: dict) -> bool:
+    return rec["broker"].lower() == "ubs" and rec["account_type"] == "taxable"
+
+
+def _scope(ubs: list[tuple[str, dict]], owner: str | None) -> list[tuple[str, dict]]:
+    """The funding scope, re-derived from the documented rule."""
+    if owner is not None and any(o == owner for o, _ in ubs):
+        return [(o, r) for o, r in ubs if o == owner]
+    return ubs
 
 
 def test_property_the_cut_is_bounded_and_deterministic() -> None:
@@ -250,22 +260,34 @@ def test_property_the_cut_is_bounded_and_deterministic() -> None:
         first, _ = correct_ubs_option_basis(totals, ledger, orders, tax_year=2026, owner=owner)
         again, _ = correct_ubs_option_basis(totals, ledger, orders, tax_year=2026, owner=owner)
         assert first == again
+
+        records = _in_year_records(ledger)
+        ubs = [(o, r) for o, r in records if _is_ubs_taxable(r)]
+        scope = _scope(ubs, owner)
+        non_ubs = sum(r["stcg_net_ytd"] for _, r in records if not _is_ubs_taxable(r))
+        ubs_net = sum(r["stcg_net_ytd"] for _, r in ubs)
+        scope_net = sum(r["stcg_net_ytd"] for _, r in scope)
+        assert totals["stcg_ytd"] == pytest.approx(non_ubs + ubs_net)
+
+        covered = [
+            o
+            for o in orders
+            if o.execution_date.year == 2026
+            and any(r["statement_period_end"] >= o.execution_date.isoformat() for _, r in scope)
+        ]
+        covered_fees = sum(lot.total_fees for o in covered for lot in o.lots)
         cut = totals["stcg_ytd"] - first["stcg_ytd"]
-        in_year = [o for o in orders if o.execution_date.year == 2026]
-        covered = sum(o.bargain_element for o in in_year)
-        # A fully reported same-day sale's true STCG is -fees, so its fees are
-        # the only amount a cut may exceed the reported UBS STCG by.
-        bound = max(0.0, _net_ubs_stcg(ledger)) + sum(
-            lot.total_fees for o in in_year for lot in o.lots
-        )
+        # A fully reported same-day sale's true STCG is -fees, so covered
+        # orders' fees are the only amount a cut may exceed reported UBS STCG by.
+        bound = max(0.0, min(ubs_net, scope_net)) + covered_fees
         assert cut >= -1e-6
-        assert cut <= covered + 1e-6
+        assert cut <= sum(o.bargain_element for o in covered) + 1e-6
         assert cut <= bound + 1e-6
         # Only stcg_ytd moves, and the non-UBS part of it is never cut into.
         assert {k: v for k, v in first.items() if k != "stcg_ytd"} == {
             k: v for k, v in totals.items() if k != "stcg_ytd"
         }
-        assert first["stcg_ytd"] >= totals["stcg_ytd"] - bound - 1e-6
+        assert first["stcg_ytd"] >= non_ubs + min(0.0, ubs_net) - covered_fees - 1e-6
 
 
 @pytest.fixture
@@ -419,6 +441,36 @@ class TestBundleImport:
             "koinly": {},
             "brokerage": {"you": {"U1": _record("ubs", 100.0, period_end="2026-02-28")}},
         }
+        result = SimpleNamespace(ytd=None, ledger=ledger)
+        ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
+        mock_st = MagicMock()
+        mock_st.session_state = {"ytd_snapshot": snap}
+        with (
+            patch.object(data_bridge_mod, "st", mock_st),
+            patch.object(data_bridge_mod, "save_ytd_snapshot"),
+        ):
+            assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
+        assert snap.household_value("stcg_ytd") == 777.0
+
+    @pytest.mark.parametrize(
+        "brokerage",
+        [
+            # A spouse's later UBS statement cannot fund your order.
+            {
+                "you": {"U1": _record("ubs", 100.0, period_end="2026-02-28")},
+                "spouse": {"V1": _record("ubs", 30_000.0, period_end="2026-06-30")},
+            },
+            # An eligible statement with no gains: the cut is zero.
+            {"you": {"U1": _record("ubs", 0.0, period_end="2026-06-30")}},
+        ],
+    )
+    def test_unchanged_ledger_with_a_zero_cut_keeps_imported_stcg(
+        self, stored_order, monkeypatch, brokerage
+    ) -> None:
+        monkeypatch.setattr(data_bridge_mod, "operator_slot", lambda: "you")
+        snap = YTDSnapshot(tax_year=2026)
+        snap.set_household("stcg_ytd", 777.0)
+        ledger = {"koinly": {}, "brokerage": brokerage}
         result = SimpleNamespace(ytd=None, ledger=ledger)
         ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
         mock_st = MagicMock()

@@ -441,21 +441,6 @@ def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[_Ub
     return list(latest.values())
 
 
-def ubs_correction_possible(
-    ledger: PdfLedger, orders: Sequence[UbsActivityOrder], tax_year: int
-) -> bool:
-    """True when some *tax_year* order has a UBS taxable statement that can
-    report it (_can_report, the engine's own eligibility rule), i.e.
-    correct_ubs_option_basis could change that year's STCG."""
-    statements = _ubs_taxable_statements(ledger, tax_year)
-    return any(
-        _can_report(statement, order)
-        for order in orders
-        if order.execution_date.year == tax_year
-        for statement in statements
-    )
-
-
 def _no_statement_warning(order: UbsActivityOrder, tax_year: int | None) -> str:
     year = tax_year if tax_year is not None else order.execution_date.year
     return (

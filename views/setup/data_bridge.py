@@ -1180,20 +1180,17 @@ def _rederive_ytd_from_ledger(
 
 
 def _ubs_correction_possible(snap: YTDSnapshot | None, ledger: object) -> bool:
-    """True when *snap*'s tax year has both a saved UBS exercise order and a
-    UBS taxable record in *ledger*, so the correction could change its STCG.
-    No snapshot, or an unreadable store, counts as no, so an import never
-    swaps a corrected or imported STCG for an uncorrected one."""
-    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
-    from engine.ubs_exercise_ytd import ubs_correction_possible
+    """True when the UBS option-basis correction, computed here exactly as the
+    re-derive would, cuts a nonzero amount from *ledger*'s STCG for *snap*'s
+    tax year. A zero cut, no snapshot, or an unreadable store counts as no,
+    so an import never replaces imported STCG for nothing."""
+    from engine.pdf_ledger import derive_brokerage_totals
 
     if snap is None:
         return False
-    try:
-        orders = load_ubs_orders()
-    except UbsActivityStoreError:
-        return False
-    return ubs_correction_possible(ledger, orders, snap.tax_year)  # type: ignore[arg-type]
+    totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
+    corrected, _ = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    return corrected["stcg_ytd"] != totals["stcg_ytd"]
 
 
 def _correct_ubs_basis(
