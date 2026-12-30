@@ -273,11 +273,12 @@ def correct_ubs_option_basis(
     Cap (exercise-and-hold)
     -----------------------
     The correction only removes gain UBS actually reported. When the covering
-    UBS records' own STCG is at least the covered orders' bargain element
-    minus their fees (the same-day-sale reconciliation above, within $0.01),
-    the full bargain element is subtracted. Otherwise the statements do not
-    report the sale (an exercise-and-hold, or a sale UBS reports elsewhere):
-    the reduction is capped at UBS's own STCG floored at 0, so neither the
+    UBS records' own STCG is positive and, in whole cents, at least the
+    covered orders' bargain element minus their fees (the same-day-sale
+    reconciliation above), the full bargain element is subtracted. Otherwise
+    the statements do not report the sale (an exercise-and-hold, or a sale
+    UBS reports elsewhere): the reduction is UBS's own STCG floored at 0 and
+    capped at the bargain element, so neither the
     UBS part nor any other broker's or owner's STCG goes below what it
     reported, and a warning says so. Every accepted order is a same-day sale
     (engine.ubs_activity_csv refuses other types), so the cap, not the
@@ -310,8 +311,11 @@ def correct_ubs_option_basis(
     covered_bargain = sum(order.bargain_element for order in covered)
     covered_fees = sum(lot.total_fees for order in covered for lot in order.lots)
     reduction = covered_bargain
-    if covered and ubs_stcg < covered_bargain - covered_fees - _CENT:
-        reduction = max(0.0, ubs_stcg)
+    # Compared in whole cents, no tolerance: a figure even one cent short of
+    # the same-day-sale gain takes the capped path.
+    reports_sale = ubs_stcg > 0.0 and round(ubs_stcg, 2) >= round(covered_bargain - covered_fees, 2)
+    if covered and not reports_sale:
+        reduction = min(covered_bargain, max(0.0, ubs_stcg))
         warnings.append(
             "UBS statements report less short-term gain than this exercise's bargain "
             "element — treated as exercise-and-hold; STCG not reduced beyond what UBS "
@@ -319,9 +323,6 @@ def correct_ubs_option_basis(
         )
     corrected["stcg_ytd"] = corrected.get("stcg_ytd", 0.0) - reduction
     return corrected, warnings
-
-
-_CENT = 0.01
 
 
 def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> tuple[list[date], float]:

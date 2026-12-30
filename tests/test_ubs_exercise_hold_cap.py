@@ -9,6 +9,7 @@ large short-term loss. All figures are synthetic.
 from __future__ import annotations
 
 from datetime import date
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -80,6 +81,29 @@ class TestCap:
         stcg, _ = _correct(_ledger(-200.0, schwab_stcg=3_000.0))
         assert stcg == pytest.approx(2_800.0)
 
+    def test_fees_above_the_bargain_never_cut_zero_stcg(self) -> None:
+        ledger = _ledger(0.0)
+        order = _make_order("REF2", date(2026, 3, 10), bargain_element=100.0, fees=102.0)
+        totals = derive_brokerage_totals(ledger, tax_year=2026)
+        corrected, warnings = correct_ubs_option_basis(totals, ledger, [order], tax_year=2026)
+        assert corrected["stcg_ytd"] == 0.0
+        assert any(HOLD_WARNING in w for w in warnings)
+
+    def test_one_cent_below_the_threshold_takes_the_capped_path(self) -> None:
+        stcg, warnings = _correct(_ledger(BARGAIN - FEES - 0.01))
+        assert stcg == 0.0
+        assert any(HOLD_WARNING in w for w in warnings)
+
+    def test_at_the_threshold_takes_the_full_cut(self) -> None:
+        stcg, warnings = _correct(_ledger(BARGAIN - FEES))
+        assert stcg == pytest.approx(-FEES)
+        assert warnings == []
+
+    def test_one_cent_above_the_threshold_takes_the_full_cut(self) -> None:
+        stcg, warnings = _correct(_ledger(BARGAIN - FEES + 0.01))
+        assert stcg == pytest.approx(-FEES + 0.01)
+        assert warnings == []
+
 
 @pytest.fixture
 def stored_order(monkeypatch):
@@ -146,6 +170,47 @@ class TestBundleImport:
         _rederive(ledger, snap)
         _rederive(ledger, snap)
         assert snap.stcg_ytd == pytest.approx(-FEES)
+
+    def test_import_with_an_unchanged_ledger_still_corrects(
+        self, stored_order, monkeypatch
+    ) -> None:
+        ledger = _ledger(BARGAIN - FEES)
+        incoming = YTDSnapshot(tax_year=2026)
+        incoming.set_household("stcg_ytd", BARGAIN - FEES)  # an uncorrected snapshot
+        result = SimpleNamespace(
+            snapshot=None,
+            ledger=ledger,
+            ytd=incoming,
+            scalar_updates={},
+            joint_conflicts=(),
+            account_type_overrides={},
+            magi_candidates={},
+            slot_captured_at={},
+        )
+        ready = SimpleNamespace(
+            bundle=None,
+            plan=None,
+            local=SimpleNamespace(account_type_overrides={}, slot_captured_at={}, ledger=ledger),
+            selected=frozenset(),
+            operator=None,
+            data={"sections": {"setup_scalars": {}}},
+            version="v5",
+            source=None,
+            file_instance_id=None,
+        )
+        session: dict = {}
+        monkeypatch.setattr(data_bridge_mod.st, "session_state", session)
+        for name in ("warning", "success", "caption", "info"):
+            monkeypatch.setattr(data_bridge_mod.st, name, lambda *a, **k: None)
+        monkeypatch.setattr(data_bridge_mod.st, "rerun", lambda: None)
+        monkeypatch.setattr(data_bridge_mod, "apply_import", lambda *a, **k: result)
+        monkeypatch.setattr(data_bridge_mod, "commit_import", lambda *a, **k: None)
+        monkeypatch.setattr(data_bridge_mod, "slots_with_replaced_accounts", lambda *a: [])
+        monkeypatch.setattr(data_bridge_mod, "_persist_slot_captured_at", lambda *a: None)
+
+        data_bridge_mod._apply_ready_import(ready, "synthetic.enc")  # type: ignore[arg-type]
+
+        assert session["ytd_snapshot"].stcg_ytd == pytest.approx(-FEES)
 
     def test_bundle_import_with_a_hold_warns_and_keeps_zero(self, stored_order) -> None:
         snap = YTDSnapshot(tax_year=2026)

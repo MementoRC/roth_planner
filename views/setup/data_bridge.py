@@ -814,10 +814,13 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
             st.session_state["ytd_snapshot"] = result.ytd
         # A slot-only import leaves the local household amounts in place:
         # re-derive only a ledger section that the import changed.
+        # Brokerage is always re-derived while UBS exercise orders are stored:
+        # the adopted snapshot's STCG may predate the option-basis correction.
         sections = tuple(
             name
             for name in sections
             if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
+            or (name == "brokerage" and _has_stored_ubs_orders())
         )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
@@ -1171,6 +1174,17 @@ def _rederive_ytd_from_ledger(
     st.session_state["ytd_snapshot"] = snap
     save_ytd_snapshot(snap)
     return ubs_warnings + describe_kept_manual(snap, kept)
+
+
+def _has_stored_ubs_orders() -> bool:
+    """True when UBS exercise orders are saved. An unreadable store counts as
+    none here, so an import never swaps a corrected STCG for an uncorrected one."""
+    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+
+    try:
+        return bool(load_ubs_orders())
+    except UbsActivityStoreError:
+        return False
 
 
 def _correct_ubs_basis(
