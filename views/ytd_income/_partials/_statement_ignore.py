@@ -13,6 +13,7 @@ from __future__ import annotations
 import streamlit as st
 
 from engine.ledger_ignore import LedgerRow, active_duplicate, ledger_rows, set_ignored
+from engine.ledger_overlap import possible_double_counts
 from engine.pdf_ledger import PdfLedger, save_ledger
 from engine.portfolio_sync.ytd import load_ytd_snapshot
 from views._format import fmt_dollars, md_dollars
@@ -62,9 +63,12 @@ def _apply(ledger: PdfLedger, row: LedgerRow, ignored: bool, note: str) -> None:
         )
     else:
         done = "counted in totals again"
+    # The same double-count check an import runs: counting a statement again
+    # can leave two copies of one account-year under two owners.
+    overlaps = [s.message() for s in possible_double_counts(updated)]
     st.session_state[_FLASH_KEY] = [
         ("success", f"{row.label}: {done}."),
-        *(("warning", w) for w in warnings),
+        *(("warning", w) for w in [*warnings, *overlaps]),
     ]
     st.rerun()
 

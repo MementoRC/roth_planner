@@ -80,7 +80,7 @@ from engine.store.errors import StoreUnavailableError
 from engine.upload_merge import extract_bundle_magi
 from models.household import Household
 from models.sourced import Source
-from models.ytd_income import YTDSnapshot
+from models.ytd_income import YTD_OWNERS, YTDSnapshot
 from views._shared import auto_deselect_manual_entry, operator_slot
 from views._store_transaction import store_transaction
 
@@ -848,10 +848,39 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # a permanent no-op in the browser.
         st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
     ubs_notes = _land_corrected_stcg(result.ledger) if stcg_only else None
+    if ready.version == "v5" and "brokerage" not in sections:
+        _resplit_dividends_if_qualified_changed(result, ready)
     if not sections:
         return ubs_notes
     derived = _rederive_ytd_from_ledger(result.ledger, sections=sections)
     return derived if ubs_notes is None else ubs_notes + (derived or [])
+
+
+def _qualified_by_owner(ytd: Any) -> dict[str, float]:
+    if not isinstance(ytd, YTDSnapshot):
+        return {}
+    return {o: ytd.owner_value(o, "qualified_dividends_ytd") for o in YTD_OWNERS}
+
+
+def _resplit_dividends_if_qualified_changed(result: Any, ready: Any) -> None:
+    """Re-split ordinary dividends when the imported YTD changed qualified dividends.
+
+    With no brokerage change the statement landing does not run, so without
+    this the ordinary dividends stay split against the OLD qualified figures.
+    Uses the same per-owner re-split as a qualified-dividend save
+    (pdf_ledger.rederive_ordinary_dividends) and saves the snapshot.
+    """
+    from engine.pdf_ledger import rederive_ordinary_dividends
+
+    snap = st.session_state.get("ytd_snapshot")
+    local_ytd = getattr(ready.local, "ytd", None)
+    if snap is None or result.ytd is None:
+        return
+    if _qualified_by_owner(result.ytd) == _qualified_by_owner(local_ytd):
+        return
+    rederive_ordinary_dividends(snap, result.ledger)
+    st.session_state["ytd_snapshot"] = snap
+    save_ytd_snapshot(snap)
 
 
 def _flags_only_import(ready: Any) -> bool:

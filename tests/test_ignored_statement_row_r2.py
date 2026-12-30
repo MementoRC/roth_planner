@@ -61,20 +61,20 @@ class TestRestore:
         assert is_ignored(rescanned["brokerage"]["you"]["A1000001"])
         assert derive_brokerage_totals(rescanned, tax_year=2026)["ltcg_ytd"] == 0.0
 
-    def test_the_ignored_ubs_blocker_survives_a_restore(self) -> None:
-        brokerage = {
-            "you": {
-                "U1": {**_ubs_record("ubs", BARGAIN - FEES), "ignored": True},
-                "U2": {**_ubs_record("ubs", 25_000.0), "account_number": "U2"},
-            }
-        }
-        restored = _restore({"koinly": {}, "brokerage": brokerage})
-        totals = derive_brokerage_totals(restored, tax_year=2026)
-        corrected, warnings = correct_ubs_option_basis(
-            totals, restored, [_order()], tax_year=2026, owner="you"
-        )
-        assert corrected["stcg_ytd"] == totals["stcg_ytd"]
-        assert any("is ignored" in w for w in warnings)
+    def test_an_ignored_ubs_statement_stays_out_of_the_correction_after_a_restore(self) -> None:
+        active = {"U2": {**_ubs_record("ubs", 25_000.0), "account_number": "U2"}}
+        ignored = {"U1": {**_ubs_record("ubs", BARGAIN - FEES), "ignored": True}}
+        restored = _restore({"koinly": {}, "brokerage": {"you": {**ignored, **active}}})
+        assert is_ignored(restored["brokerage"]["you"]["U1"])
+
+        def _correct(ledger: dict) -> dict:
+            totals = derive_brokerage_totals(ledger, tax_year=2026)
+            return correct_ubs_option_basis(totals, ledger, [_order()], tax_year=2026, owner="you")[
+                0
+            ]
+
+        # Exactly as if the ignored statement had never been imported.
+        assert _correct(restored) == _correct({"koinly": {}, "brokerage": {"you": active}})
 
 
 def test_the_household_merge_applies_the_senders_ignore() -> None:

@@ -47,19 +47,23 @@ class TestOtherPersonsIgnoredRows:
         assert is_ignored(restored["brokerage"]["spouse"]["k"])
         assert derive_brokerage_totals(restored, tax_year=2026)["ltcg_ytd"] == 0.0
 
-    def test_the_ubs_blocker_survives_the_restore(self) -> None:
+    def test_a_restored_ignored_ubs_statement_is_as_if_never_imported(self) -> None:
+        household = {"H1": {**_ubs_record("ubs", 25_000.0), "account_number": "H1"}}
         brokerage = {
             "spouse": {"U1": {**_ubs_record("ubs", BARGAIN - FEES), "ignored": True}},
-            "household": {"H1": {**_ubs_record("ubs", 25_000.0), "account_number": "H1"}},
+            "household": household,
         }
         ledger = {"koinly": {}, "brokerage": brokerage}
         restored = _restore_both(ledger, _unflagged(ledger))
-        totals = derive_brokerage_totals(restored, tax_year=2026)
-        corrected, warnings = correct_ubs_option_basis(
-            totals, restored, [_order()], tax_year=2026, owner="spouse"
-        )
-        assert corrected["stcg_ytd"] == totals["stcg_ytd"]
-        assert any("is ignored" in w for w in warnings)
+        assert is_ignored(restored["brokerage"]["spouse"]["U1"])
+
+        def _correct(held: dict) -> dict:
+            totals = derive_brokerage_totals(held, tax_year=2026)
+            return correct_ubs_option_basis(
+                totals, held, [_order()], tax_year=2026, owner="spouse"
+            )[0]
+
+        assert _correct(restored) == _correct({"koinly": {}, "brokerage": {"household": household}})
 
 
 def _render_ignore_list() -> None:

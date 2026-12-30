@@ -32,7 +32,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from engine.pdf_ledger import PdfLedger, _num, _well_formed, active_records
+from engine.pdf_ledger import PdfLedger, _num, active_records
 from engine.ubs_activity_csv import (
     UbsActivityOrder,
     federal_withholding,
@@ -295,30 +295,19 @@ def correct_ubs_option_basis(
 
     Ignored statements (engine.ledger_ignore)
     -----------------------------------------
-    An ignored UBS statement neither funds nor covers an order and is not in
-    the net cap. And when the latest statement of a UBS account in the
-    order's scope is ignored and could report the order, the order is not
-    covered at all: its sale may sit in that statement, so another account's
-    gains are never cut for it. An ignored duplicate of an active statement
-    (same account and period, any owner) hides nothing and blocks nothing.
+    An ignored UBS statement does not exist here, as for every other total
+    (active_records): it neither funds nor covers an order nor counts in the
+    net cap, exactly as if it had never been imported.
     """
     corrected = dict(totals)
     if tax_year is not None:
         orders = [order for order in orders if order.execution_date.year == tax_year]
 
-    # An ignored UBS statement neither funds nor covers an order, nor counts in
-    # the net cap: only active rows are statements here.
-    active = _latest_by_account(active_records(ledger), tax_year)
-    statements = list(active.values())
+    statements = list(_latest_by_account(active_records(ledger), tax_year).values())
     if not statements:
         return corrected, [_no_statement_warning(order, tax_year) for order in orders]
 
     pool, warnings = _funding_pool(statements, owner, has_orders=bool(orders))
-    ignored = _ignored_newer(_latest_by_account(_well_formed(ledger), tax_year), active)
-    # Whose ignored statements may hold an order's sale: the order's owner and
-    # everyone it may draw on; without an owner, anyone's.
-    if owner is not None:
-        ignored = [s for s in ignored if s.owner in {owner} | {p.owner for p in pool}]
     # Global bound: never cut more than the NET UBS STCG reported (in the
     # funding scope or overall, whatever any one order was eligible for),
     # plus the fees of fully reported sales (below).
@@ -327,10 +316,6 @@ def correct_ubs_option_basis(
     cuts: list[list] = []  # [order, cut, full cut?], latest order first
     held: list[str] = []
     for order in sorted(orders, key=lambda o: o.execution_date, reverse=True):
-        blocker = next((s for s in ignored if _can_report(s, order)), None)
-        if blocker is not None:
-            warnings.append(_ignored_statement_warning(order, blocker))
-            continue
         eligible = [s for s in pool if _can_report(s, order)]
         if not eligible:
             warnings.append(
@@ -432,33 +417,6 @@ def _fund_order(order: UbsActivityOrder, eligible: list[_UbsStatement]) -> tuple
         statement.remaining -= used
         left -= used
     return (bargain if full else draw), full
-
-
-def _ignored_newer(
-    everything: dict[tuple[str, str], _UbsStatement],
-    active: dict[tuple[str, str], _UbsStatement],
-) -> list[_UbsStatement]:
-    """Accounts whose latest in-year UBS statement is one the user ignored (no
-    active record of that account is as new, under any owner: an ignored
-    duplicate of an active statement hides nothing)."""
-    newest_active: dict[str, date] = {}
-    for (_, number), s in active.items():
-        newest_active[number] = max(s.period_end, newest_active.get(number, s.period_end))
-    return [
-        s
-        for (_, number), s in everything.items()
-        if number not in newest_active or s.period_end > newest_active[number]
-    ]
-
-
-def _ignored_statement_warning(order: UbsActivityOrder, statement: _UbsStatement) -> str:
-    return (
-        f"UBS exercise order {order.reference_number} (executed "
-        f"{order.execution_date.isoformat()}) not covered: the UBS statement ending "
-        f"{statement.period_end.isoformat()} ({statement.owner}) that may report this "
-        "sale is ignored, so its bargain element was NOT subtracted from another "
-        "statement's short-term gains."
-    )
 
 
 def _latest_by_account(

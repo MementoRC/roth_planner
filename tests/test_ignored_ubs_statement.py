@@ -15,8 +15,6 @@ from engine.ubs_exercise_ytd import correct_ubs_option_basis
 from models.ytd_income import YTDSnapshot
 from tests.test_ubs_exercise_hold_cap import BARGAIN, FEES, _order, _record
 
-IGNORED_NOTE = "is ignored"
-
 
 @pytest.fixture
 def stored_order(monkeypatch):
@@ -38,43 +36,29 @@ def _cut(brokerage: dict, owner: str | None = "you") -> tuple[float, list[str]]:
     return totals["stcg_ytd"] - corrected["stcg_ytd"], warnings
 
 
-class TestIgnoredUbsStatementCoversNothing:
-    def test_another_own_ubs_account_does_not_fund_the_ignored_statements_exercise(self) -> None:
-        cut, warnings = _cut(
-            {
-                "you": {
-                    "U1": _ignored(_record("ubs", BARGAIN - FEES)),
-                    "U2": {**_record("ubs", 25_000.0), "account_number": "U2"},
-                }
-            }
-        )
-        assert cut == 0.0
-        assert any(IGNORED_NOTE in w for w in warnings)
+class TestIgnoredUbsStatementDoesNotExist:
+    """An ignored UBS statement is invisible to the correction (active_records only)."""
 
-    @pytest.mark.parametrize("owner", ["you", None])
-    def test_the_other_persons_ubs_account_does_not_fund_it_either(self, owner) -> None:
-        cut, warnings = _cut(
-            {
-                "you": {"U1": _ignored(_record("ubs", BARGAIN - FEES))},
-                "spouse": {"V1": {**_record("ubs", 25_000.0), "account_number": "V1"}},
-            },
-            owner=owner,
-        )
-        assert cut == 0.0
-        assert any(IGNORED_NOTE in w for w in warnings)
-
-    def test_an_ignored_statement_before_the_exercise_does_not_block(self) -> None:
-        early = _ignored(_record("ubs", 1.0, period_end="2026-02-28"))
-        cut, _ = _cut(
-            {"you": {"U1": early, "U2": {**_record("ubs", BARGAIN), "account_number": "U2"}}}
-        )
+    def test_an_ignored_newer_statement_does_not_block_an_earlier_covering_one(self) -> None:
+        june = {**_record("ubs", BARGAIN - FEES, period_end="2026-06-30"), "account_number": "U1"}
+        sept = {**_record("ubs", 99_000.0, period_end="2026-09-30"), "account_number": "U1"}
+        cut, warnings = _cut({"you": {"U1-jun": june, "U1-sep": _ignored(sept)}})
         assert cut == BARGAIN
+        assert not any("not covered" in w for w in warnings)
 
-    def test_an_ignored_duplicate_of_an_active_statement_does_not_block(self) -> None:
-        rec = {**_record("ubs", BARGAIN), "account_number": "U1"}
-        cut, warnings = _cut({"you": {"U1": rec}, "spouse": {"U1": _ignored(rec)}})
-        assert cut == BARGAIN
-        assert not any(IGNORED_NOTE in w for w in warnings)
+    @pytest.mark.parametrize(
+        "others",
+        [
+            {},
+            {"U0": {**_record("ubs", 500.0, period_end="2026-02-28"), "account_number": "U0"}},
+            {"V1": {**_record("ubs", 25_000.0), "account_number": "V1"}},
+        ],
+    )
+    def test_an_ignored_covering_statement_is_as_if_never_imported(self, others) -> None:
+        covering = _ignored({**_record("ubs", BARGAIN - FEES), "account_number": "U1"})
+        with_ignored = _cut({"you": {"U1": covering, **others}})
+        never_imported = _cut({"you": dict(others)} if others else {})
+        assert with_ignored == never_imported
 
 
 def _settle(local: dict, imported: dict, snap: YTDSnapshot) -> None:
