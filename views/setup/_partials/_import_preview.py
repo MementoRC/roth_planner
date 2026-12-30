@@ -147,6 +147,12 @@ def slot_details_markdown(sp: SlotPlan) -> str:
     a lazy continuation of that item, which merged the sections that follow
     into the last change ("300,000 Accounts: 1 incoming") and hid them.
     """
+    if sp.flags_only:
+        who = SLOT_LABELS.get(sp.slot, sp.slot)
+        return (
+            f"Only ignore decisions for {who} — accounts and figures are kept "
+            f"({sp.ledger_rows} ignored statement row(s) marked or added)."
+        )
     blocks: list[str] = []
     if sp.scalar_writes:
         blocks.append(

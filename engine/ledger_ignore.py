@@ -213,6 +213,49 @@ def _kept_ignore(local: Any, incoming: dict[str, Any]) -> dict[str, Any]:
     return ignore_fields(local) if _content(local) == _content(incoming) else {}
 
 
+def apply_ignore_flags(local_slice: Any, incoming_slice: Any) -> dict[str, Any]:
+    """One owner's local ledger slice with only the ignore decisions of *incoming_slice*. Pure.
+
+    For an import slot whose only content is ignored rows: each incoming
+    ignored row marks the local row it is a copy of (same tax year /
+    account-and-year, same content apart from scan metadata, see _content)
+    ignored with its note, and is added as ignored when no local row holds
+    that report or account-year. A local row with different figures is a
+    different statement and is left alone; nothing else is replaced.
+    """
+    local = local_slice if isinstance(local_slice, dict) else {}
+    incoming = incoming_slice if isinstance(incoming_slice, dict) else {}
+    koinly = copy.deepcopy(dict(koinly_slots(local.get("koinly"))))
+    for year, slot in koinly_slots(incoming.get("koinly")).items():
+        _merge_flag(koinly, year if year in koinly else None, year, slot)
+    held = local.get("brokerage")
+    brokerage = copy.deepcopy(held) if isinstance(held, dict) else {}
+    incoming_brokerage = incoming.get("brokerage")
+    for key, rec in (incoming_brokerage if isinstance(incoming_brokerage, dict) else {}).items():
+        if not isinstance(rec, dict):
+            continue
+        match = _find_account_key(
+            brokerage,
+            str(rec.get("broker", "")),
+            str(rec.get("account_number", "")),
+            statement_year(rec.get("statement_period_end")),
+        )
+        new_key = key if key not in brokerage else f"{key}:ignored"
+        _merge_flag(brokerage, match, new_key, rec)
+    return {"koinly": koinly, "brokerage": brokerage}
+
+
+def _merge_flag(rows: dict[str, Any], match: str | None, new_key: str, incoming: Any) -> None:
+    """Mark *rows*[match] with *incoming*'s ignore keys when it is the same row,
+    or add *incoming* under *new_key* when there is no match. IN PLACE."""
+    if not is_ignored(incoming):
+        return
+    if match is None:
+        rows[new_key] = copy.deepcopy(incoming)
+    elif _content(rows[match]) == _content(incoming):
+        rows[match] = {**without_ignore(rows[match]), **ignore_fields(incoming)}
+
+
 def keep_local_ignores(local_slice: Any, new_slice: dict[str, Any]) -> dict[str, Any]:
     """*new_slice* (an owner's incoming ledger slice) with the local ignore flags kept
     on rows identical to an ignored local row apart from the flag. Pure.
