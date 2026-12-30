@@ -820,7 +820,9 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
             name
             for name in sections
             if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
-            or (name == "brokerage" and _has_stored_ubs_orders())
+            or (
+                name == "brokerage" and _has_stored_ubs_orders(st.session_state.get("ytd_snapshot"))
+            )
         )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
@@ -1176,15 +1178,19 @@ def _rederive_ytd_from_ledger(
     return ubs_warnings + describe_kept_manual(snap, kept)
 
 
-def _has_stored_ubs_orders() -> bool:
-    """True when UBS exercise orders are saved. An unreadable store counts as
-    none here, so an import never swaps a corrected STCG for an uncorrected one."""
+def _has_stored_ubs_orders(snap: YTDSnapshot | None) -> bool:
+    """True when saved UBS exercise orders fall in *snap*'s tax year (the only
+    ones the correction can use). No snapshot, or an unreadable store, counts
+    as none, so an import never swaps a corrected STCG for an uncorrected one."""
     from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
 
+    if snap is None:
+        return False
     try:
-        return bool(load_ubs_orders())
+        orders = load_ubs_orders()
     except UbsActivityStoreError:
         return False
+    return any(order.execution_date.year == snap.tax_year for order in orders)
 
 
 def _correct_ubs_basis(

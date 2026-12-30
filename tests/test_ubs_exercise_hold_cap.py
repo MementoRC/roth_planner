@@ -81,6 +81,25 @@ class TestCap:
         stcg, _ = _correct(_ledger(-200.0, schwab_stcg=3_000.0))
         assert stcg == pytest.approx(2_800.0)
 
+    def test_gains_from_a_statement_before_the_exercise_do_not_count(self) -> None:
+        # Account U2's latest statement (February) predates the March exercise.
+        ledger = _ledger(0.0)  # U1, June, $0
+        ledger["brokerage"]["you"]["U2"] = _record("ubs", BARGAIN, period_end="2026-02-28")
+        stcg, warnings = _correct(ledger)
+        assert stcg == pytest.approx(BARGAIN)
+        assert any(HOLD_WARNING in w for w in warnings)
+
+    def test_only_the_latest_statement_of_one_account_counts(self) -> None:
+        # One account, two statements: February with gains, June with $0 YTD.
+        ledger = _ledger(0.0)
+        feb = _record("ubs", BARGAIN, period_end="2026-02-28")
+        ledger["brokerage"]["you"]["U1"]["account_number"] = "U1"
+        ledger["brokerage"]["you"]["ubs:U1"] = {**feb, "account_number": "U1"}
+        totals = {"stcg_ytd": 0.0}
+        corrected, warnings = correct_ubs_option_basis(totals, ledger, [_order()], tax_year=2026)
+        assert corrected["stcg_ytd"] == 0.0
+        assert any(HOLD_WARNING in w for w in warnings)
+
     def test_fees_above_the_bargain_never_cut_zero_stcg(self) -> None:
         ledger = _ledger(0.0)
         order = _make_order("REF2", date(2026, 3, 10), bargain_element=100.0, fees=102.0)
@@ -211,6 +230,23 @@ class TestBundleImport:
         data_bridge_mod._apply_ready_import(ready, "synthetic.enc")  # type: ignore[arg-type]
 
         assert session["ytd_snapshot"].stcg_ytd == pytest.approx(-FEES)
+
+    def test_prior_year_orders_alone_do_not_force_a_refresh(self, monkeypatch) -> None:
+        monkeypatch.setattr(sync_scan_mod, "operator_slot", lambda: "you")
+        save_ubs_orders([_make_order("OLD", date(2025, 3, 10), bargain_element=BARGAIN, fees=FEES)])
+        snap = YTDSnapshot(tax_year=2026)
+        snap.set_household("interest_ytd", 500.0)
+        ledger = _ledger(0.0)
+        result = SimpleNamespace(ytd=None, ledger=ledger)
+        ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
+        mock_st = MagicMock()
+        mock_st.session_state = {"ytd_snapshot": snap}
+        with (
+            patch.object(data_bridge_mod, "st", mock_st),
+            patch.object(data_bridge_mod, "save_ytd_snapshot"),
+        ):
+            assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
+        assert snap.household_value("interest_ytd") == 500.0
 
     def test_bundle_import_with_a_hold_warns_and_keeps_zero(self, stored_order) -> None:
         snap = YTDSnapshot(tax_year=2026)

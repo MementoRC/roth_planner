@@ -288,11 +288,11 @@ def correct_ubs_option_basis(
     if tax_year is not None:
         orders = [order for order in orders if order.execution_date.year == tax_year]
 
-    ubs_period_ends, ubs_stcg = _ubs_taxable_statements(ledger, tax_year)
-    if not ubs_period_ends:
+    statements = _ubs_taxable_statements(ledger, tax_year)
+    if not statements:
         return corrected, [_no_statement_warning(order, tax_year) for order in orders]
 
-    latest_period_end = max(ubs_period_ends)
+    latest_period_end = max(period_end for period_end, _ in statements)
     warnings: list[str] = []
     covered: list[UbsActivityOrder] = []
     for order in orders:
@@ -310,6 +310,10 @@ def correct_ubs_option_basis(
 
     covered_bargain = sum(order.bargain_element for order in covered)
     covered_fees = sum(lot.total_fees for order in covered for lot in order.lots)
+    # Only statements ending on or after the earliest covered exercise can
+    # hold its sale: gains reported before it never count toward the cap.
+    earliest = min((order.execution_date for order in covered), default=latest_period_end)
+    ubs_stcg = sum(stcg for period_end, stcg in statements if period_end >= earliest)
     reduction = covered_bargain
     # Compared in whole cents, no tolerance: a figure even one cent short of
     # the same-day-sale gain takes the capped path.
@@ -325,15 +329,15 @@ def correct_ubs_option_basis(
     return corrected, warnings
 
 
-def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> tuple[list[date], float]:
-    """Period ends and summed reported STCG of the ledger's UBS taxable records
-    (in *tax_year* when given). Broker matched case-insensitively."""
-    period_ends: list[date] = []
-    stcg = 0.0
-    for owner_accounts in ledger.get("brokerage", {}).values():
+def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[tuple[date, float]]:
+    """(period end, reported STCG) of the LATEST UBS taxable record per account
+    (in *tax_year* when given). stcg_net_ytd is year-to-date, so two statements
+    of one account are never summed. Broker matched case-insensitively."""
+    latest: dict[tuple[str, str], tuple[date, float]] = {}
+    for owner, owner_accounts in ledger.get("brokerage", {}).items():
         if not isinstance(owner_accounts, dict):
             continue
-        for record in owner_accounts.values():
+        for key, record in owner_accounts.items():
             if not isinstance(record, dict):
                 continue
             if str(record.get("broker", "")).lower() != "ubs":
@@ -346,9 +350,10 @@ def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> tuple[li
             period_end = date.fromisoformat(str(period_end_raw))
             if tax_year is not None and period_end.year != tax_year:
                 continue
-            period_ends.append(period_end)
-            stcg += _num(record.get("stcg_net_ytd"))
-    return period_ends, stcg
+            account = (str(owner), str(record.get("account_number") or key))
+            if account not in latest or period_end > latest[account][0]:
+                latest[account] = (period_end, _num(record.get("stcg_net_ytd")))
+    return list(latest.values())
 
 
 def _no_statement_warning(order: UbsActivityOrder, tax_year: int | None) -> str:
