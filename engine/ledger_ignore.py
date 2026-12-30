@@ -20,11 +20,11 @@ decision is visible and recoverable, lost counted income is not):
   exists the result is active (the note is kept, IGNORE_CLEARED_NOTICE says
   so). A newer statement, or a different report for the year, replacing an
   ignored row is a new row and is active.
-- Counting a row again (set_ignored, ignored=False) follows the scan's
-  one-statement-per-account-year rule: when an active row already counts for
-  it (the same report, or the same account-year with the same or a newer
-  period, any owner) the row is removed instead; otherwise older active
-  statements of that account-year are removed, so it is counted once.
+- Counting a row again (set_ignored, ignored=False) only clears its flag. A
+  true duplicate (an active, content-identical copy already counts) is
+  removed instead. An older period of an account-year stays but is not
+  counted: totals take the latest active statement per account-year across
+  owners (pdf_ledger.superseded_statements), and Import Statements says so.
 - A slot whose ONLY content is ignored rows imports flags only
   (apply_ignore_flags): it sets the flag and note on content-identical local
   rows and nothing else; it never adds, removes or rekeys a row.
@@ -138,15 +138,13 @@ def set_ignored(
 ) -> PdfLedger:
     """A NEW ledger with one row marked ignored (with an optional note and the date) or active.
 
-    Making a row active removes all three ignore keys, through the same
-    one-statement-per-account-year rule a scan applies (write_brokerage_
-    contribution): when an active row already counts for it (active_duplicate:
-    the same Koinly report, or a brokerage statement of the same account and
-    tax year with the same or a newer period, under any owner) this row is
-    removed instead; otherwise it is counted and older active statements of
-    that account-year, under any owner, are removed, so YTD columns are never
-    summed twice. Raises KeyError when the row does not exist. A legacy flat
-    Koinly slot is stored as a per-year map.
+    Making a row active only removes its three ignore keys; no other row is
+    touched. The one exception is a TRUE duplicate (active_duplicate: an
+    active, content-identical copy already counts), which is removed so it is
+    counted once. An older period of an account-year a newer active statement
+    also covers stays in the ledger but is not counted (see
+    pdf_ledger.superseded_statements). Raises KeyError when the row does not
+    exist. A legacy flat Koinly slot is stored as a per-year map.
     """
     out = copy.deepcopy(ledger)
     entries = out.get(section)
@@ -165,11 +163,8 @@ def set_ignored(
         updated["ignored_at"] = today or date.today().isoformat()
         slots[key] = updated
     elif active_duplicate(ledger, section, owner, key) is not None:
-        del slots[key]
+        del slots[key]  # a TRUE duplicate: an identical copy already counts
     else:
-        if section == "brokerage":
-            for other_owner, other_key, _ in _active_rivals(out["brokerage"], owner, key, rec):
-                del out["brokerage"][other_owner][other_key]
         slots[key] = updated
     entries[owner] = slots
     return out
@@ -197,23 +192,21 @@ def _active_rivals(
 
 
 def active_duplicate(ledger: Any, section: str, owner: str, key: str) -> tuple[str, str] | None:
-    """(owner, key) of an ACTIVE row that already counts for row *section*/*owner*/*key*.
+    """(owner, key) of an ACTIVE true duplicate of row *section*/*owner*/*key*, or None.
 
-    Koinly: the same report. Brokerage: a statement of the same account and
-    tax year whose period ends on or after this row's (YTD columns are
-    cumulative, so the newer statement already holds this one's figures).
+    Koinly: the same report. Brokerage: a content-identical copy of the same
+    statement (see _content), under any owner.
     """
     clean = _well_formed(ledger).get(section, {})
     rec = (koinly_slots(clean.get(owner)) if section == "koinly" else clean.get(owner, {})).get(key)
     if not isinstance(rec, dict):
         return None
     if section == "brokerage":
-        period = str(rec.get("statement_period_end", ""))
         return next(
             (
                 (o, k)
                 for o, k, other in _active_rivals(clean, owner, key, rec)
-                if str(other.get("statement_period_end", "")) >= period
+                if _content(other) == _content(rec)
             ),
             None,
         )
