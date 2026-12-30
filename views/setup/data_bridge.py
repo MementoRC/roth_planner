@@ -839,8 +839,12 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
     )
     # Brokerage unchanged, but the adopted snapshot's STCG may predate the
     # UBS option-basis correction: land the corrected STCG and nothing else
-    # (#165). A flags-only import whose counted rows did not change
-    # re-derives nothing -- not even the UBS correction.
+    # (#165). Deliberately NOT behind needs_rederive: #165 requires an
+    # unchanged-ledger import of an UNCORRECTED snapshot to still be
+    # corrected. It writes only when current-year in-scope orders cut STCG
+    # (_ubs_correction_possible) AND the corrected value differs from the
+    # snapshot's, so an already-corrected snapshot is never touched. A
+    # flags-only import whose counted rows did not change skips it too.
     stcg_only = (
         ready.version == "v5"
         and "brokerage" not in sections
@@ -858,7 +862,7 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
 
 def _qualified_by_owner(ytd: Any) -> dict[str, float]:
     if not isinstance(ytd, YTDSnapshot):
-        return {}
+        return dict.fromkeys(YTD_OWNERS, 0.0)  # no snapshot = nothing qualified
     return {o: ytd.owner_value(o, "qualified_dividends_ytd") for o in YTD_OWNERS}
 
 
@@ -891,7 +895,7 @@ def _flags_only_import(ready: Any) -> bool:
     return bool(selected) and all(getattr(slots.get(s), "flags_only", False) for s in selected)
 
 
-def _land_corrected_stcg(ledger: object) -> list[str]:
+def _land_corrected_stcg(ledger: object) -> list[str] | None:
     """Write ONLY the UBS-corrected household STCG onto the session snapshot;
     every other brokerage field keeps its imported value. A household STCG
     hand entry is settled as the full brokerage landing settles it. Returns
@@ -902,6 +906,9 @@ def _land_corrected_stcg(ledger: object) -> list[str]:
     snap = st.session_state["ytd_snapshot"]
     totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
     corrected, warnings = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    if abs(corrected["stcg_ytd"] - snap.household_value("stcg_ytd")) < 0.005:
+        # Already corrected: a strict no-op (no write, no mark settled, no notice).
+        return None
     snap.set_household("stcg_ytd", corrected["stcg_ytd"])
     kept = snap.settle_manual_marks(
         as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
