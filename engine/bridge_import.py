@@ -42,7 +42,7 @@ from engine.bridge_bundle import (
     classify_bundle,
     parse_v5,
 )
-from engine.ledger_ignore import apply_ignore_flags, keep_local_ignores
+from engine.ledger_ignore import FlagsOnlyResult, apply_ignore_flags, keep_local_ignores
 from engine.ledger_overlap import possible_double_counts
 from engine.pdf_ledger import (
     count_rows_in_year,
@@ -132,6 +132,9 @@ class SlotPlan:
     # The slot carries nothing but ignored ledger rows: only those ignore
     # decisions are imported; accounts, figures and active rows are kept.
     flags_only: bool = False
+    # Flags-only: ignore decisions that match a local row / that match none.
+    flags_applied: int = 0
+    flags_unmatched: int = 0
 
 
 @dataclass(frozen=True)
@@ -261,6 +264,21 @@ def _flags_only(bundle: BundleV5, slot: str) -> bool:
         or ytd.manual
         or ytd.ubs_federal_withholding
     )
+
+
+def _flags_only_result(bundle: BundleV5, slot: str, ledger: Mapping[str, Any]) -> FlagsOnlyResult:
+    """What importing flags-only *slot* does to *ledger*'s rows for it.
+
+    The ONE computation both the preview counts and the apply use, so they
+    cannot disagree.
+    """
+    skipped: frozenset[tuple[str, str]] = getattr(bundle.records, "skipped_ledger", frozenset())
+    incoming_slice = {
+        s: bundle.records.ledger.get(s, {}).get(slot) or {}
+        for s in ("koinly", "brokerage")
+        if (s, slot) not in skipped
+    }
+    return apply_ignore_flags(extract_owner(dict(ledger), slot), incoming_slice)
 
 
 def _applies_records(bundle: BundleV5, slot: str) -> bool:
@@ -449,6 +467,7 @@ def _plan_v5_slot(
 ) -> SlotPlan:
     local_captured = local.slot_captured_at.get(slot)
     if _flags_only(bundle, slot):
+        flags = _flags_only_result(bundle, slot, local.ledger)
         return SlotPlan(
             slot=slot,
             incoming_captured_at=payload.captured_at,
@@ -458,11 +477,13 @@ def _plan_v5_slot(
             accounts_incoming=0,
             accounts_replaced=0,
             accounts_removed=0,
-            ledger_rows=_ledger_rows(bundle, slot),
+            ledger_rows=0,
             ytd_writes={},
             grants_replaced=False,
             ledger_rows_in_year=0,
             flags_only=True,
+            flags_applied=flags.applied,
+            flags_unmatched=flags.unmatched,
         )
     scalar_updates = {_session_key(k): v for k, v in payload.setup_scalars.items()}
     applies_records = _applies_records(bundle, slot)
@@ -840,14 +861,7 @@ def _apply_v5(
     ledger = _apply_ledger(local.ledger, bundle, record_slots, any_selected)
     skipped: frozenset[tuple[str, str]] = getattr(bundle.records, "skipped_ledger", frozenset())
     for slot in sorted(flags_only):
-        incoming_slice = {
-            s: bundle.records.ledger.get(s, {}).get(slot) or {}
-            for s in ("koinly", "brokerage")
-            if (s, slot) not in skipped
-        }
-        ledger = replace_owner(
-            ledger, slot, apply_ignore_flags(extract_owner(ledger, slot), incoming_slice)
-        )
+        ledger = replace_owner(ledger, slot, _flags_only_result(bundle, slot, ledger).slice)
     ledger, duplicate_notes = drop_duplicate_koinly(
         ledger,
         frozenset(s for s in record_slots if ("koinly", s) not in skipped),

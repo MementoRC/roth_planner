@@ -814,11 +814,15 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         if result.ytd is not None:
             st.session_state["ytd_snapshot"] = result.ytd
         # A slot-only import leaves the local household amounts in place:
-        # re-derive only a ledger section that the import changed.
+        # re-derive only a ledger section whose COUNTED rows the import
+        # changed (an ignore flag or note on an already-ignored row, or a
+        # flags-only import that matched nothing, changes no total).
+        from engine.pdf_ledger import active_records
+
+        imported_active = active_records(result.ledger)
+        local_active = active_records(ready.local.ledger)
         sections = tuple(
-            name
-            for name in sections
-            if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
+            name for name in sections if imported_active.get(name, {}) != local_active.get(name, {})
         )
         # Brokerage unchanged, but the adopted snapshot's STCG may predate the
         # UBS option-basis correction: land the corrected STCG and nothing else.

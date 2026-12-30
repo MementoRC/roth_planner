@@ -17,10 +17,23 @@ from tests.test_ubs_exercise_hold_cap import _record as _ubs_record
 from tests.test_ubs_exercise_ytd import _make_order
 
 
-def _restore_both(ledger: dict) -> dict:
-    """The owner's backup (exporter "you"), restored with both people selected."""
-    _, result = _import(_bundle(ledger), _importer_local(), flip=False, selected=("you", "spouse"))
+def _restore_both(ledger: dict, held: dict) -> dict:
+    """The owner's backup (exporter "you"), restored with both people selected onto a
+    planner already holding *held* (flags-only never adds rows, r5)."""
+    local = _importer_local()
+    local.ledger = held
+    _, result = _import(_bundle(ledger), local, flip=False, selected=("you", "spouse"))
     return result.ledger
+
+
+def _unflagged(ledger: dict) -> dict:
+    return {
+        "koinly": {},
+        "brokerage": {
+            o: {k: {f: v for f, v in r.items() if f != "ignored"} for k, r in rows.items()}
+            for o, rows in ledger["brokerage"].items()
+        },
+    }
 
 
 class TestOtherPersonsIgnoredRows:
@@ -28,8 +41,9 @@ class TestOtherPersonsIgnoredRows:
         bundle = _bundle(_ledger(spouse={"k": _rec(ltcg=10_000.0, ignored=True)}))
         assert "spouse" in bundle["slots"]
 
-    def test_a_restore_keeps_the_other_persons_ignored_row(self) -> None:
-        restored = _restore_both(_ledger(spouse={"k": _rec(ltcg=10_000.0, ignored=True)}))
+    def test_a_restore_marks_the_other_persons_held_row_ignored(self) -> None:
+        ledger = _ledger(spouse={"k": _rec(ltcg=10_000.0, ignored=True)})
+        restored = _restore_both(ledger, _unflagged(ledger))
         assert is_ignored(restored["brokerage"]["spouse"]["k"])
         assert derive_brokerage_totals(restored, tax_year=2026)["ltcg_ytd"] == 0.0
 
@@ -38,7 +52,8 @@ class TestOtherPersonsIgnoredRows:
             "spouse": {"U1": {**_ubs_record("ubs", BARGAIN - FEES), "ignored": True}},
             "household": {"H1": {**_ubs_record("ubs", 25_000.0), "account_number": "H1"}},
         }
-        restored = _restore_both({"koinly": {}, "brokerage": brokerage})
+        ledger = {"koinly": {}, "brokerage": brokerage}
+        restored = _restore_both(ledger, _unflagged(ledger))
         totals = derive_brokerage_totals(restored, tax_year=2026)
         corrected, warnings = correct_ubs_option_basis(
             totals, restored, [_order()], tax_year=2026, owner="spouse"

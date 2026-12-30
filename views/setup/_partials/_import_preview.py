@@ -149,10 +149,15 @@ def slot_details_markdown(sp: SlotPlan) -> str:
     """
     if sp.flags_only:
         who = SLOT_LABELS.get(sp.slot, sp.slot)
-        return (
+        lines = [
             f"Only ignore decisions for {who} — accounts and figures are kept "
-            f"({sp.ledger_rows} ignored statement row(s) marked or added)."
-        )
+            f"({sp.flags_applied} statement row(s) here would be marked ignored)."
+        ]
+        if sp.flags_unmatched:
+            lines.append(
+                f"{sp.flags_unmatched} ignore decisions not applied: no matching statement here."
+            )
+        return "\n\n".join(lines)
     blocks: list[str] = []
     if sp.scalar_writes:
         blocks.append(

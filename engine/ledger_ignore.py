@@ -20,8 +20,14 @@ decision is visible and recoverable, lost counted income is not):
   exists the result is active (the note is kept, IGNORE_CLEARED_NOTICE says
   so). A newer statement, or a different report for the year, replacing an
   ignored row is a new row and is active.
-- Counting a row again (set_ignored, ignored=False) while an active copy of it
-  is held elsewhere removes the row instead, so it is counted once.
+- Counting a row again (set_ignored, ignored=False) follows the scan's
+  one-statement-per-account-year rule: when an active row already counts for
+  it (the same report, or the same account-year with the same or a newer
+  period, any owner) the row is removed instead; otherwise older active
+  statements of that account-year are removed, so it is counted once.
+- A slot whose ONLY content is ignored rows imports flags only
+  (apply_ignore_flags): it sets the flag and note on content-identical local
+  rows and nothing else; it never adds, removes or rekeys a row.
 - A bundle import (keep_local_ignores): the incoming row's flag wins -- it is
   the sender's decision -- and replaces the matching local copy (slot
   replacement, or the household merge), except that a row ignored here stays
@@ -132,10 +138,15 @@ def set_ignored(
 ) -> PdfLedger:
     """A NEW ledger with one row marked ignored (with an optional note and the date) or active.
 
-    Making a row active removes all three ignore keys; when an active copy of
-    the row is already held (active_duplicate) the row is removed instead, so
-    it is counted once. Raises KeyError when the row does not exist. A legacy
-    flat Koinly slot is stored as a per-year map.
+    Making a row active removes all three ignore keys, through the same
+    one-statement-per-account-year rule a scan applies (write_brokerage_
+    contribution): when an active row already counts for it (active_duplicate:
+    the same Koinly report, or a brokerage statement of the same account and
+    tax year with the same or a newer period, under any owner) this row is
+    removed instead; otherwise it is counted and older active statements of
+    that account-year, under any owner, are removed, so YTD columns are never
+    summed twice. Raises KeyError when the row does not exist. A legacy flat
+    Koinly slot is stored as a per-year map.
     """
     out = copy.deepcopy(ledger)
     entries = out.get(section)
@@ -156,35 +167,61 @@ def set_ignored(
     elif active_duplicate(ledger, section, owner, key) is not None:
         del slots[key]
     else:
+        if section == "brokerage":
+            for other_owner, other_key, _ in _active_rivals(out["brokerage"], owner, key, rec):
+                del out["brokerage"][other_owner][other_key]
         slots[key] = updated
     entries[owner] = slots
     return out
 
 
-def _same_row(section: str, rec: dict[str, Any], other: Any) -> bool:
-    """True when *other* is a copy of the ledger row *rec* (the identity a scan dedupes by)."""
-    if not isinstance(other, dict):
-        return False
-    if section == "koinly":
-        return _same_report(rec, other)
-    return all(
-        str(rec.get(f, "")) == str(other.get(f, ""))
-        for f in ("broker", "account_number", "statement_period_end")
-    )
+def _active_rivals(
+    by_owner: Any, owner: str, key: str, rec: dict[str, Any]
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Other ACTIVE brokerage rows of *rec*'s account and tax year, under any owner."""
+    year = statement_year(rec.get("statement_period_end"))
+    found = []
+    for other_owner, accounts in sorted((by_owner if isinstance(by_owner, dict) else {}).items()):
+        if not isinstance(accounts, dict):
+            continue
+        for other_key, other in sorted(accounts.items()):
+            if (other_owner, other_key) == (owner, key) or not isinstance(other, dict):
+                continue
+            if is_ignored(other) or statement_year(other.get("statement_period_end")) != year:
+                continue
+            if all(
+                str(rec.get(f, "")) == str(other.get(f, "")) for f in ("broker", "account_number")
+            ):
+                found.append((other_owner, other_key, other))
+    return found
 
 
 def active_duplicate(ledger: Any, section: str, owner: str, key: str) -> tuple[str, str] | None:
-    """(owner, key) of another ACTIVE copy of the row *section*/*owner*/*key*, or None."""
+    """(owner, key) of an ACTIVE row that already counts for row *section*/*owner*/*key*.
+
+    Koinly: the same report. Brokerage: a statement of the same account and
+    tax year whose period ends on or after this row's (YTD columns are
+    cumulative, so the newer statement already holds this one's figures).
+    """
     clean = _well_formed(ledger).get(section, {})
     rec = (koinly_slots(clean.get(owner)) if section == "koinly" else clean.get(owner, {})).get(key)
     if not isinstance(rec, dict):
         return None
+    if section == "brokerage":
+        period = str(rec.get("statement_period_end", ""))
+        return next(
+            (
+                (o, k)
+                for o, k, other in _active_rivals(clean, owner, key, rec)
+                if str(other.get("statement_period_end", "")) >= period
+            ),
+            None,
+        )
     for other_owner, entry in sorted(clean.items()):
-        slots = koinly_slots(entry) if section == "koinly" else entry
-        for other_key, other in sorted(slots.items()):
+        for other_key, other in sorted(koinly_slots(entry).items()):
             if (other_owner, other_key) == (owner, key) or is_ignored(other):
                 continue
-            if _same_row(section, rec, other):
+            if _same_report(rec, other):
                 return other_owner, other_key
     return None
 
@@ -213,47 +250,62 @@ def _kept_ignore(local: Any, incoming: dict[str, Any]) -> dict[str, Any]:
     return ignore_fields(local) if _content(local) == _content(incoming) else {}
 
 
-def apply_ignore_flags(local_slice: Any, incoming_slice: Any) -> dict[str, Any]:
-    """One owner's local ledger slice with only the ignore decisions of *incoming_slice*. Pure.
+@dataclass(frozen=True)
+class FlagsOnlyResult:
+    """What a flags-only import does to one owner's slice (plan and apply share it)."""
 
-    For an import slot whose only content is ignored rows: each incoming
-    ignored row marks the local row it is a copy of (same tax year /
-    account-and-year, same content apart from scan metadata, see _content)
-    ignored with its note, and is added as ignored when no local row holds
-    that report or account-year. A local row with different figures is a
-    different statement and is left alone; nothing else is replaced.
+    slice: dict[str, Any]
+    applied: int  # incoming ignore decisions that matched a local row
+    unmatched: int  # incoming ignore decisions with no content-identical local row
+
+
+def apply_ignore_flags(local_slice: Any, incoming_slice: Any) -> FlagsOnlyResult:
+    """One owner's local slice with only the ignore decisions of *incoming_slice*. Pure.
+
+    For an import slot whose only content is ignored rows. It does exactly one
+    thing: each incoming ignored row sets the ignore flag and note on the
+    local row it is a content-identical copy of (Koinly by tax year,
+    brokerage by account-and-year; scan metadata aside, see _content). It
+    never adds, removes or rekeys a row; a decision with no such local row
+    is only counted as unmatched.
     """
     local = local_slice if isinstance(local_slice, dict) else {}
     incoming = incoming_slice if isinstance(incoming_slice, dict) else {}
-    koinly = copy.deepcopy(dict(koinly_slots(local.get("koinly"))))
+    out = copy.deepcopy(dict(local))
+    applied = unmatched = 0
+    koinly = dict(koinly_slots(out.get("koinly")))
     for year, slot in koinly_slots(incoming.get("koinly")).items():
-        _merge_flag(koinly, year if year in koinly else None, year, slot)
-    held = local.get("brokerage")
-    brokerage = copy.deepcopy(held) if isinstance(held, dict) else {}
+        hit = _set_flag(koinly, year if year in koinly else None, slot)
+        applied, unmatched = applied + hit, unmatched + (not hit)
+    if koinly:
+        out["koinly"] = koinly
+    held = out.get("brokerage")
+    brokerage: dict[str, Any] = held if isinstance(held, dict) else {}
     incoming_brokerage = incoming.get("brokerage")
     for key, rec in (incoming_brokerage if isinstance(incoming_brokerage, dict) else {}).items():
-        if not isinstance(rec, dict):
+        if not is_ignored(rec):
             continue
         match = _find_account_key(
             brokerage,
             str(rec.get("broker", "")),
-            str(rec.get("account_number", "")),
+            str(rec.get("account_number", key)),
             statement_year(rec.get("statement_period_end")),
         )
-        new_key = key if key not in brokerage else f"{key}:ignored"
-        _merge_flag(brokerage, match, new_key, rec)
-    return {"koinly": koinly, "brokerage": brokerage}
+        hit = _set_flag(brokerage, match, rec)
+        applied, unmatched = applied + hit, unmatched + (not hit)
+    return FlagsOnlyResult(out, applied, unmatched)
 
 
-def _merge_flag(rows: dict[str, Any], match: str | None, new_key: str, incoming: Any) -> None:
-    """Mark *rows*[match] with *incoming*'s ignore keys when it is the same row,
-    or add *incoming* under *new_key* when there is no match. IN PLACE."""
+def _set_flag(rows: dict[str, Any], match: str | None, incoming: Any) -> bool:
+    """Copy *incoming*'s ignore keys onto *rows*[match] when it is the same row. IN PLACE.
+
+    True when a decision was applied (the row matched)."""
     if not is_ignored(incoming):
-        return
-    if match is None:
-        rows[new_key] = copy.deepcopy(incoming)
-    elif _content(rows[match]) == _content(incoming):
-        rows[match] = {**without_ignore(rows[match]), **ignore_fields(incoming)}
+        return False
+    if match is None or _content(rows[match]) != _content(incoming):
+        return False
+    rows[match] = {**without_ignore(rows[match]), **ignore_fields(incoming)}
+    return True
 
 
 def keep_local_ignores(local_slice: Any, new_slice: dict[str, Any]) -> dict[str, Any]:
