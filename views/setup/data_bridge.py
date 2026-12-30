@@ -1147,6 +1147,7 @@ def _rederive_ytd_from_ledger(
         apply_koinly_totals,
         derive_brokerage_totals,
         latest_brokerage_period_end,
+        settle_statement_overrides,
     )
     from engine.portfolio_sync.ytd import apply_brokerage_totals
     from models.ytd_income import HOUSEHOLD, describe_kept_manual
@@ -1165,10 +1166,13 @@ def _rederive_ytd_from_ledger(
         )
     if "koinly" in sections:
         kept += apply_koinly_totals(snap, ledger)  # type: ignore[arg-type]
+    # Statement overrides (incl. ones that came in the bundle): refresh the
+    # dropped shares; a newer statement takes its field back.
+    retaken = settle_statement_overrides(snap, ledger)  # type: ignore[arg-type]
     snap.with_snapshot_date()
     st.session_state["ytd_snapshot"] = snap
     save_ytd_snapshot(snap)
-    return describe_kept_manual(snap, kept)
+    return describe_kept_manual(snap, kept) + retaken
 
 
 def _handle_personal_exports() -> None:

@@ -181,6 +181,31 @@ def describe_keys(keys: Iterable[object]) -> list[str]:
     return [f"{OWNER_LABELS[o]}: {FIELD_LABELS[f]}" for o, f in parsed]
 
 
+def prefill_from_statements(
+    ytd: YTDSnapshot, amounts: Mapping[str, Mapping[str, float]], owner: str
+) -> dict[str, float]:
+    """``{manual_key: value}`` that "Update from statements" puts in *owner*'s boxes.
+
+    Each field where *owner* has a statement amount gets the figure that field
+    counts for *owner* now: hand value + statement amount, or just the
+    statement amount when the field is already overridden (its hand value
+    replaced the statement). Saving those boxes as overrides leaves every
+    total unchanged until the person edits one.
+    """
+    out: dict[str, float] = {}
+    for field_name, parts in amounts.items():
+        share = parts.get(owner, 0.0)
+        if not share:
+            continue
+        key = manual_key(field_name, owner)
+        if key in ytd.statement_overrides:
+            value = share
+        else:
+            value = ytd.owner_value(owner, field_name) + share
+        out[key] = shown(field_name, value)
+    return out
+
+
 def commit_drafts(
     ytd: YTDSnapshot,
     drafts: Mapping[str, Any],

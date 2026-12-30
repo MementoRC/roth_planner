@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Iterable
 from typing import Any
 
 from engine.brokerage_statement_pdf import (
@@ -33,19 +34,19 @@ from engine.brokerage_statement_pdf import (
 from engine.koinly_report_pdf import KoinlyReport
 from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import PDF_LEDGER
-from models.ytd_income import HOUSEHOLD, YTD_OWNERS, YTDSnapshot, iso_day
+from models.ytd_income import (
+    HOUSEHOLD,
+    STATEMENT_OVERRIDE_FIELDS,
+    YTD_OWNERS,
+    YTDSnapshot,
+    iso_day,
+    split_override_key,
+)
 
 # The YTD fields the statement ledger (brokerage + Koinly) writes to the bucket.
-STATEMENT_YTD_FIELDS: tuple[str, ...] = (
-    "interest_ytd",
-    "tax_exempt_interest_ytd",
-    "ordinary_dividends_ytd",
-    "stcg_ytd",
-    "ltcg_ytd",
-    "crypto_stcg_ytd",
-    "crypto_ltcg_ytd",
-    "crypto_income_ytd",
-    "crypto_interest_ytd",
+STATEMENT_YTD_FIELDS: tuple[str, ...] = STATEMENT_OVERRIDE_FIELDS
+_KOINLY_FIELDS = frozenset(
+    {"crypto_stcg_ytd", "crypto_ltcg_ytd", "crypto_income_ytd", "crypto_interest_ytd"}
 )
 
 # Ledger shape:
@@ -799,6 +800,64 @@ def statement_split_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, d
         merged = {**people, HOUSEHOLD: rest}
         out[field_name] = {o: v for o, v in merged.items() if abs(v) >= 0.005}
     return out
+
+
+def _owner_statement_date(
+    ledger: PdfLedger, owner: str, field_name: str, tax_year: int
+) -> str | None:
+    """The newest as-of of *owner*'s own statements that feed *field_name*."""
+    part = _owner_ledger(_well_formed(ledger), owner)
+    if field_name in _KOINLY_FIELDS:
+        return latest_koinly_capture(part, tax_year=tax_year)
+    return latest_brokerage_period_end(part, tax_year=tax_year)
+
+
+def take_over_statement_fields(
+    ytd: YTDSnapshot, ledger: PdfLedger, owner: str, fields: Iterable[str], *, as_of: str
+) -> None:
+    """IN PLACE: *owner*'s hand figure replaces their statement share of each field.
+
+    The override is dated the later of *as_of* and the newest of *owner*'s
+    statements for the field: the person saw that statement when taking it
+    over, so only a strictly newer one takes the field back.
+    """
+    amounts = statement_amounts_by_owner(ledger, ytd)
+    for field_name in fields:
+        seen = _owner_statement_date(ledger, owner, field_name, ytd.tax_year)
+        day = max(iso_day(as_of) or as_of, seen or "")
+        share = amounts.get(field_name, {}).get(owner, 0.0)
+        ytd.set_statement_override(owner, field_name, as_of=day, share=share)
+
+
+def settle_statement_overrides(ytd: YTDSnapshot, ledger: PdfLedger) -> list[str]:
+    """Reconcile statement overrides with the ledger. IN PLACE; returns notices.
+
+    For each override: when the person's newest statement for the field is
+    dated strictly after the override, the statement takes the field back (the
+    override and its hand figure are cleared) and a notice says so. Otherwise
+    the override stays (same day: the hand correction wins) and its dropped
+    share is refreshed from the ledger.
+    """
+    if not ytd.statement_overrides:
+        return []
+    amounts = statement_amounts_by_owner(ledger, ytd)
+    notices: list[str] = []
+    for key, override in sorted(ytd.statement_overrides.items()):
+        owner, field_name = split_override_key(key)
+        seen = _owner_statement_date(ledger, owner, field_name, ytd.tax_year)
+        if seen and seen > override.as_of:
+            ytd.clear_statement_override(owner, field_name)
+            label = field_name.removesuffix("_ytd").replace("_", " ")
+            notices.append(
+                f"A newer statement (dated {seen}) replaced your override of "
+                f"{label} ({'You' if owner == 'you' else 'Spouse'}, as of {override.as_of}); "
+                "the statement amount counts again."
+            )
+            continue
+        share = amounts.get(field_name, {}).get(owner, 0.0)
+        if abs(share - override.statement_share) >= 0.005:
+            ytd.set_statement_override(owner, field_name, as_of=override.as_of, share=share)
+    return notices
 
 
 def extract_owner(ledger: PdfLedger, owner: str) -> dict:

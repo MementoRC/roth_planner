@@ -14,10 +14,14 @@ from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
 from models.legacy_keys import migrate_legacy_keys
 from models.ytd_income import (
     PERSON_YTD_FIELDS,
+    STATEMENT_OVERRIDE_FIELDS,
     IncomeEvent,
     ManualMark,
+    StatementOverride,
     manual_mark_from_dict,
     split_manual_key,
+    split_override_key,
+    statement_override_from_dict,
 )
 
 # v2 -> v3 (audit-0823: "YTD in the data-bridge bundle"): added the "ytd"
@@ -340,6 +344,15 @@ def _slot_ytd(ytd, slot: str) -> dict | None:
             manual[field_name] = asdict(mark)
     if manual:
         payload["manual"] = manual
+    # This person's statement overrides, by field. Optional: builds without the
+    # feature ignore it; it moves with the slot when the bundle is mirrored.
+    overrides = {}
+    for key, override in sorted(ytd.statement_overrides.items()):
+        owner, field_name = split_override_key(key)
+        if owner == slot:
+            overrides[field_name] = asdict(override)
+    if overrides:
+        payload["statement_overrides"] = overrides
     return payload
 
 
@@ -646,6 +659,8 @@ class SlotYtd:
     manual: dict[str, ManualMark] = field(default_factory=dict)
     ubs_federal_withholding: float | None = None
     tax_year: int | None = None
+    # {field: override}; None = the bundle has no statement_overrides key (older build).
+    statement_overrides: dict[str, StatementOverride] | None = None
 
 
 @dataclass(frozen=True)
@@ -763,7 +778,28 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
         income_events=tuple(events),
         manual=manual,
         ubs_federal_withholding=ubs,
+        statement_overrides=_parse_slot_overrides(raw, slot, warnings),
     )
+
+
+def _parse_slot_overrides(
+    raw: dict, slot: str, warnings: list[str]
+) -> dict[str, StatementOverride] | None:
+    """A slot's statement overrides; None when the key is absent (an older bundle)."""
+    if "statement_overrides" not in raw:
+        return None
+    entries = raw["statement_overrides"]
+    if not isinstance(entries, dict):
+        warnings.append(f"slots.{slot}.ytd: ignored malformed statement_overrides")
+        return {}
+    out: dict[str, StatementOverride] = {}
+    for name, entry in entries.items():
+        override = statement_override_from_dict(entry)
+        if name not in STATEMENT_OVERRIDE_FIELDS or override is None:
+            warnings.append(f"slots.{slot}.ytd: dropped malformed statement override {name!r}")
+            continue
+        out[name] = override
+    return out
 
 
 def _parse_slot(raw: Any, slot: str, warnings: list[str]) -> SlotPayload:

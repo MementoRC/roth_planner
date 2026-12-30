@@ -66,6 +66,7 @@ from engine.upload_merge import (
 from models.ytd_income import (
     MANUAL_HOUSEHOLD_FIELDS,
     PERSON_YTD_FIELDS,
+    STATEMENT_OVERRIDE_FIELDS,
     YTDSnapshot,
     iso_day,
     manual_key,
@@ -371,6 +372,7 @@ def _slot_ytd_after(
         if abs(mark.value - out.owner_value(slot, name)) >= 0.005 or mark.as_of > cutoff:
             continue
         out.manual_marks[key] = mark
+    out = _slot_overrides_after(out, slot, payload, kept)
     old_events = [e for e in out.income_events if e.owner == slot]
     kept_events = [e for e in out.income_events if e.owner != slot]
     new_events = [copy.deepcopy(e) for e in payload.income_events]
@@ -380,6 +382,29 @@ def _slot_ytd_after(
     out.income_events = kept_events + new_events
     out.ira_distributions_ytd = max(0.0, out.ira_distributions_ytd - old_dist + new_dist)
     return out
+
+
+def _slot_overrides_after(out: YTDSnapshot, slot: str, payload: Any, kept: set[str]) -> YTDSnapshot:
+    """*out* with *slot*'s statement overrides replaced by the bundle's, per field.
+
+    The overrides travel with the slot's values: a field whose local hand entry
+    was kept (newer than the bundle) keeps its local override; a bundle with no
+    ``statement_overrides`` key (an older build) keeps a local override only
+    where it did not carry the value either. Other owners' overrides stay.
+    """
+    incoming = getattr(payload, "statement_overrides", None)
+    current = out.statement_overrides
+    merged = {k: v for k, v in current.items() if not k.startswith(f"{slot}.")}
+    for name in STATEMENT_OVERRIDE_FIELDS:
+        key = f"{slot}.{name}"
+        keep_local = key in kept or (incoming is None and name not in payload.values)
+        if keep_local and key in current:
+            merged[key] = current[key]
+        elif not keep_local and incoming and name in incoming:
+            merged[key] = incoming[name]
+    if merged == current:
+        return out
+    return replace(out, statement_overrides=merged)
 
 
 def _ytd_fields(ytd: YTDSnapshot | None, slot: str) -> dict[str, float]:

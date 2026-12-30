@@ -142,6 +142,62 @@ class ManualMark:
     note: str = ""
 
 
+# The fields statements (brokerage + Koinly) write to the household bucket; the
+# same list as engine.pdf_ledger.STATEMENT_YTD_FIELDS. A person can override
+# their own statement share of exactly these.
+STATEMENT_OVERRIDE_FIELDS: tuple[str, ...] = (
+    "interest_ytd",
+    "tax_exempt_interest_ytd",
+    "ordinary_dividends_ytd",
+    "stcg_ytd",
+    "ltcg_ytd",
+    "crypto_stcg_ytd",
+    "crypto_ltcg_ytd",
+    "crypto_income_ytd",
+    "crypto_interest_ytd",
+)
+
+
+@dataclass(frozen=True)
+class StatementOverride:
+    """One person's hand figure REPLACES their statement amount for one field.
+
+    ``statement_share`` is that person's statement amount, dropped from the
+    total (the bucket still holds it); it is refreshed from the ledger by
+    engine.pdf_ledger.settle_statement_overrides. ``as_of`` is the date the
+    override is current to: a statement for that person with a strictly later
+    date takes the field back.
+    """
+
+    as_of: str
+    statement_share: float = 0.0
+
+
+def statement_override_from_dict(raw: object) -> StatementOverride | None:
+    """A StatementOverride from its JSON form, or None when malformed (callers drop it)."""
+    if not isinstance(raw, dict):
+        return None
+    as_of, share = iso_day(raw.get("as_of")), raw.get("statement_share", 0.0)
+    if as_of is None or isinstance(share, bool) or not isinstance(share, (int, float)):
+        return None
+    try:
+        number = float(share)
+    except OverflowError:
+        return None
+    return StatementOverride(as_of, number) if math.isfinite(number) else None
+
+
+def split_override_key(key: str) -> tuple[str, str]:
+    """(owner, field) of a statement-override key; raises ValueError when malformed."""
+    owner, sep, field_name = key.partition(".") if isinstance(key, str) else ("", "", "")
+    if not sep or owner not in YTD_OWNERS or field_name not in STATEMENT_OVERRIDE_FIELDS:
+        raise ValueError(
+            f"malformed statement override key {key!r}; expected '<owner>.<field>' "
+            f"with owner in {YTD_OWNERS} and field in {STATEMENT_OVERRIDE_FIELDS}"
+        )
+    return owner, field_name
+
+
 def manual_key(field_name: str, owner: str | None = None) -> str:
     """``"<owner>.<field>"`` for a per-owner field, ``"household.<field>"`` otherwise."""
     if owner is None:
@@ -422,6 +478,11 @@ class YTDSnapshot:
     # v5 import never touches it.
     household_bucket: dict[str, float] | None = None
 
+    # A person's hand figure that REPLACES their statement share of a field,
+    # keyed "<owner>.<field>" (see StatementOverride). The total drops each
+    # override's statement_share; the bucket keeps it. Requires by_owner.
+    statement_overrides: dict[str, StatementOverride] = field(default_factory=dict)
+
     def __setattr__(self, name: str, value: Any) -> None:
         # Non-manual writers assign e.g. ``ytd.ltcg_ytd = total``. On an
         # attributed snapshot that value is the HOUSEHOLD part, not the total.
@@ -475,6 +536,11 @@ class YTDSnapshot:
         self.ubs_withholding_by_owner = {
             o: float(v) for o, v in self.ubs_withholding_by_owner.items()
         }
+        for key in self.statement_overrides:
+            split_override_key(key)
+        if self.statement_overrides and not self.by_owner:
+            raise ValueError("statement_overrides requires an attributed snapshot (by_owner)")
+        self.statement_overrides = dict(self.statement_overrides)
         self._recompute_owned_totals()
 
     def _copy(self, **fields: Any) -> YTDSnapshot:
@@ -496,10 +562,20 @@ class YTDSnapshot:
         if not self.by_owner:
             return
         bucket = self.household_bucket or {}
+        dropped: dict[str, float] = {}
+        for key, override in self.__dict__.get("statement_overrides", {}).items():
+            f = key.partition(".")[2]
+            dropped[f] = dropped.get(f, 0.0) + override.statement_share
         for f in PERSON_YTD_FIELDS:
             total = sum(slot.get(f, 0.0) for slot in self.by_owner.values())
             if f in _BUCKET_FIELD_SET:
-                total += bucket.get(f, 0.0)
+                part = bucket.get(f, 0.0)
+                cut = dropped.get(f, 0.0)
+                if f == "ordinary_dividends_ytd":
+                    # The bucket's ordinary part is taxable minus qualified, floored;
+                    # per-owner shares can add up to more, so never cut below 0.
+                    cut = min(cut, max(part, 0.0))
+                total += part - cut
             object.__setattr__(self, f, total)
         # Redesign PR 1b: the slots hold BASE withholding; add the UBS components.
         self.federal_withholding_ytd += sum(self.ubs_withholding_by_owner.values())
@@ -699,6 +775,39 @@ class YTDSnapshot:
                 restored.append(key)
         self.manual_marks = kept
         return tuple(restored)
+
+    def set_statement_override(
+        self, owner: str, field_name: str, *, as_of: str, share: float
+    ) -> None:
+        """IN PLACE: *owner*'s hand figure replaces their *share* of *field_name*."""
+        key = f"{owner}.{field_name}"
+        split_override_key(key)
+        if not self.by_owner:
+            raise ValueError("snapshot is unattributed; call attribute_unowned(owner) first")
+        day = iso_day(as_of)
+        if day is None:
+            raise ValueError(f"invalid override as-of {as_of!r}")
+        self.statement_overrides = {
+            **self.statement_overrides,
+            key: StatementOverride(day, float(share)),
+        }
+        self._recompute_owned_totals()
+
+    def clear_statement_override(
+        self, owner: str, field_name: str, *, clear_value: bool = True
+    ) -> None:
+        """IN PLACE: *owner*'s statement share of *field_name* counts again.
+
+        With *clear_value* the hand figure that replaced it is cleared too
+        (value 0, mark dropped), so nothing is counted twice.
+        """
+        key = f"{owner}.{field_name}"
+        split_override_key(key)
+        self.statement_overrides = {k: v for k, v in self.statement_overrides.items() if k != key}
+        if clear_value and self.by_owner:
+            self.manual_marks = {k: v for k, v in self.manual_marks.items() if k != key}
+            self.set_owned(owner, **{field_name: 0.0})
+        self._recompute_owned_totals()
 
     @property
     def dividends_ytd(self) -> float:

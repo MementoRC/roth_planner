@@ -1,3 +1,4 @@
+import copy
 import math
 from datetime import date
 
@@ -5,12 +6,20 @@ import pandas as pd
 import streamlit as st
 
 from engine.data_bridge_browser import is_pyodide
-from engine.pdf_ledger import load_ledger, rederive_ordinary_dividends, statement_amounts_by_owner
+from engine.pdf_ledger import (
+    load_ledger,
+    rederive_ordinary_dividends,
+    settle_statement_overrides,
+    statement_amounts_by_owner,
+    take_over_statement_fields,
+)
 from engine.tax import LTCG_RATES_MFJ
 from models.household import Household
 from models.ytd_income import (
     HOUSEHOLD,
     MANUAL_HOUSEHOLD_FIELDS,
+    STATEMENT_OVERRIDE_FIELDS,
+    YTD_OWNERS,
     YTDSnapshot,
     manual_key,
     split_manual_key,
@@ -27,6 +36,7 @@ from views.ytd_drafts import (
     commit_drafts,
     describe_keys,
     household_entry_warnings,
+    prefill_from_statements,
     put_draft,
     reconcile_drafts,
     shown,
@@ -43,6 +53,12 @@ _HOUSEHOLD_WARN_KEY = "_ytd_manual_household_warn"
 # Set each render for _number: the read-only "From statements" caption per field
 # for the selected owner.
 _STATEMENT_NOTES_KEY = "_ytd_manual_statement_notes"
+# Set each render for _number: the selected owner's overridden fields.
+_OVERRIDDEN_KEY = "_ytd_manual_overridden"
+# Non-widget: manual keys whose box takes over the statement amount on Save
+# ("Update from statements" or the per-field tick). Cleared by Save/Discard.
+TAKEOVER_KEY = "ytd_draft_takeover"
+_RETAKE_FLASH_KEY = "_ytd_manual_retaken"
 # Per-person fields this form edits: every one is saved to the selected person.
 # nqo_exercise_ytd is per-person too but is deliberately import-only (it is
 # already inside W-2 wages).
@@ -130,8 +146,85 @@ def _on_owner_change() -> None:
     st.session_state[OWNER_CHOICE_KEY] = st.session_state[OWNER_WIDGET_KEY]
 
 
+def _takeover_widget_key(key: str) -> str:
+    return "ytd_takeover_" + key.replace(".", "_")
+
+
+def _revert_key(key: str) -> str:
+    return "ytd_revert_" + key.replace(".", "_")
+
+
+def _takeovers() -> set[str]:
+    """Manual keys whose box replaces the statement amount on Save (well-formed only)."""
+    raw = st.session_state.get(TAKEOVER_KEY)
+    if not isinstance(raw, (list, tuple, set)):
+        return set()
+    out = set()
+    for key in raw:
+        try:
+            owner, field_name = split_manual_key(key)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if owner in YTD_OWNERS and field_name in STATEMENT_OVERRIDE_FIELDS:
+            out.add(key)
+    return out
+
+
+def _update_from_statements(owner: str) -> None:
+    """Pre-fill *owner*'s boxes with the figures their statements give (drafts only)."""
+    ytd = _saved_snapshot()
+    if not ytd.by_owner:
+        return  # the render attributes the snapshot first; nothing to pre-fill yet
+    prefill = prefill_from_statements(ytd, statement_amounts_by_owner(load_ledger(), ytd), owner)
+    drafts = st.session_state.get(DRAFT_KEY)
+    for key, value in prefill.items():
+        drafts = put_draft(drafts, key, value, ytd)
+    st.session_state[DRAFT_KEY] = drafts or {}
+    st.session_state[TAKEOVER_KEY] = sorted(_takeovers() | set(prefill))
+
+
+def _on_takeover_toggle(key: str) -> None:
+    keys = _takeovers()
+    if st.session_state.get(_takeover_widget_key(key)):
+        keys.add(key)
+    else:
+        keys.discard(key)
+        # A pre-filled box holds the statement amount: kept as a plain edit it
+        # would be counted twice, so its unsaved edit is discarded.
+        drafts = dict(st.session_state.get(DRAFT_KEY) or {})
+        drafts.pop(key, None)
+        st.session_state[DRAFT_KEY] = drafts
+    st.session_state[TAKEOVER_KEY] = sorted(keys)
+
+
+def _revert(key: str) -> None:
+    """Clear *key*'s statement override and its hand figure: the statement counts again."""
+    owner, field_name = split_manual_key(key)
+    ytd = copy.deepcopy(_saved_snapshot())
+    if f"{owner}.{field_name}" not in ytd.statement_overrides:
+        return
+    ytd.clear_statement_override(owner, field_name)
+    st.session_state["ytd_snapshot"] = ytd.with_snapshot_date()
+    drafts = dict(st.session_state.get(DRAFT_KEY) or {})
+    drafts.pop(key, None)
+    st.session_state[DRAFT_KEY] = drafts
+    st.session_state[TAKEOVER_KEY] = sorted(_takeovers() - {key})
+
+
 def _rendered_keys(owner: str) -> list[str]:
     return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS]
+
+
+def _apply_takeovers(committed: YTDSnapshot, takeover: set[str], ledger: dict) -> list[str]:
+    """Record each taken-over field as an override; returns re-take notices."""
+    meta = st.session_state.get(DRAFT_META_KEY) or {}
+    for owner in YTD_OWNERS:
+        fields = sorted(split_manual_key(k)[1] for k in takeover if split_manual_key(k)[0] == owner)
+        if fields:
+            as_of = (meta.get(owner) or {}).get("as_of") or date.today().isoformat()
+            take_over_statement_fields(committed, ledger, owner, fields, as_of=as_of)
+    # Refreshes every override's dropped share (a qualified-dividend change moves it).
+    return settle_statement_overrides(committed, ledger)
 
 
 def _save(owner: str, operator: str, single: bool = False) -> None:
@@ -146,6 +239,7 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
     live, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
     # The Household view is read-only: a stray household draft is never committed.
     live = {k: v for k, v in live.items() if split_manual_key(k)[0] != HOUSEHOLD}
+    takeover = _takeovers() - set(stale)
     dropped: list[str] = []
     if single:
         # Whose selector hidden (Single filer): only the shown slot is committed.
@@ -153,9 +247,11 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
         # discarded, never saved unseen into a slot the form no longer shows.
         dropped = [k for k in live if split_manual_key(k)[0] != owner]
         live = {k: v for k, v in live.items() if k not in dropped}
+        takeover = {k for k in takeover if split_manual_key(k)[0] == owner}
     moved: list[str] = []
     warned: list[str] = []
-    if live:
+    retaken: list[str] = []
+    if live or takeover:
         committed = commit_drafts(
             ytd,
             live,
@@ -163,10 +259,17 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
             current_owner=owner,
             today=date.today().isoformat(),
             operator=operator,
-        ).with_snapshot_date()
-        if any(split_manual_key(k)[1] == "qualified_dividends_ytd" for k in live):
+        )
+        if committed is ytd:
+            committed = copy.deepcopy(ytd)  # never edit the saved snapshot in place
+        committed.with_snapshot_date()
+        qualified = any(split_manual_key(k)[1] == "qualified_dividends_ytd" for k in live)
+        ledger = load_ledger() if qualified or takeover or committed.statement_overrides else {}
+        if qualified:
             # The statement's ordinary part was split before this qualified amount existed.
-            rederive_ordinary_dividends(committed, load_ledger())
+            rederive_ordinary_dividends(committed, ledger)
+        if takeover or committed.statement_overrides:
+            retaken = _apply_takeovers(committed, takeover, ledger)
         st.session_state["ytd_snapshot"] = committed
         warned = household_entry_warnings(committed, live, joint=not single)
     if dropped:
@@ -174,10 +277,11 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
             "Discarded unsaved edits for the other person (filing status is now Single): "
             + "; ".join(describe_keys(dropped))
         )
-    st.session_state[_MOVED_FLASH_KEY] = moved
+    st.session_state[_MOVED_FLASH_KEY] = moved + retaken
     st.session_state[_HOUSEHOLD_WARN_KEY] = warned
     st.session_state.pop(DRAFT_KEY, None)
     st.session_state.pop(DRAFT_META_KEY, None)
+    st.session_state.pop(TAKEOVER_KEY, None)
     st.session_state[_SAVED_FLASH_KEY] = True
     st.session_state[_STALE_FLASH_KEY] = stale
 
@@ -185,6 +289,7 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
 def _discard() -> None:
     st.session_state.pop(DRAFT_KEY, None)
     st.session_state.pop(DRAFT_META_KEY, None)
+    st.session_state.pop(TAKEOVER_KEY, None)
 
 
 # --- rendering ---------------------------------------------------------------
@@ -247,6 +352,31 @@ def _number(
     note = (st.session_state.get(_STATEMENT_NOTES_KEY) or {}).get(field_name)
     if note:
         st.caption(note)
+    _render_override_control(key, bool(note))
+
+
+def _render_override_control(key: str, has_statement: bool) -> None:
+    """ "Revert to statements" under an overridden field, else the takeover tick."""
+    field_name = split_manual_key(key)[1]
+    if field_name in (st.session_state.get(_OVERRIDDEN_KEY) or ()):
+        st.button(
+            "Revert to statements",
+            key=_revert_key(key),
+            on_click=_revert,
+            args=(key,),
+            help="Clear your figure for this field; the statement amount counts again.",
+        )
+    elif has_statement and field_name in STATEMENT_OVERRIDE_FIELDS:
+        st.session_state[_takeover_widget_key(key)] = key in _takeovers()
+        st.checkbox(
+            "Use my figure instead of statements",
+            key=_takeover_widget_key(key),
+            on_change=_on_takeover_toggle,
+            args=(key,),
+            help="On Save, the figure in the box replaces this person's statement amount "
+            "for this field. A statement dated after the As-of date takes it back. "
+            "Unticking discards this box's unsaved edit.",
+        )
 
 
 def _dollars_md(value: float) -> str:
@@ -254,13 +384,30 @@ def _dollars_md(value: float) -> str:
     return fmt_dollars(value).replace("$", "\\$")
 
 
-def _statement_notes(amounts: dict[str, dict[str, float]], owner: str) -> dict[str, str]:
-    """ "From statements: $X" per field, for the statement rows *owner* holds."""
-    return {
+def _statement_notes(
+    amounts: dict[str, dict[str, float]], owner: str, ytd: YTDSnapshot | None = None
+) -> dict[str, str]:
+    """ "From statements: $X" per field, for the statement rows *owner* holds.
+
+    A field *owner* overrides says so: its statement amount is not counted.
+    """
+    notes = {
         f: f"From statements: {_dollars_md(parts[owner])}"
         for f, parts in amounts.items()
         if parts.get(owner)
     }
+    for key, override in (ytd.statement_overrides if ytd else {}).items():
+        who, f = split_manual_key(key)
+        if who == owner:
+            share = amounts.get(f, {}).get(owner, override.statement_share)
+            notes[f] = f"From statements: {_dollars_md(share)} — overridden by your figure"
+    return notes
+
+
+def _overridden_fields(ytd: YTDSnapshot, owner: str) -> list[str]:
+    return sorted(
+        f for o, f in (split_manual_key(k) for k in ytd.statement_overrides) if o == owner
+    )
 
 
 def _breakdown_caption(ytd: YTDSnapshot, amounts: dict[str, dict[str, float]] | None = None) -> str:
@@ -281,7 +428,9 @@ def _breakdown_caption(ytd: YTDSnapshot, amounts: dict[str, dict[str, float]] | 
         household = ytd.household_value(f) if f in MANUAL_HOUSEHOLD_FIELDS else 0.0
         stmt = amounts.get(f, {})
         you_stmt, spouse_stmt = stmt.get("you", 0.0), stmt.get("spouse", 0.0)
-        you, spouse = you + you_stmt, spouse + spouse_stmt
+        # An overridden statement share is not counted: the person's figure replaces it.
+        you += 0.0 if f"you.{f}" in ytd.statement_overrides else you_stmt
+        spouse += 0.0 if f"spouse.{f}" in ytd.statement_overrides else spouse_stmt
         household = round(household - you_stmt - spouse_stmt, 2)
         if f not in _PAYCHECK_FIELDS and not (you or spouse or household):
             continue
@@ -366,10 +515,17 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
 
     # Get existing snapshot or create empty
     ytd: YTDSnapshot = st.session_state.get("ytd_snapshot", YTDSnapshot())
-    amounts = statement_amounts_by_owner(load_ledger(), ytd)
+    ledger = load_ledger()
+    # A statement newer than an override takes the field back (notice shown once).
+    retaken = settle_statement_overrides(ytd, ledger) if ytd.statement_overrides else []
+    amounts = statement_amounts_by_owner(ledger, ytd)
     drafts, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
     drafts = {k: v for k, v in drafts.items() if split_manual_key(k)[0] != HOUSEHOLD}
     st.session_state[DRAFT_KEY] = drafts
+    if stale and TAKEOVER_KEY in st.session_state:
+        st.session_state[TAKEOVER_KEY] = sorted(_takeovers() - set(stale))
+    for note in retaken:
+        st.info(note)
 
     if not manual:
         # Unsaved drafts stay reachable when manual entry is switched off
@@ -388,7 +544,10 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
         # household total belongs to the instance operator.
         ytd = ytd.attribute_unowned(_default_owner(hh))
     multi = len(_owner_choices(hh)) > 1
-    st.session_state[_STATEMENT_NOTES_KEY] = _statement_notes(amounts, owner)
+    st.session_state[_STATEMENT_NOTES_KEY] = _statement_notes(amounts, owner, ytd)
+    st.session_state[_OVERRIDDEN_KEY] = (
+        _overridden_fields(ytd, owner) if owner in YTD_OWNERS else []
+    )
     _render_draft_status(drafts, stale)
     if owner == HOUSEHOLD:
         _render_household_readonly(ytd, amounts)
@@ -401,6 +560,16 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
             st.caption(
                 f"Every figure below is {owner_possessive(OWNER_LABELS[owner], standalone=True)}. "
                 "Each person's statement amounts are listed under the field, read-only."
+            )
+        if any(parts.get(owner) for parts in amounts.values()):
+            st.button(
+                "Update from statements",
+                key=f"ytd_update_from_statements_{owner}",
+                on_click=_update_from_statements,
+                args=(owner,),
+                help="Fill these boxes with the statement amounts, to correct them by hand. "
+                "Nothing changes until Save; on Save each ticked field's figure replaces "
+                "the statement amount instead of adding to it.",
             )
         _render_person_form(hh, ytd, owner, drafts, multi)
     return _render_tail(hh, ytd, amounts, multi)

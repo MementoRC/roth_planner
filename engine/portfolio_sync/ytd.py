@@ -18,9 +18,12 @@ from models.ytd_income import (
     IncomeEvent,
     ManualMark,
     RealizedGainEvent,
+    StatementOverride,
     YTDSnapshot,
     manual_mark_from_dict,
     split_manual_key,
+    split_override_key,
+    statement_override_from_dict,
 )
 
 if TYPE_CHECKING:
@@ -171,6 +174,11 @@ def ytd_to_dict(ytd: YTDSnapshot) -> dict:
     # Redesign PR 1b: the UBS withholding component, emitted only when present.
     if ytd.ubs_withholding_by_owner:
         data["ubs_withholding_by_owner"] = dict(sorted(ytd.ubs_withholding_by_owner.items()))
+    # Statement overrides, emitted only when present (older caches stay identical).
+    if ytd.statement_overrides:
+        data["statement_overrides"] = {
+            key: asdict(override) for key, override in sorted(ytd.statement_overrides.items())
+        }
     return data
 
 
@@ -238,6 +246,23 @@ def _sanitize_manual_marks(raw: object) -> dict[str, ManualMark]:
     return clean
 
 
+def _sanitize_statement_overrides(raw: object) -> dict[str, StatementOverride]:
+    """Keep only well-formed statement overrides; drop the rest silently."""
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict[str, StatementOverride] = {}
+    for key, entry in raw.items():
+        override = statement_override_from_dict(entry)
+        if override is None:
+            continue
+        try:
+            split_override_key(key)
+        except ValueError:
+            continue
+        clean[key] = override
+    return clean
+
+
 def _sanitize_ubs_withholding(raw: object) -> dict[str, float]:
     """Keep only {owner: number} entries for known owners; drop the rest silently."""
     if not isinstance(raw, dict):
@@ -290,8 +315,10 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
     )
     manual_marks = _sanitize_manual_marks(data.pop("manual_marks", {}))
     ubs_withholding = _sanitize_ubs_withholding(data.pop("ubs_withholding_by_owner", {}))
+    statement_overrides = _sanitize_statement_overrides(data.pop("statement_overrides", {}))
     if not by_owner:
         ubs_withholding = {}  # a component needs an attributed snapshot; never fatal
+        statement_overrides = {}
     # Migrate old cache files that stored a single dividends_ytd key.
     if "dividends_ytd" in data and "ordinary_dividends_ytd" not in data:
         data["ordinary_dividends_ytd"] = data.pop("dividends_ytd")
@@ -343,6 +370,7 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         "manual_marks",
         "ubs_withholding_by_owner",
         "household_bucket",
+        "statement_overrides",
     }
     # A legacy null amount counts as 0 (the field default), never a later crash.
     data = {
@@ -361,6 +389,7 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         household_bucket=household_bucket,
         manual_marks=manual_marks,
         ubs_withholding_by_owner=ubs_withholding,
+        statement_overrides=statement_overrides,
     )
 
 

@@ -53,6 +53,7 @@ from engine.pdf_ledger import (
     off_year_contributions,
     off_year_statement_note,
     save_ledger,
+    settle_statement_overrides,
     statement_in_tax_year,
     write_brokerage_contribution,
     write_koinly_contribution,
@@ -438,6 +439,7 @@ def _apply_ubs_correction(
     )
     warnings += apply_ubs_exercise_income(snap, ubs_orders, owner=owner)
     warnings += describe_kept_manual(snap, kept)
+    warnings += settle_statement_overrides(snap, ledger)
     return warnings
 
 
@@ -612,6 +614,7 @@ def _write_scan_result(
         notices.extend(
             ("warning", w) for w in describe_kept_manual(_snap, apply_koinly_totals(_snap, ledger))
         )
+        notices.extend(("warning", w) for w in settle_statement_overrides(_snap, ledger))
         applied_bits.append(
             f"Koinly crypto ({len(result.koinly_reports)} report(s), "
             f"{len(ledger['koinly'])} owner(s))"
