@@ -809,6 +809,7 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
     Either way the ledger-derived fields still combine both people.
     """
     sections = ("brokerage", "koinly")
+    stcg_only = False
     if ready.version == "v5":
         if result.ytd is not None:
             st.session_state["ytd_snapshot"] = result.ytd
@@ -818,6 +819,11 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
             name
             for name in sections
             if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
+        )
+        # Brokerage unchanged, but the adopted snapshot's STCG may predate the
+        # UBS option-basis correction: land the corrected STCG and nothing else.
+        stcg_only = "brokerage" not in sections and _ubs_correction_possible(
+            st.session_state.get("ytd_snapshot"), result.ledger
         )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
@@ -831,9 +837,34 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # no saved YTD snapshot to load, so without this seed the re-derive was
         # a permanent no-op in the browser.
         st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
+    ubs_notes = _land_corrected_stcg(result.ledger) if stcg_only else None
     if not sections:
-        return None
-    return _rederive_ytd_from_ledger(result.ledger, sections=sections)
+        return ubs_notes
+    derived = _rederive_ytd_from_ledger(result.ledger, sections=sections)
+    return derived if ubs_notes is None else ubs_notes + (derived or [])
+
+
+def _land_corrected_stcg(ledger: object) -> list[str]:
+    """Write ONLY the UBS-corrected household STCG onto the session snapshot;
+    every other brokerage field keeps its imported value. A household STCG
+    hand entry is settled as the full brokerage landing settles it. Returns
+    the UBS and kept-manual warnings."""
+    from engine.pdf_ledger import derive_brokerage_totals, latest_brokerage_period_end
+    from models.ytd_income import HOUSEHOLD, describe_kept_manual
+
+    snap = st.session_state["ytd_snapshot"]
+    totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
+    corrected, warnings = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    snap.set_household("stcg_ytd", corrected["stcg_ytd"])
+    kept = snap.settle_manual_marks(
+        as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
+        owner=HOUSEHOLD,
+        fields=("stcg_ytd",),
+    )
+    snap.with_snapshot_date()
+    st.session_state["ytd_snapshot"] = snap
+    save_ytd_snapshot(snap)
+    return warnings + describe_kept_manual(snap, kept)
 
 
 def slots_with_replaced_accounts(plan: ImportPlan, selected: frozenset[str]) -> list[str]:
@@ -1156,8 +1187,10 @@ def _rederive_ytd_from_ledger(
         return None
 
     kept: tuple[str, ...] = ()
+    ubs_warnings: list[str] = []
     if "brokerage" in sections:
         brokerage_totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
+        brokerage_totals, ubs_warnings = _correct_ubs_basis(brokerage_totals, ledger, snap.tax_year)
         apply_brokerage_totals(snap, brokerage_totals)
         kept = snap.settle_manual_marks(
             as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
@@ -1168,7 +1201,40 @@ def _rederive_ytd_from_ledger(
     snap.with_snapshot_date()
     st.session_state["ytd_snapshot"] = snap
     save_ytd_snapshot(snap)
-    return describe_kept_manual(snap, kept)
+    return ubs_warnings + describe_kept_manual(snap, kept)
+
+
+def _ubs_correction_possible(snap: YTDSnapshot | None, ledger: object) -> bool:
+    """True when the UBS option-basis correction, computed here exactly as the
+    re-derive would, cuts a nonzero amount from *ledger*'s STCG for *snap*'s
+    tax year. A zero cut, no snapshot, or an unreadable store counts as no,
+    so an import never replaces imported STCG for nothing."""
+    from engine.pdf_ledger import derive_brokerage_totals
+
+    if snap is None:
+        return False
+    totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
+    corrected, _ = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    return corrected["stcg_ytd"] != totals["stcg_ytd"]
+
+
+def _correct_ubs_basis(
+    totals: dict[str, float], ledger: object, tax_year: int
+) -> tuple[dict[str, float], list[str]]:
+    """*totals* with the UBS option-basis correction applied from the stored
+    exercise orders, as every YTD-page apply does, so an import landing
+    brokerage totals neither restores nor doubles the correction. An unreadable
+    order store leaves *totals* uncorrected and says so."""
+    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+    from engine.ubs_exercise_ytd import correct_ubs_option_basis
+
+    try:
+        orders = load_ubs_orders()
+    except UbsActivityStoreError as exc:
+        return totals, [f"UBS exercise data could not be loaded, STCG not corrected: {exc}"]
+    return correct_ubs_option_basis(  # type: ignore[arg-type]
+        totals, ledger, orders, tax_year=tax_year, owner=operator_slot()
+    )
 
 
 def _handle_personal_exports() -> None:

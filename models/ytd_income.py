@@ -673,7 +673,11 @@ class YTDSnapshot:
             self.set_owned(owner, **{field_name: value})
 
     def settle_manual_marks(
-        self, *, as_of: str | None, owner: str | None = None
+        self,
+        *,
+        as_of: str | None,
+        owner: str | None = None,
+        fields: tuple[str, ...] | None = None,
     ) -> tuple[str, ...]:
         """Reconcile hand-entered values with what an import just wrote. IN PLACE.
 
@@ -683,14 +687,17 @@ class YTDSnapshot:
         is restored and keeps its mark; otherwise the import supersedes it and
         the mark is dropped. An undated import (None/"") supersedes, which is
         the pre-PR-1b behaviour; so does an unparsable date. Returns the keys
-        restored. With *owner*, only marks in that slot are reconciled.
+        restored. With *owner*, only marks in that slot are reconciled; with
+        *fields*, only marks on those fields (for an import that wrote no others).
         """
         cutoff = iso_day(as_of)
         kept: dict[str, ManualMark] = {}
         restored: list[str] = []
         for key, mark in self.manual_marks.items():
-            if (owner is not None and split_manual_key(key)[0] != owner) or (
-                abs(self.manual_value(key) - mark.value) < _SAME_VALUE
+            if (
+                (owner is not None and split_manual_key(key)[0] != owner)
+                or (fields is not None and split_manual_key(key)[1] not in fields)
+                or abs(self.manual_value(key) - mark.value) < _SAME_VALUE
             ):
                 kept[key] = mark
             elif cutoff and mark.as_of > cutoff:
