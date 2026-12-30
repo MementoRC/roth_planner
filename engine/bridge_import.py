@@ -267,7 +267,12 @@ def _applies_ytd(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None = No
         return False
     if slot == bundle.exported_by:
         return True
-    return bool(payload.values or payload.income_events or payload.ira_conversions)
+    return bool(
+        payload.values
+        or payload.income_events
+        or payload.ira_conversions
+        or payload.statement_overrides
+    )
 
 
 def _ledger_rows(bundle: BundleV5, slot: str) -> int:
@@ -372,7 +377,7 @@ def _slot_ytd_after(
         if abs(mark.value - out.owner_value(slot, name)) >= 0.005 or mark.as_of > cutoff:
             continue
         out.manual_marks[key] = mark
-    out = _slot_overrides_after(out, slot, payload, kept)
+    out = _slot_overrides_after(out, slot, payload, kept, as_of)
     old_events = [e for e in out.income_events if e.owner == slot]
     kept_events = [e for e in out.income_events if e.owner != slot]
     new_events = [copy.deepcopy(e) for e in payload.income_events]
@@ -384,24 +389,34 @@ def _slot_ytd_after(
     return out
 
 
-def _slot_overrides_after(out: YTDSnapshot, slot: str, payload: Any, kept: set[str]) -> YTDSnapshot:
-    """*out* with *slot*'s statement overrides replaced by the bundle's, per field.
+def _slot_overrides_after(
+    out: YTDSnapshot, slot: str, payload: Any, kept: set[str], cutoff: str | None
+) -> YTDSnapshot:
+    """*out* with *slot*'s statement overrides merged with the bundle's, per field.
 
-    The overrides travel with the slot's values: a field whose local hand entry
-    was kept (newer than the bundle) keeps its local override; a bundle with no
-    ``statement_overrides`` key (an older build) keeps a local override only
-    where it did not carry the value either. Other owners' overrides stay.
+    The NEWER override by as-of wins: a local one whose hand entry was kept, or
+    one dated after the slot's capture (*cutoff*) when the file has none for
+    the field, survives; a file override beats an older local one (same day:
+    the file). A bundle with no ``statement_overrides`` key (an older build)
+    also keeps a local override where it did not carry the value. Other
+    owners' overrides stay.
     """
-    incoming = getattr(payload, "statement_overrides", None)
+    incoming = getattr(payload, "statement_overrides", None) or {}
+    old_build = getattr(payload, "statement_overrides", None) is None
     current = out.statement_overrides
     merged = {k: v for k, v in current.items() if not k.startswith(f"{slot}.")}
     for name in STATEMENT_OVERRIDE_FIELDS:
         key = f"{slot}.{name}"
-        keep_local = key in kept or (incoming is None and name not in payload.values)
-        if keep_local and key in current:
-            merged[key] = current[key]
-        elif not keep_local and incoming and name in incoming:
-            merged[key] = incoming[name]
+        local, sent = current.get(key), incoming.get(name)
+        if local is not None and (
+            key in kept
+            or (sent is not None and local.as_of > sent.as_of)
+            or (sent is None and old_build and name not in payload.values)
+            or (sent is None and cutoff is not None and local.as_of > cutoff)
+        ):
+            merged[key] = local
+        elif sent is not None:
+            merged[key] = sent
     if merged == current:
         return out
     return replace(out, statement_overrides=merged)

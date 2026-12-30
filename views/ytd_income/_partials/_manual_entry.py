@@ -126,11 +126,18 @@ def _saved_snapshot() -> YTDSnapshot:
 
 
 def _on_value_edit(key: str) -> None:
+    value = float(st.session_state[_widget_key(key)])
+    entry = (st.session_state.get(DRAFT_KEY) or {}).get(key)
+    # The widget shows a cent-precise draft (a statement prefill) rounded to its
+    # format; an unchanged box keeps the precise draft.
+    if (
+        isinstance(entry, dict)
+        and isinstance(entry.get("value"), (int, float))
+        and abs(shown(split_manual_key(key)[1], float(entry["value"])) - value) < 0.005
+    ):
+        return
     st.session_state[DRAFT_KEY] = put_draft(
-        st.session_state.get(DRAFT_KEY),
-        key,
-        float(st.session_state[_widget_key(key)]),
-        _saved_snapshot(),
+        st.session_state.get(DRAFT_KEY), key, value, _saved_snapshot()
     )
 
 
@@ -250,6 +257,9 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
     # The Household view is read-only: a stray household draft is never committed.
     live = {k: v for k, v in live.items() if split_manual_key(k)[0] != HOUSEHOLD}
     takeover = _takeovers() - set(stale)
+    # Editing an overridden field re-dates the override with the entry's as-of,
+    # so a statement older than the edit cannot take it back.
+    takeover |= {k for k in live if k in ytd.statement_overrides}
     dropped: list[str] = []
     if single:
         # Whose selector hidden (Single filer): only the shown slot is committed.

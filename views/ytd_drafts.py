@@ -202,7 +202,8 @@ def prefill_from_statements(
             value = share
         else:
             value = ytd.owner_value(owner, field_name) + share
-        out[key] = shown(field_name, value)
+        # Cents kept: the cut is cent-precise, so an untouched prefill must be too.
+        out[key] = round(value, 2)
     return out
 
 

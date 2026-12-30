@@ -1165,6 +1165,7 @@ def _rederive_ytd_from_ledger(
         apply_koinly_totals,
         derive_brokerage_totals,
         latest_brokerage_period_end,
+        rederive_ordinary_dividends,
         settle_statement_overrides,
     )
     from engine.portfolio_sync.ytd import apply_brokerage_totals
@@ -1178,7 +1179,9 @@ def _rederive_ytd_from_ledger(
     if "brokerage" in sections:
         brokerage_totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
         apply_brokerage_totals(snap, brokerage_totals)
-        kept = snap.settle_manual_marks(
+        # The per-owner ordinary-dividend split statement overrides also use.
+        kept = rederive_ordinary_dividends(snap, ledger)  # type: ignore[arg-type]
+        kept += snap.settle_manual_marks(
             as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
             owner=HOUSEHOLD,
         )

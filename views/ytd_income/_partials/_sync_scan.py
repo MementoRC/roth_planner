@@ -52,6 +52,7 @@ from engine.pdf_ledger import (
     load_ledger,
     off_year_contributions,
     off_year_statement_note,
+    rederive_ordinary_dividends,
     save_ledger,
     settle_statement_overrides,
     statement_in_tax_year,
@@ -430,7 +431,10 @@ def _apply_ubs_correction(
         brokerage_totals, ledger, ubs_orders, tax_year=snap.tax_year
     )
     apply_brokerage_totals(snap, corrected_totals)
-    kept = snap.settle_manual_marks(
+    # One per-owner definition of ordinary dividends (taxable - that owner's
+    # qualified), the same one statement overrides drop.
+    kept = rederive_ordinary_dividends(snap, ledger)
+    kept += snap.settle_manual_marks(
         as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year)
     )
     owner = operator_slot()

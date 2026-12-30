@@ -238,16 +238,18 @@ class TestPersistence:
             )
 
 
-def _bundle(ytd: YTDSnapshot, ledger: dict) -> dict:
+def _bundle(
+    ytd: YTDSnapshot, ledger: dict, exporter: str = "you", now: str = "2026-12-01T10:00:00"
+) -> dict:
     return build_bundle_v5(
         setup_scalars={},
         snapshot=None,
         ledger=ledger,
         ytd=ytd,
         grants=None,
-        exporter="you",
+        exporter=exporter,
         slot_captured_at=None,
-        now="2026-12-01T10:00:00",
+        now=now,
     )
 
 
@@ -516,3 +518,161 @@ class TestBundleImportRefreshesShares:
         )
         assert snap.crypto_ltcg_ytd == 2_100.0
         assert snap.statement_overrides["spouse.crypto_ltcg_ytd"].statement_share == 0.0
+
+
+# --- Codex r1 on PR #164 ------------------------------------------------------
+
+
+def _stcg_row(acct: str, stcg: float, *, broker: str = "synthbroker") -> dict:
+    return dict(_row(acct), stcg_net_ytd=stcg, broker=broker, account_type="taxable")
+
+
+def _ubs_ledger() -> dict:
+    """You hold a UBS account (30,000 STCG incl. a phantom bargain element); spouse 5,000."""
+    return {
+        "brokerage": {
+            "you": {"U-1": _stcg_row("U-1", 30_000.0, broker="ubs")},
+            "spouse": {"S-1": _stcg_row("S-1", 5_000.0)},
+        },
+        "koinly": {},
+    }
+
+
+def _land_ubs_corrected(ledger: dict, ytd: YTDSnapshot, correction: float) -> None:
+    """What _apply_ubs_correction does: correct the totals, land them, settle."""
+    totals = derive_brokerage_totals(ledger, tax_year=ytd.tax_year)
+    totals["stcg_ytd"] += correction
+    apply_brokerage_totals(ytd, totals)
+    settle_statement_overrides(ytd, ledger)
+
+
+class TestGapIsNeverChargedToTheOtherOwner:
+    def test_ubs_correction_is_not_charged_to_the_spouse(self) -> None:
+        ledger = _ubs_ledger()
+        ytd = YTDSnapshot(by_owner={"you": {}, "spouse": {}})
+        _land_ubs_corrected(ledger, ytd, -24_000.0)
+        assert ytd.stcg_ytd == 11_000.0
+        out = _override(ytd, ledger, "spouse", {"stcg_ytd": 0.0})
+        _land_ubs_corrected(ledger, out, -24_000.0)  # a later re-scan
+        assert out.statement_overrides["spouse.stcg_ytd"].statement_share == 5_000.0
+        assert out.stcg_ytd == 6_000.0  # never above the household figure
+
+    def test_two_overriders_never_absorb_the_same_gap(self) -> None:
+        ledger = _ubs_ledger()
+        ytd = YTDSnapshot(by_owner={"you": {}, "spouse": {}})
+        _land_ubs_corrected(ledger, ytd, -24_000.0)
+        out = _override(ytd, ledger, "spouse", {"stcg_ytd": 0.0})
+        out = _override(out, ledger, "you", {"stcg_ytd": 6_000.0})
+        _land_ubs_corrected(ledger, out, -24_000.0)
+        assert out.statement_overrides["you.stcg_ytd"].statement_share == 6_000.0
+        assert out.statement_overrides["spouse.stcg_ytd"].statement_share == 5_000.0
+        assert out.stcg_ytd == 6_000.0
+
+    def test_unattributable_bucket_extra_stays_joint(self) -> None:
+        ledger = _ledger()
+        ytd = _land(ledger)
+        ytd.set_household("ltcg_ytd", 211_500.0)  # 500 from somewhere with no ledger row
+        out = _override(ytd, ledger, "spouse", {"ltcg_ytd": 0.0})
+        assert out.statement_overrides["spouse.ltcg_ytd"].statement_share == 200_000.0
+        assert out.ltcg_ytd == 11_500.0
+
+
+class TestOrdinaryDividendsOneDefinition:
+    def test_excess_qualified_in_one_slot_never_erases_joint_dividends(self, monkeypatch) -> None:
+        import views.ytd_income._partials._sync_scan as scan
+
+        monkeypatch.setattr(scan, "_load_ubs_orders_safe", lambda: [])
+        ledger = {
+            "brokerage": {
+                "you": {"A-1": _row("A-1", divs=1_000.0)},
+                "spouse": {"A-2": _row("A-2", divs=3_000.0)},
+                "household": {"J-1": _row("J-1", divs=2_000.0)},
+            },
+            "koinly": {},
+        }
+        ytd = YTDSnapshot(by_owner={"you": {"qualified_dividends_ytd": 3_000.0}, "spouse": {}})
+        scan._apply_ubs_correction(derive_brokerage_totals(ledger, tax_year=2026), ledger, ytd)
+        assert ytd.household_value("ordinary_dividends_ytd") == 5_000.0  # you 0, joint, spouse
+        out = _override(ytd, ledger, "spouse", {"ordinary_dividends_ytd": 500.0})
+        scan._apply_ubs_correction(derive_brokerage_totals(ledger, tax_year=2026), ledger, out)
+        assert out.ordinary_dividends_ytd == 2_500.0  # joint 2,000 + spouse's 500
+
+
+class TestEditMovesTheOverrideCutoff:
+    def test_editing_an_override_moves_its_as_of(self, monkeypatch) -> None:
+        from datetime import date
+
+        at = _spouse_view(monkeypatch)
+        as_of = next(d for d in at.date_input if d.key == "ytd_manual_as_of_spouse")
+        as_of.set_value(date(2026, 12, 1)).run()
+        _override_spouse_ltcg_to_zero(at)
+        snap = at.session_state["ytd_snapshot"]
+        assert snap.statement_overrides["spouse.ltcg_ytd"].as_of == "2026-12-01"
+        next(d for d in at.date_input if d.key == "ytd_manual_as_of_spouse").set_value(
+            date(2026, 12, 20)
+        ).run()
+        next(n for n in at.number_input if n.key == "ytd_w_spouse_ltcg_ytd").set_value(100).run()
+        _button(at, "ytd_manual_save").click().run()
+        snap = at.session_state["ytd_snapshot"]
+        assert snap.statement_overrides["spouse.ltcg_ytd"].as_of == "2026-12-20"
+        between = _ledger(3_000.0, spouse_end="2026-12-10")
+        _land(between, snap)
+        assert settle_statement_overrides(snap, between) == []
+        assert snap.ltcg_ytd == 11_100.0
+
+
+class TestOverrideOnlySlots:
+    def _you_with_spouse_override(self) -> tuple[YTDSnapshot, dict]:
+        ledger = _ledger()
+        ytd = YTDSnapshot(by_owner={"you": {"wages_ytd": 100_000.0}})
+        _land(ledger, ytd)
+        take_over_statement_fields(ytd, ledger, "spouse", ["ltcg_ytd"], as_of=AS_OF)
+        assert "spouse" not in ytd.by_owner  # nothing typed for the spouse
+        return ytd, ledger
+
+    def test_export_carries_a_non_exporters_override_only_slot(self) -> None:
+        ytd, ledger = self._you_with_spouse_override()
+        slot = _bundle(ytd, ledger)["slots"]["spouse"]["ytd"]
+        assert "ltcg_ytd" in slot["statement_overrides"]
+        assert slot["values"]["ltcg_ytd"] == 0.0
+
+    def test_import_applies_an_override_only_slot(self) -> None:
+        ytd, ledger = self._you_with_spouse_override()
+        result = _import(_bundle(ytd, ledger), "spouse")
+        assert "spouse.ltcg_ytd" in result.ytd.statement_overrides
+
+
+class TestNewerLocalOverrideSurvives:
+    def test_older_bundle_with_the_same_hand_amount_keeps_the_override(self) -> None:
+        ledger = _ledger()
+        local = _land(ledger)
+        local.set_owned("spouse", ltcg_ytd=0.0)
+        take_over_statement_fields(local, ledger, "spouse", ["ltcg_ytd"], as_of="2026-12-20")
+        sender = YTDSnapshot(by_owner={"spouse": {"ltcg_ytd": 0.0}})
+        raw = _bundle(sender, {"brokerage": {}, "koinly": {}}, "spouse", "2026-12-01T10:00:00")
+        result = _import(raw, "spouse", LocalState(ytd=local, ledger=ledger))
+        assert result.ytd.statement_overrides["spouse.ltcg_ytd"].as_of == "2026-12-20"
+
+
+class TestParserRejectsAnOrphanOverride:
+    def test_override_without_a_value_is_ignored(self) -> None:
+        from engine.bridge_bundle import parse_v5
+
+        ytd, ledger = TestBundle()._sender()
+        raw = _bundle(ytd, ledger)
+        del raw["slots"]["you"]["ytd"]["values"]["ltcg_ytd"]
+        parsed = parse_v5(raw)
+        assert parsed.slots["you"].ytd.statement_overrides == {}
+        assert any("statement override" in w for w in parsed.warnings)
+
+
+class TestPrefillKeepsCents:
+    def test_untouched_prefill_leaves_the_total_exactly_unchanged(self, monkeypatch) -> None:
+        ledger = _ledger(200_000.40)
+        at = _spouse_view(monkeypatch, _land(ledger), ledger)
+        before = at.session_state["ytd_snapshot"].ltcg_ytd
+        _button(at, "ytd_update_from_statements_spouse").click().run()
+        _button(at, "ytd_manual_save").click().run()
+        snap = at.session_state["ytd_snapshot"]
+        assert "spouse.ltcg_ytd" in snap.statement_overrides
+        assert snap.ltcg_ytd == pytest.approx(before, abs=0.001)

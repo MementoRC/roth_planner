@@ -697,7 +697,7 @@ def _well_formed(ledger: Any) -> PdfLedger:
     return out
 
 
-def rederive_ordinary_dividends(ytd: YTDSnapshot, ledger: PdfLedger) -> None:
+def rederive_ordinary_dividends(ytd: YTDSnapshot, ledger: PdfLedger) -> tuple[str, ...]:
     """Re-split the statements' taxable dividends after qualified dividends change. IN PLACE.
 
     Per owner, ordinary = that owner's taxable dividends minus that owner's
@@ -705,9 +705,13 @@ def rederive_ordinary_dividends(ytd: YTDSnapshot, ledger: PdfLedger) -> None:
     part); the household bucket is the sum of those parts, so a qualified amount
     saved after a statement was read is never counted in both. Does nothing
     without an attributed snapshot or statement dividends for ``ytd.tax_year``.
+    This is THE definition of the statements' ordinary dividends: every path
+    that lands brokerage totals calls it, and statement overrides drop the
+    same per-owner part (statement_amounts_by_owner). Returns the
+    hand-entered household keys kept because they are newer.
     """
     if not ytd.by_owner:
-        return
+        return ()
     clean = _well_formed(ledger)
     taxable = {
         owner: derive_brokerage_totals({"brokerage": {owner: accounts}}, ytd.tax_year)[
@@ -716,13 +720,13 @@ def rederive_ordinary_dividends(ytd: YTDSnapshot, ledger: PdfLedger) -> None:
         for owner, accounts in clean.get("brokerage", {}).items()
     }
     if not any(v > 0 for v in taxable.values()):
-        return
+        return ()
     ordinary = sum(
         max(0.0, v - (ytd.owner_value(o, "qualified_dividends_ytd") if o in YTD_OWNERS else 0.0))
         for o, v in taxable.items()
     )
     ytd.set_household("ordinary_dividends_ytd", ordinary)
-    ytd.settle_manual_marks(
+    return ytd.settle_manual_marks(
         as_of=latest_brokerage_period_end(clean, tax_year=ytd.tax_year), owner=HOUSEHOLD
     )
 
@@ -858,27 +862,34 @@ def _bucket_share(
     owner: str,
     field_name: str,
 ) -> float:
-    """*owner*'s part of the household bucket for *field_name*, from *ledger*.
+    """*owner*'s OWN contribution to the household bucket for *field_name*.
 
-    When the bucket matches the ledger's statement total (it was derived from
-    it) this is the owner's ledger amount. When it does not -- a statement was
-    added to or removed from the ledger without re-deriving the bucket -- the
-    gap is taken to be this owner's unsynced change, so the share is what the
-    bucket holds for them: their ledger amount plus the gap. A bucket set by
-    hand for the household (a household mark equal to it) is not a gap.
-    Never-negative fields are clamped to [0, bucket].
+    That is the owner's ledger amount: every ledger write re-derives the
+    bucket from the same ledger. Whatever the bucket holds beyond the ledger
+    rows is joint and never charged to an overrider -- with one exception:
+    the UBS phantom-STCG correction (engine.ubs_exercise_ytd) lowers
+    ``stcg_ytd`` for UBS accounts, so the STCG gap belongs to the owner of the
+    UBS accounts when exactly one person holds them. Never-negative fields are
+    clamped to [0, bucket].
     """
-    parts = amounts.get(field_name, {})
-    share = parts.get(owner, 0.0)
+    share = amounts.get(field_name, {}).get(owner, 0.0)
     bucket = ytd.household_value(field_name)
-    gap = bucket - sum(parts.values())
-    mark = ytd.manual_marks.get(f"{HOUSEHOLD}.{field_name}")
-    hand_set = mark is not None and abs(mark.value - bucket) < 0.005
-    if abs(gap) >= 0.005 and not hand_set:
-        share += gap
+    if field_name == "stcg_ytd" and _ubs_owners(ledger, ytd.tax_year) == {owner}:
+        share += bucket - sum(amounts.get(field_name, {}).values())
     if field_name not in SIGNED_STATEMENT_FIELDS:
         share = min(max(share, 0.0), max(bucket, 0.0))
     return round(share, 2)
+
+
+def _ubs_owners(ledger: PdfLedger, tax_year: int) -> set[str]:
+    """Owners holding a UBS brokerage record for *tax_year* (the accounts the UBS
+    option-basis correction applies to)."""
+    return {
+        owner
+        for owner, accounts in _well_formed(ledger).get("brokerage", {}).items()
+        for rec in accounts.values()
+        if str(rec.get("broker", "")).lower() == "ubs" and _in_year(_record_year(rec), tax_year)
+    }
 
 
 def _owner_label(owner: str) -> str:
