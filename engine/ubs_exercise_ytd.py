@@ -275,18 +275,20 @@ def correct_ubs_option_basis(
     Per-order funding (exercise-and-hold)
     -------------------------------------
     The correction only removes gain UBS actually reported. Each UBS account
-    contributes its LATEST in-year record only (stcg_net_ytd is year to date),
-    floored at 0. The orders carry no UBS account number, so an order is
+    contributes its LATEST in-year record only (stcg_net_ytd is year to date).
+    The orders carry no UBS account number, so an order is
     funded from *owner*'s UBS accounts (the owner its income is written to)
     when that owner has any, else from the single UBS holder's accounts, else
     from every UBS account with an "attribution uncertain" warning.
 
     Orders are allocated latest first. An order may only draw on statements
-    ending on or after its execution date, and draws ``min(bargain, what is
-    left)``, so two orders never use the same dollars. It gets the full cut
-    when what is left is positive and, in whole cents, at least its bargain
-    element minus its fees (the same-day-sale reconciliation above);
-    otherwise its cut is what is left (floor 0) and a warning names it as
+    ending on or after its execution date; what is left is the NET STCG of
+    those accounts after earlier draws, floored at 0, so one account's loss
+    offsets another's gain and two orders never use the same dollars. It gets
+    the full cut (the bargain element) when what is left is positive and, in
+    whole cents, at least its bargain element minus its fees (the
+    same-day-sale reconciliation above), and then draws only that sale gain;
+    otherwise its cut and draw are what is left and a warning names it as
     treated as exercise-and-hold. Every accepted order is a same-day sale
     (engine.ubs_activity_csv refuses other types), so funding, not the
     transaction type, is what tells a held exercise apart.
@@ -331,8 +333,8 @@ def correct_ubs_option_basis(
 
 @dataclass
 class _UbsStatement:
-    """The latest in-year record of one UBS taxable account, with the STCG
-    (floored at 0) not yet used to fund an order."""
+    """The latest in-year record of one UBS taxable account, with the reported
+    STCG (signed) not yet used to fund an order."""
 
     owner: str
     period_end: date
@@ -363,13 +365,15 @@ def _fund_order(order: UbsActivityOrder, eligible: list[_UbsStatement]) -> tuple
     same-day-sale gain (bargain - fees) for the full cut.
     """
     bargain = order.bargain_element
-    fees = sum(lot.total_fees for lot in order.lots)
-    available = sum(s.remaining for s in eligible)
-    full = available > 0.0 and round(available, 2) >= round(bargain - fees, 2)
-    draw = min(bargain, available)
+    sale_gain = bargain - sum(lot.total_fees for lot in order.lots)
+    # NET of the eligible accounts: one account's loss offsets another's gain.
+    available = max(0.0, sum(s.remaining for s in eligible))
+    full = available > 0.0 and round(available, 2) >= round(sale_gain, 2)
+    # A covered sale used only what the statement holds for it (bargain - fees).
+    draw = max(0.0, sale_gain) if full else min(bargain, available)
     left = draw
     for statement in eligible:
-        used = min(statement.remaining, left)
+        used = min(max(0.0, statement.remaining), left)
         statement.remaining -= used
         left -= used
     return (bargain if full else draw), full
@@ -398,7 +402,7 @@ def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[_Ub
                 continue
             account = (str(owner), str(record.get("account_number") or key))
             if account not in latest or period_end > latest[account].period_end:
-                stcg = max(0.0, _num(record.get("stcg_net_ytd")))
+                stcg = _num(record.get("stcg_net_ytd"))
                 latest[account] = _UbsStatement(str(owner), period_end, stcg)
     return list(latest.values())
 

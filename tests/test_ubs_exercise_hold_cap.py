@@ -169,6 +169,29 @@ class TestPerOrderFunding:
         assert any(HOLD_WARNING in w and "FIRST" in w and "SECOND" not in w for w in warnings)
 
 
+class TestNetFunding:
+    def test_a_losing_ubs_account_nets_against_a_gaining_one(self) -> None:
+        ledger = _ledger(10_000.0)
+        ledger["brokerage"]["you"]["U2"] = _record("ubs", -9_000.0)
+        stcg, warnings = _run(ledger, [_order()])
+        assert stcg == pytest.approx(0.0)
+        assert any(HOLD_WARNING in w for w in warnings)
+
+    def test_covered_sales_draw_only_bargain_minus_fees(self) -> None:
+        first = _make_order("FIRST", date(2026, 5, 10), bargain_element=BARGAIN, fees=FEES)
+        second = _make_order("SECOND", date(2026, 6, 10), bargain_element=BARGAIN, fees=FEES)
+        stcg, warnings = _run(_ledger(2 * (BARGAIN - FEES)), [first, second])
+        assert stcg == pytest.approx(-2 * FEES)
+        assert warnings == []
+
+    def test_one_covered_and_one_capped(self) -> None:
+        early = _make_order("EARLY", date(2026, 5, 10), bargain_element=BARGAIN, fees=FEES)
+        late = _make_order("LATE", date(2026, 6, 10), bargain_element=BARGAIN, fees=FEES)
+        stcg, warnings = _run(_ledger(25_000.0), [early, late])
+        assert stcg == pytest.approx(-FEES)
+        assert any(HOLD_WARNING in w and "EARLY" in w and "LATE" not in w for w in warnings)
+
+
 @pytest.fixture
 def stored_order(monkeypatch):
     monkeypatch.setattr(sync_scan_mod, "operator_slot", lambda: "you")
