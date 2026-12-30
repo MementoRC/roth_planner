@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
 
 from engine.data_bridge_browser import is_pyodide
-from engine.pdf_ledger import load_ledger, statement_amounts_by_owner
+from engine.pdf_ledger import load_ledger, rederive_ordinary_dividends, statement_amounts_by_owner
 from engine.tax import LTCG_RATES_MFJ
 from models.household import Household
 from models.ytd_income import (
@@ -134,17 +134,6 @@ def _rendered_keys(owner: str) -> list[str]:
     return [manual_key(f, owner) for f in _FORM_OWNED_FIELDS]
 
 
-def _clear_household(field_name: str) -> None:
-    """Clear the manual household part of one field (never a statement amount)."""
-    ytd = _saved_snapshot()
-    statement_household = statement_amounts_by_owner(load_ledger(), ytd).get(field_name, {})
-    # The bucket holds every statement row; keep all of it, drop only the manual part.
-    statement_total = round(sum(statement_household.values()), 2)
-    st.session_state["ytd_snapshot"] = ytd.clear_manual_household(
-        field_name, statement_total
-    ).with_snapshot_date()
-
-
 def _save(owner: str, operator: str, single: bool = False) -> None:
     # Sweep the rendered widgets as well: an edit and the Save click can reach
     # the server in the same rerun, and callback order is not guaranteed.
@@ -175,8 +164,11 @@ def _save(owner: str, operator: str, single: bool = False) -> None:
             today=date.today().isoformat(),
             operator=operator,
         ).with_snapshot_date()
+        if any(split_manual_key(k)[1] == "qualified_dividends_ytd" for k in live):
+            # The statement's ordinary part was split before this qualified amount existed.
+            rederive_ordinary_dividends(committed, load_ledger())
         st.session_state["ytd_snapshot"] = committed
-        warned = household_entry_warnings(committed, live)
+        warned = household_entry_warnings(committed, live, joint=not single)
     if dropped:
         moved.append(
             "Discarded unsaved edits for the other person (filing status is now Single): "
@@ -398,13 +390,13 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     multi = len(_owner_choices(hh)) > 1
     st.session_state[_STATEMENT_NOTES_KEY] = _statement_notes(amounts, owner)
     _render_draft_status(drafts, stale)
-    st.caption(
-        "Boxes show hand-entered figures only; amounts from statements are listed under "
-        "each field and are included in totals."
-    )
     if owner == HOUSEHOLD:
         _render_household_readonly(ytd, amounts)
     else:
+        st.caption(
+            "Boxes show hand-entered figures only; amounts from statements are listed under "
+            "each field and are included in totals."
+        )
         if multi:
             st.caption(
                 f"Every figure below is {owner_possessive(OWNER_LABELS[owner], standalone=True)}. "
@@ -422,7 +414,6 @@ def _render_household_readonly(ytd: YTDSnapshot, amounts: dict[str, dict[str, fl
         "read-only; enter figures under You or Spouse."
     )
     rows = []
-    clearable = []
     for f in MANUAL_HOUSEHOLD_FIELDS:
         parts = amounts.get(f, {})
         total = round(ytd.household_value(f) - parts.get("you", 0.0) - parts.get("spouse", 0.0), 2)
@@ -430,8 +421,6 @@ def _render_household_readonly(ytd: YTDSnapshot, amounts: dict[str, dict[str, fl
         manual = round(total - joint, 2)
         mark = ytd.manual_marks.get(manual_key(f))
         has_manual_part = mark is not None and mark.value > 0
-        if has_manual_part:
-            clearable.append(f)
         if total or joint or manual:
             rows.append(
                 {
@@ -446,14 +435,6 @@ def _render_household_readonly(ytd: YTDSnapshot, amounts: dict[str, dict[str, fl
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     else:
         st.caption("No household figures.")
-    for f in clearable:
-        st.button(
-            f"Clear household {FIELD_LABELS[f]}",
-            key=f"ytd_household_clear_{f}",
-            on_click=_clear_household,
-            args=(f,),
-            help="Removes only the manual household entry; statement amounts are kept.",
-        )
 
 
 def _render_person_form(

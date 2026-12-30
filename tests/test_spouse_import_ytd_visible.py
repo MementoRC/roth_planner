@@ -13,6 +13,8 @@ through the real data-bridge view (AppTest). The form's prefill is read the way
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from engine.bridge_bundle import build_bundle_v5
@@ -506,19 +508,29 @@ class TestNoAutomaticHouseholdMoveOut:
         assert out.interest_ytd == 1_000.0
         assert household_entry_warnings(out, drafts) == [
             "An earlier household entry of $500 for Interest is still counted in the total; "
-            "clear it under Whose numbers > Household if you've now entered it per person."
+            "it's listed under Whose numbers > Household."
+        ]
+        assert household_entry_warnings(out, drafts, joint=False) == [
+            "An earlier household entry of $500 for Interest is still counted in the total."
         ]
 
-    def test_newer_legacy_entry_vs_older_spouse_statement_does_not_change_silently(self) -> None:
-        """Codex r2 B1 example: $500 legacy household entry, older $200 Spouse statement."""
+    def test_reentering_a_value_equal_to_the_legacy_entry_warns_and_keeps_stored_values(
+        self,
+    ) -> None:
+        from views.ytd_drafts import commit_drafts, household_entry_warnings
+
         ytd = YTDSnapshot(by_owner={"you": {}}).with_manual_values(
             owner="you", owned={}, household={"interest_ytd": 700.0}, as_of="2026-12-15"
-        )  # bucket 700 = 200 spouse statement + 500 manual
-        cleared = ytd.clear_manual_household("interest_ytd", statement_amount=200.0)
-        assert cleared.household_value("interest_ytd") == 200.0
-        assert ytd.household_value("interest_ytd") == 700.0  # saving under You changes nothing
+        )
+        drafts = {"you.interest_ytd": {"value": 700.0, "base": 0.0}}
+        out = commit_drafts(ytd, drafts, {}, current_owner="you", today="2026-12-16")
+        assert out.household_value("interest_ytd") == 700.0  # not moved or cleared
+        assert "household.interest_ytd" in out.manual_marks
+        assert out.owner_value("you", "interest_ytd") == 700.0
 
-    def test_household_clear_button_removes_only_the_manual_part(self, monkeypatch) -> None:
+        assert len(household_entry_warnings(out, drafts)) == 1
+
+    def test_household_view_has_no_action_buttons(self, monkeypatch) -> None:
         ledger = _statement_ledger("you")
         ytd = _statement_derived_ytd(ledger).attribute_unowned("you")
         ytd = ytd.with_manual_values(
@@ -526,19 +538,18 @@ class TestNoAutomaticHouseholdMoveOut:
         )
         at = _manual_entry_app(ytd, ledger, monkeypatch)
         next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
-        clear = next(b for b in at.button if b.key == "ytd_household_clear_interest_ytd")
-        clear.click().run()
         assert not at.exception
-        after = at.session_state["ytd_snapshot"]
-        assert after.household_value("interest_ytd") == 1_500.0  # statement part kept
-        assert "household.interest_ytd" not in after.manual_marks
-        assert not any(b.key == "ytd_household_clear_interest_ytd" for b in at.button)
-
-    def test_no_clear_button_for_a_statement_only_field(self, monkeypatch) -> None:
-        ledger = _statement_ledger("household")
-        at = _manual_entry_app(_statement_derived_ytd(ledger), ledger, monkeypatch)
-        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
         assert not [b for b in at.button if (b.key or "").startswith("ytd_household_clear_")]
+        assert not hasattr(YTDSnapshot, "clear_manual_household")
+
+    def test_boxes_caption_shows_for_a_person_not_for_household(self, monkeypatch) -> None:
+        ledger = _statement_ledger("you")
+        ytd = _statement_derived_ytd(ledger).attribute_unowned("you")
+        at = _manual_entry_app(ytd, ledger, monkeypatch)
+        assert any(c.value.startswith("Boxes show hand-entered") for c in at.caption)
+        next(r for r in at.radio if r.label == "Whose numbers?").set_value("household").run()
+        assert not at.exception
+        assert not any(c.value.startswith("Boxes show hand-entered") for c in at.caption)
 
     def test_unexplained_remainder_is_not_labelled_entered_by_hand(self, monkeypatch) -> None:
         ledger = _statement_ledger("household")
@@ -577,6 +588,22 @@ class TestNullLedgerNumbers:
         assert derive_koinly_interest(ledger, tax_year=2026) == 0.0
         amounts = statement_amounts_by_owner(ledger, YTDSnapshot())
         assert "interest_ytd" not in amounts
+
+    def test_huge_numbers_and_null_records_never_raise(self) -> None:
+        from engine.pdf_ledger import _num, count_rows_in_year, derive_brokerage_totals
+
+        assert _num(10**400) == 0.0
+        assert _num(float("inf")) == 0.0
+        ledger = {"brokerage": {"you": {"NULL": None, "ACCT-0001": dict(_BROKERAGE_ROW)}}}
+        assert derive_brokerage_totals(ledger, tax_year=2026)["ltcg_ytd"] == 5_000.0
+        assert count_rows_in_year(ledger, "you", 2026) == 1
+
+    def test_koinly_year_of_1e309_does_not_raise(self) -> None:
+        from engine.pdf_ledger import count_rows_in_year
+
+        slot = dict(_KOINLY_SLOT, tax_year=json.loads("1e309"))
+        ledger = {"koinly": {"you": {"x": slot}}}
+        assert count_rows_in_year(ledger, "you", 2026) == 1  # unreadable year is kept
 
     def test_manual_entry_renders_with_a_null_number(self, monkeypatch) -> None:
         at = _manual_entry_app(YTDSnapshot(), self._ledger(), monkeypatch)

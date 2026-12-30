@@ -1,12 +1,13 @@
 """Pure build/parse/apply for the consolidated .enc data bridge. No Streamlit imports."""
 
 import copy
+import dataclasses
 import math
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
 from config.scalar_registry import SCALAR_REGISTRY, joint_keys
-from engine.pdf_ledger import extract_owner, replace_owner
+from engine.pdf_ledger import _num, extract_owner, replace_owner
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.shapes import AccountSummary, EquityGrant, account_summary_from_dict
 from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
@@ -182,6 +183,35 @@ def read_bundle_grants(bundle):
     return grants
 
 
+def clean_brokerage_owner(payload: Any) -> dict[str, dict] | None:
+    """An owner's brokerage payload without non-object account records.
+
+    None when *payload* is not an object at all (treat as absent).
+    """
+    if not isinstance(payload, dict):
+        return None
+    return {k: v for k, v in payload.items() if isinstance(v, dict)}
+
+
+def _legacy_ledger_slice(incoming: Any, existing_ledger: Any, target_owner: str) -> dict[str, Any]:
+    """The legacy bundle's ledger slice; a malformed section keeps the local one."""
+    local = existing_ledger if isinstance(existing_ledger, dict) else {}
+    out: dict[str, Any] = {"koinly": {}, "brokerage": {}}
+    if not isinstance(incoming, dict):
+        incoming = {"koinly": {}, "brokerage": {}}
+    for section in ("koinly", "brokerage"):
+        payload = incoming.get(section) or {}
+        if section == "brokerage":
+            cleaned = clean_brokerage_owner(payload)
+            if cleaned is None or (payload and not cleaned):
+                cleaned = (local.get(section) or {}).get(target_owner) or {}
+            payload = cleaned
+        elif not isinstance(payload, dict):
+            payload = (local.get(section) or {}).get(target_owner) or {}
+        out[section] = payload
+    return out
+
+
 def apply_bundle(target_owner, bundle, *, existing_snapshot, existing_ledger):
     """Full-replace the target owner's slot. Returns (new_snapshot, new_ledger).
 
@@ -193,7 +223,9 @@ def apply_bundle(target_owner, bundle, *, existing_snapshot, existing_ledger):
     """
     sections = bundle.get("sections", {})
 
-    incoming_ledger_slice = sections.get("ledger", {"koinly": {}, "brokerage": {}})
+    incoming_ledger_slice = _legacy_ledger_slice(
+        sections.get("ledger"), existing_ledger, target_owner
+    )
     new_ledger = replace_owner(existing_ledger or {}, target_owner, incoming_ledger_slice)
 
     kept = [
@@ -634,6 +666,8 @@ class Records:
     accounts: tuple[AccountSummary, ...]
     ledger: dict[str, dict[str, Any]]
     account_type_overrides: dict[str, dict[str, str]]
+    # (section, owner) payloads dropped as malformed: ABSENT, never an empty replacement.
+    skipped_ledger: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -666,7 +700,7 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
             continue
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             warnings.append(f"slots.{slot}.ytd: dropped non-numeric {name!r}")
             continue
         if not math.isfinite(number):
@@ -677,6 +711,11 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
         conversions = float(raw.get("ira_conversions", 0.0))
     except (TypeError, ValueError) as exc:
         raise BundleFormatError(f"slots.{slot}.ytd.ira_conversions is not a number") from exc
+    except OverflowError:
+        conversions = math.nan
+    if not math.isfinite(conversions):
+        warnings.append(f"slots.{slot}.ytd: dropped non-finite ira_conversions")
+        conversions = 0.0
     events: list[IncomeEvent] = []
     for entry in raw.get("income_events") or []:
         try:
@@ -684,6 +723,7 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
         except TypeError:
             warnings.append(f"slots.{slot}.ytd: skipped a malformed income event")
             continue
+        event = dataclasses.replace(event, amount=_num(event.amount))
         if event.owner != slot:
             warnings.append(f"slots.{slot}.ytd: dropped an income event owned by {event.owner!r}")
             continue
@@ -695,6 +735,7 @@ def _parse_slot_ytd(raw: Any, slot: str, warnings: list[str]) -> SlotYtd | None:
         if (
             isinstance(raw_ubs, bool)
             or not isinstance(raw_ubs, (int, float))
+            or (isinstance(raw_ubs, float) and not math.isfinite(raw_ubs))
             or raw_ubs < 0
             or raw_ubs > total + 0.005
         ):
@@ -779,6 +820,7 @@ def _parse_records(raw: Any, warnings: list[str]) -> Records:
             ) from exc
     ledger = _require_dict(raw.get("ledger") or {}, "records.ledger")
     clean_ledger: dict[str, dict[str, Any]] = {"koinly": {}, "brokerage": {}}
+    skipped: set[tuple[str, str]] = set()
     for section in ("koinly", "brokerage"):
         by_owner = _require_dict(ledger.get(section) or {}, f"records.ledger.{section}")
         for owner, payload in by_owner.items():
@@ -786,6 +828,23 @@ def _parse_records(raw: Any, warnings: list[str]) -> Records:
                 raise BundleFormatError(
                     f"records.ledger.{section} has owner {owner!r}; expected one of {RECORD_OWNERS}"
                 )
+            if section == "brokerage":
+                cleaned = clean_brokerage_owner(payload)
+                if cleaned is None or (payload and not cleaned):
+                    warnings.append(
+                        f"records.ledger.{section}.{owner}: skipped a malformed payload"
+                    )
+                    skipped.add((section, owner))
+                    continue
+                if len(cleaned) != len(payload):
+                    warnings.append(
+                        f"records.ledger.{section}.{owner}: dropped malformed account records"
+                    )
+                payload = cleaned
+            elif not isinstance(payload, dict):
+                warnings.append(f"records.ledger.{section}.{owner}: skipped a malformed payload")
+                skipped.add((section, owner))
+                continue
             clean_ledger[section][owner] = payload
     overrides: dict[str, dict[str, str]] = {}
     raw_overrides = _require_dict(
@@ -799,7 +858,12 @@ def _parse_records(raw: Any, warnings: list[str]) -> Records:
             )
             continue
         overrides[account_id] = entry
-    return Records(accounts=tuple(accounts), ledger=clean_ledger, account_type_overrides=overrides)
+    return Records(
+        accounts=tuple(accounts),
+        ledger=clean_ledger,
+        account_type_overrides=overrides,
+        skipped_ledger=frozenset(skipped),
+    )
 
 
 def parse_v5(raw: Any) -> BundleV5:

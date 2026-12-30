@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, fields
-from typing import TYPE_CHECKING
+from dataclasses import asdict, fields, replace
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import requests  # type: ignore[import-untyped]
 
 from engine.brokerage_statement_pdf import BrokerageStatementRecord, aggregate_to_ytd_fields
+from engine.pdf_ledger import _num
 from engine.store import CorruptStoreError, get_store
 from engine.store.namespaces import YTD
 from models.ytd_income import (
@@ -191,20 +192,28 @@ def _sanitize_by_owner(raw: object) -> dict[str, dict[str, float]]:
             if name not in PERSON_YTD_FIELDS or isinstance(value, bool):
                 continue
             try:
-                entry[name] = float(value)
+                float(value)
+            except OverflowError:
+                entry[name] = 0.0  # oversized integer counts as 0, like pdf_ledger._num
             except (TypeError, ValueError):
                 continue
+            else:
+                entry[name] = _num(value)
         if entry:
             clean[owner] = entry
     return clean
 
 
-def _sanitize_household_bucket(raw: object) -> dict[str, float] | None:
-    """The saved household bucket, or None when absent/malformed (legacy: top-level is household)."""
+def _sanitize_household_bucket(raw: object) -> dict[str, float]:
+    """The saved household bucket; a present but non-object one is an empty bucket (0).
+
+    Only an ABSENT key takes the legacy path (top-level values are household);
+    the caller handles that before calling this.
+    """
     if not isinstance(raw, dict):
-        return None
+        return {}
     return {
-        name: float(value)
+        name: _num(value)
         for name, value in raw.items()
         if name in MANUAL_HOUSEHOLD_FIELDS
         and isinstance(value, (int, float))
@@ -234,10 +243,21 @@ def _sanitize_ubs_withholding(raw: object) -> dict[str, float]:
     if not isinstance(raw, dict):
         return {}
     return {
-        owner: float(value)
+        owner: _num(value)
         for owner, value in raw.items()
         if owner in YTD_OWNERS and isinstance(value, (int, float)) and not isinstance(value, bool)
     }
+
+
+_EventT = TypeVar("_EventT", RealizedGainEvent, IncomeEvent)
+_GAIN_AMOUNTS = ("proceeds", "cost_basis")
+_INCOME_AMOUNTS = ("amount",)
+
+
+def _clean_amounts(event: _EventT, names: tuple[str, ...]) -> _EventT:
+    """*event* with each monetary field as a finite float (bad values count as 0)."""
+    clean: dict[str, Any] = {n: _num(getattr(event, n)) for n in names}
+    return replace(event, **clean)
 
 
 def ytd_from_dict(data: dict) -> YTDSnapshot:
@@ -254,14 +274,20 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
     # below, so one new event field from a newer peer cannot lose (or crash)
     # the whole YTD section (audit-1008 F-57).
     events = [
-        RealizedGainEvent(**known_fields(RealizedGainEvent, e)) for e in data.pop("gain_events", [])
+        _clean_amounts(RealizedGainEvent(**known_fields(RealizedGainEvent, e)), _GAIN_AMOUNTS)
+        for e in data.pop("gain_events", [])
     ]
     income_events = [
-        IncomeEvent(**known_fields(IncomeEvent, e)) for e in data.pop("income_events", [])
+        _clean_amounts(IncomeEvent(**known_fields(IncomeEvent, e)), _INCOME_AMOUNTS)
+        for e in data.pop("income_events", [])
     ]
     # Issue #496: absent -> {} (legacy, unattributed; no migration on load).
     by_owner = _sanitize_by_owner(data.pop("by_owner", {}))
-    household_bucket = _sanitize_household_bucket(data.pop("household_bucket", None))
+    household_bucket = (
+        _sanitize_household_bucket(data.pop("household_bucket"))
+        if "household_bucket" in data
+        else None
+    )
     manual_marks = _sanitize_manual_marks(data.pop("manual_marks", {}))
     ubs_withholding = _sanitize_ubs_withholding(data.pop("ubs_withholding_by_owner", {}))
     if not by_owner:
@@ -318,7 +344,15 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         "ubs_withholding_by_owner",
         "household_bucket",
     }
-    data = {k: v for k, v in data.items() if k in valid_field_names}
+    # A legacy null amount counts as 0 (the field default), never a later crash.
+    data = {
+        k: (_num(v) if k.endswith("_ytd") else v)
+        for k, v in data.items()
+        if k in valid_field_names
+        and not (v is None and k.endswith("_ytd"))
+        # A null/invalid tax_year falls back to the fresh-snapshot default.
+        and not (k == "tax_year" and (type(v) is not int or v < 1900))
+    }
     return YTDSnapshot(
         **data,
         gain_events=events,

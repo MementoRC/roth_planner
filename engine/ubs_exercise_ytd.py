@@ -277,7 +277,11 @@ def correct_ubs_option_basis(
 
     ubs_period_ends: list[date] = []
     for owner_accounts in ledger.get("brokerage", {}).values():
+        if not isinstance(owner_accounts, dict):
+            continue
         for record in owner_accounts.values():
+            if not isinstance(record, dict):
+                continue
             if str(record.get("broker", "")).lower() != "ubs":
                 continue
             if record.get("account_type") != "taxable":

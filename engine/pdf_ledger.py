@@ -102,7 +102,7 @@ def _iter_koinly(ledger: PdfLedger) -> list[tuple[str, dict[str, Any]]]:
     """Every (owner, slot) Koinly pair in *ledger*, across all tax years."""
     return [
         (owner, slot)
-        for owner, entry in ledger.get("koinly", {}).items()
+        for owner, entry in _well_formed(ledger).get("koinly", {}).items()
         for slot in koinly_slots(entry).values()
     ]
 
@@ -149,6 +149,49 @@ def prune_duplicates_elsewhere(
                 ):
                     del brokerage[other][key]
     return out
+
+
+def drop_duplicate_koinly(
+    ledger: PdfLedger, imported: frozenset[str], originals: frozenset[str]
+) -> tuple[PdfLedger, list[str]]:
+    """A NEW ledger without the Koinly reports of *imported* owners that an
+    *originals* owner already holds (same report, see _same_report), plus a
+    plain-language note per report dropped.
+
+    An import writes whole owner slices, so a report the receiver already held
+    under its own owner can arrive again under the mirrored one and be summed
+    twice. The copy that was there before the import is the original; it keeps
+    its owner. Reports that differ in any identity field are all kept.
+    """
+    out = copy.deepcopy(ledger)
+    koinly = out.get("koinly", {})
+    notes: list[str] = []
+    kept = {
+        o: list(koinly_slots(koinly[o]).values())
+        for o in sorted(originals - imported)
+        if o in koinly
+    }
+    for owner in sorted(imported):
+        if owner not in koinly:
+            continue
+        slots = koinly_slots(koinly[owner])
+        remaining: dict[str, dict[str, Any]] = {}
+        for year, slot in slots.items():
+            holder = next(
+                (o for o, held in kept.items() if any(_same_report(slot, k) for k in held)), None
+            )
+            if holder is None:
+                remaining[year] = slot
+            else:
+                notes.append(
+                    f"Duplicate Koinly report ignored: the {year} report under {owner} is "
+                    f"identical to one already held under {holder}, so it is counted once."
+                )
+        if not remaining:
+            del koinly[owner]
+        elif len(remaining) < len(slots):
+            koinly[owner] = remaining
+    return out, notes
 
 
 def merge_owner_slots(owner_slice: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
@@ -374,7 +417,7 @@ def _in_year(year: int | None, tax_year: int | None) -> bool:
 def _koinly_year(slot: dict[str, Any]) -> int | None:
     try:
         return int(slot["tax_year"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -393,7 +436,7 @@ def count_rows_in_year(ledger: Any, owner: str, tax_year: int | None) -> int:
     brokerage = sum(
         1
         for rec in (ledger.get("brokerage", {}).get(owner) or {}).values()
-        if _in_year(_record_year(rec), tax_year)
+        if isinstance(rec, dict) and _in_year(_record_year(rec), tax_year)
     )
     return koinly + brokerage
 
@@ -427,7 +470,8 @@ def off_year_contributions(
                 f"Koinly report for {year} ({owner}) was not counted: "
                 f"the YTD snapshot is for {tax_year}."
             )
-    for owner, accounts in sorted(ledger.get("brokerage", {}).items() if brokerage else ()):
+    held = _well_formed(ledger).get("brokerage", {}) if brokerage else {}
+    for owner, accounts in sorted(held.items()):
         for rec in accounts.values():
             if not isinstance(rec, dict):
                 continue
@@ -504,7 +548,7 @@ def _num(value: Any) -> float:
     """*value* as a finite float; null, non-numeric and non-finite count as 0."""
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return out if math.isfinite(out) else 0.0
 
@@ -541,7 +585,7 @@ def latest_brokerage_period_end(ledger: PdfLedger, tax_year: int | None = None) 
     """
     dates = [
         iso_day(rec.get("statement_period_end"))
-        for accounts in ledger.get("brokerage", {}).values()
+        for accounts in _well_formed(ledger).get("brokerage", {}).values()
         for rec in accounts.values()
         if isinstance(rec, dict) and _in_year(_record_year(rec), tax_year)
     ]
@@ -606,8 +650,10 @@ def derive_brokerage_totals(ledger: PdfLedger, tax_year: int | None = None) -> d
         "stcg_ytd": 0.0,
         "ltcg_ytd": 0.0,
     }
-    for owner_accounts in ledger.get("brokerage", {}).values():
+    for owner_accounts in _well_formed(ledger).get("brokerage", {}).values():
         for rec_dict in owner_accounts.values():
+            if not isinstance(rec_dict, dict):
+                continue
             if not _in_year(_record_year(rec_dict), tax_year):
                 continue
             totals["interest_ytd"] += _num(rec_dict.get("interest_taxable_ytd"))
@@ -647,6 +693,36 @@ def _well_formed(ledger: Any) -> PdfLedger:
             clean[owner] = entry
         out[section] = clean
     return out
+
+
+def rederive_ordinary_dividends(ytd: YTDSnapshot, ledger: PdfLedger) -> None:
+    """Re-split the statements' taxable dividends after qualified dividends change. IN PLACE.
+
+    Per owner, ordinary = that owner's taxable dividends minus that owner's
+    qualified dividends, floored at 0 (a joint "household" row has no qualified
+    part); the household bucket is the sum of those parts, so a qualified amount
+    saved after a statement was read is never counted in both. Does nothing
+    without an attributed snapshot or statement dividends for ``ytd.tax_year``.
+    """
+    if not ytd.by_owner:
+        return
+    clean = _well_formed(ledger)
+    taxable = {
+        owner: derive_brokerage_totals({"brokerage": {owner: accounts}}, ytd.tax_year)[
+            "ordinary_dividends_ytd"
+        ]
+        for owner, accounts in clean.get("brokerage", {}).items()
+    }
+    if not any(v > 0 for v in taxable.values()):
+        return
+    ordinary = sum(
+        max(0.0, v - (ytd.owner_value(o, "qualified_dividends_ytd") if o in YTD_OWNERS else 0.0))
+        for o, v in taxable.items()
+    )
+    ytd.set_household("ordinary_dividends_ytd", ordinary)
+    ytd.settle_manual_marks(
+        as_of=latest_brokerage_period_end(clean, tax_year=ytd.tax_year), owner=HOUSEHOLD
+    )
 
 
 def statement_amounts_by_owner(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
