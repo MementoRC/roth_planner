@@ -9,6 +9,7 @@ import json
 import logging
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Any
 
 import streamlit as st
 
@@ -826,8 +827,13 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         )
         # Brokerage unchanged, but the adopted snapshot's STCG may predate the
         # UBS option-basis correction: land the corrected STCG and nothing else.
-        stcg_only = "brokerage" not in sections and _ubs_correction_possible(
-            st.session_state.get("ytd_snapshot"), result.ledger
+        # A flags-only import (every selected slot carries only ignore
+        # decisions) whose counted rows did not change re-derives nothing --
+        # not even the UBS correction -- so saved figures stay as they are.
+        stcg_only = (
+            "brokerage" not in sections
+            and not (not sections and _flags_only_import(ready))
+            and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger)
         )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
@@ -846,6 +852,14 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         return ubs_notes
     derived = _rederive_ytd_from_ledger(result.ledger, sections=sections)
     return derived if ubs_notes is None else ubs_notes + (derived or [])
+
+
+def _flags_only_import(ready: Any) -> bool:
+    """True when every selected slot of *ready*'s plan imports only ignore decisions."""
+    plan = getattr(ready, "plan", None)
+    selected = getattr(ready, "selected", None) or ()
+    slots = getattr(plan, "slots", None) or {}
+    return bool(selected) and all(getattr(slots.get(s), "flags_only", False) for s in selected)
 
 
 def _land_corrected_stcg(ledger: object) -> list[str]:

@@ -22,9 +22,8 @@ decision is visible and recoverable, lost counted income is not):
   ignored row is a new row and is active.
 - Counting a row again (set_ignored, ignored=False) only clears its flag. A
   true duplicate (an active, content-identical copy already counts) is
-  removed instead. An older period of an account-year stays but is not
-  counted: totals take the latest active statement per account-year across
-  owners (pdf_ledger.superseded_statements), and Import Statements says so.
+  removed instead. A different-period copy of the same account is counted
+  too and flagged by the double-count detector (engine.ledger_overlap).
 - A slot whose ONLY content is ignored rows imports flags only
   (apply_ignore_flags): it sets the flag and note on content-identical local
   rows and nothing else; it never adds, removes or rekeys a row.
@@ -141,10 +140,10 @@ def set_ignored(
     Making a row active only removes its three ignore keys; no other row is
     touched. The one exception is a TRUE duplicate (active_duplicate: an
     active, content-identical copy already counts), which is removed so it is
-    counted once. An older period of an account-year a newer active statement
-    also covers stays in the ledger but is not counted (see
-    pdf_ledger.superseded_statements). Raises KeyError when the row does not
-    exist. A legacy flat Koinly slot is stored as a per-year map.
+    counted once. A different-period copy of the same account is left to the
+    double-count detector (engine.ledger_overlap), as for any import. Raises
+    KeyError when the row does not exist. A legacy flat Koinly slot is stored
+    as a per-year map.
     """
     out = copy.deepcopy(ledger)
     entries = out.get(section)

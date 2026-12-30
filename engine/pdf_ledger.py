@@ -108,47 +108,14 @@ def active_records(ledger: Any) -> PdfLedger:
     the row dicts are the input's own.
     """
     out: PdfLedger = {}
-    clean = _well_formed(ledger)
-    older = {(o, k) for o, k, _, _ in superseded_statements(clean)}
-    for section, entries in clean.items():
+    for section, entries in _well_formed(ledger).items():
         kept: dict[str, Any] = {}
         for owner, entry in entries.items():
             rows = koinly_slots(entry) if section == "koinly" else entry
-            active = {
-                k: r
-                for k, r in rows.items()
-                if not is_ignored(r) and not (section == "brokerage" and (owner, k) in older)
-            }
+            active = {k: r for k, r in rows.items() if not is_ignored(r)}
             if active:
                 kept[owner] = active
         out[section] = kept
-    return out
-
-
-def superseded_statements(ledger: Any) -> list[tuple[str, str, str, int]]:
-    """Active brokerage rows a newer active statement of the same account and
-    tax year supersedes, under any owner: ``(owner, key, account, year)``.
-
-    YTD columns are cumulative, so only the LATEST active statement per
-    account-year counts; an older period never adds on top of a newer one.
-    Statements with the same period end are all kept (a possible double count
-    is flagged by engine.ledger_overlap, never silently dropped).
-    """
-    groups: dict[tuple[str, str, int], list[tuple[str, str, str]]] = {}
-    for owner, accounts in _well_formed(ledger).get("brokerage", {}).items():
-        for key, rec in accounts.items():
-            year = statement_year(rec.get("statement_period_end"))
-            if is_ignored(rec) or year is None:
-                continue
-            account = str(rec.get("account_number", key))
-            ident = (str(rec.get("broker", "")), account, year)
-            groups.setdefault(ident, []).append(
-                (owner, key, str(rec.get("statement_period_end", "")))
-            )
-    out = []
-    for (_, account, year), rows in sorted(groups.items()):
-        newest = max(period for _, _, period in rows)
-        out += [(o, k, account, year) for o, k, period in sorted(rows) if period < newest]
     return out
 
 

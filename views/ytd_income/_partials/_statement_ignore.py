@@ -13,7 +13,7 @@ from __future__ import annotations
 import streamlit as st
 
 from engine.ledger_ignore import LedgerRow, active_duplicate, ledger_rows, set_ignored
-from engine.pdf_ledger import PdfLedger, save_ledger, superseded_statements
+from engine.pdf_ledger import PdfLedger, save_ledger
 from engine.portfolio_sync.ytd import load_ytd_snapshot
 from views._format import fmt_dollars, md_dollars
 from views._store_transaction import store_transaction
@@ -107,10 +107,5 @@ def render_statement_ignore_list(ledger: PdfLedger) -> None:
             "An ignored statement stays saved but is left out of every total. "
             "Turn the switch off to count it again."
         )
-        for _, _, account, year in superseded_statements(ledger):
-            st.info(
-                f"Older statement for {account} {year} is superseded by a newer one "
-                "and not counted."
-            )
         for row in rows:
             _render_row(ledger, row)

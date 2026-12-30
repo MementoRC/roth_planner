@@ -2,26 +2,28 @@
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from streamlit.testing.v1 import AppTest
 
 import views.setup.data_bridge as data_bridge_mod
 from engine.bridge_import import LocalState
 from engine.ledger_ignore import active_duplicate, set_ignored
+from engine.ledger_overlap import possible_double_counts
 from engine.pdf_ledger import (
     derive_brokerage_totals,
     is_ignored,
-    save_ledger,
     statement_amounts_by_owner,
-    superseded_statements,
 )
 from engine.portfolio_sync.shapes import AccountSummary, PortfolioSnapshot
+from engine.ubs_activity_store import save_ubs_orders
 from models.ytd_income import YTDSnapshot
 from tests.test_bridge_mirror_import import _import
 from tests.test_ignored_statement_row import _bundle, _ledger, _rec
+from tests.test_ubs_exercise_hold_cap import BARGAIN, FEES, _order
+from tests.test_ubs_exercise_hold_cap import _record as _ubs_record
 from views.setup._partials._import_preview import slot_details_markdown
 
 
@@ -147,52 +149,50 @@ def test_an_unmatched_flags_only_import_never_touches_ytd() -> None:
     assert snap.household_value("ltcg_ytd") == 777.0
 
 
-class TestUnignoreAcrossOwnersAndPeriods:
-    """Two owners hold two periods of one account-year; YTD columns are cumulative."""
+class TestUnignoreWithADifferentPeriodCopy:
+    """Pre-existing behaviour (as before #166): two owners holding two periods of
+    one account-year are BOTH counted, and the double-count detector warns."""
 
-    def _ledger(self, *, newer_ignored: bool) -> dict:
+    @pytest.mark.parametrize("newer_ignored", [True, False])
+    def test_both_are_counted_and_the_overlap_detector_warns(self, newer_ignored) -> None:
         june = _rec("Z9000009", ltcg=1_000.0, end="2026-06-30")
         sept = _rec("Z9000009", ltcg=3_000.0, end="2026-09-30")
         if newer_ignored:
-            return _ledger(you={"J": june}, spouse={"P": {**sept, "ignored": True}})
-        return _ledger(you={"P": sept}, spouse={"J": {**june, "ignored": True}})
-
-    @pytest.mark.parametrize(
-        ("newer_ignored", "owner", "key"), [(True, "spouse", "P"), (False, "spouse", "J")]
-    )
-    def test_unignore_keeps_every_row_and_only_the_newest_counts(
-        self, newer_ignored, owner, key
-    ) -> None:
-        ledger = self._ledger(newer_ignored=newer_ignored)
-        assert active_duplicate(ledger, "brokerage", owner, key) is None
-        out = set_ignored(ledger, "brokerage", owner, key, ignored=False)
+            ledger, key = _ledger(you={"J": june}, spouse={"K": {**sept, "ignored": True}}), "K"
+        else:
+            ledger, key = _ledger(you={"P": sept}, spouse={"K": {**june, "ignored": True}}), "K"
+        assert active_duplicate(ledger, "brokerage", "spouse", key) is None
+        out = set_ignored(ledger, "brokerage", "spouse", key, ignored=False)
         assert sorted((o, k) for o, rows in out["brokerage"].items() for k in rows) == sorted(
             (o, k) for o, rows in ledger["brokerage"].items() for k in rows
         )
-        assert not any(is_ignored(r) for rows in out["brokerage"].values() for r in rows.values())
-        assert derive_brokerage_totals(out, tax_year=2026)["ltcg_ytd"] == 3_000.0
-        snap = YTDSnapshot(tax_year=2026)
-        parts = statement_amounts_by_owner(out, snap)["ltcg_ytd"]
-        assert sum(parts.values()) == 3_000.0
-        (older,) = superseded_statements(out)
-        assert older[2:] == ("Z9000009", 2026)
-
-    def test_import_statements_shows_the_superseded_notice(self) -> None:
-        save_ledger(
-            set_ignored(self._ledger(newer_ignored=True), "brokerage", "spouse", "P", ignored=False)
-        )
-        at = AppTest.from_function(_render_ignore_list, default_timeout=30)
-        at.run()
-        assert not at.exception, [e.value for e in at.exception]
-        assert any(
-            "Older statement for Z9000009 2026 is superseded by a newer one and not counted."
-            in i.value
-            for i in at.info
-        )
+        assert derive_brokerage_totals(out, tax_year=2026)["ltcg_ytd"] == 4_000.0
+        parts = statement_amounts_by_owner(out, YTDSnapshot(tax_year=2026))["ltcg_ytd"]
+        assert sum(parts.values()) == 4_000.0
+        (suspect,) = possible_double_counts(out)
+        assert (suspect.last4, suspect.tax_year) == ("0009", 2026)
 
 
-def _render_ignore_list() -> None:
-    from engine.pdf_ledger import load_ledger
-    from views.ytd_income._partials._statement_ignore import render_statement_ignore_list
-
-    render_statement_ignore_list(load_ledger())
+def test_an_unmatched_flags_only_import_skips_the_ubs_correction_too(monkeypatch) -> None:
+    monkeypatch.setattr(data_bridge_mod, "operator_slot", lambda: "you")
+    save_ubs_orders([_order()])
+    held = {"koinly": {}, "brokerage": {"you": {"U1": _ubs_record("ubs", BARGAIN - FEES)}}}
+    snap = YTDSnapshot(tax_year=2026)
+    snap.set_household("stcg_ytd", 777.0)
+    flags_only = SimpleNamespace(flags_only=True)
+    result = SimpleNamespace(ytd=None, ledger=copy.deepcopy(held))
+    ready = SimpleNamespace(
+        version="v5",
+        bundle=None,
+        local=SimpleNamespace(ledger=held),
+        plan=SimpleNamespace(slots={"spouse": flags_only}),
+        selected=frozenset({"spouse"}),
+    )
+    mock_st = MagicMock()
+    mock_st.session_state = {"ytd_snapshot": snap}
+    with (
+        patch.object(data_bridge_mod, "st", mock_st),
+        patch.object(data_bridge_mod, "save_ytd_snapshot"),
+    ):
+        assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
+    assert snap.household_value("stcg_ytd") == 777.0
