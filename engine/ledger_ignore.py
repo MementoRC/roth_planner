@@ -6,9 +6,10 @@ import and the mirror swap with no separate sync, and a row without it is
 active. Every total reads engine.pdf_ledger.active_records, so an ignored row
 stays in the ledger but is never counted.
 
-An ignored row never leaves this planner: exports drop it
-(pdf_ledger.without_ignored_rows), so a receiver's slot replacement drops its
-copy too and a reader that predates the flag cannot count it.
+Exports carry an ignored row with its flag, note and date, so a restore or a
+spouse's import keeps the decision. A bundle carrying one is stamped format 7
+(engine.bridge_bundle), which a reader that predates the flag refuses instead
+of counting the row.
 
 Rules (a dedupe never trades an ACTIVE copy for an ignored one: a lost ignore
 decision is visible and recoverable, lost counted income is not):
@@ -21,11 +22,13 @@ decision is visible and recoverable, lost counted income is not):
   ignored row is a new row and is active.
 - Counting a row again (set_ignored, ignored=False) while an active copy of it
   is held elsewhere removes the row instead, so it is counted once.
-- A bundle import (keep_local_ignores): the incoming row's flag wins (only
-  older files carry one) except that a row ignored here stays ignored when the
-  incoming row has the same content: scan metadata (capture time, parser
-  version, source, provenance) and the ignore keys are not compared, so a
-  separate scan of the same PDF is still the same row.
+- A bundle import (keep_local_ignores): the incoming row's flag wins -- it is
+  the sender's decision -- and replaces the matching local copy (slot
+  replacement, or the household merge), except that a row ignored here stays
+  ignored when the incoming row has the same content: scan metadata (capture
+  time, parser version, source, provenance) and the ignore keys are not
+  compared, and an optional key a row lacks counts as its default, so a
+  separate scan of the same PDF, or an older row, is still the same row.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from engine.brokerage_statement_pdf import statement_year
 from engine.pdf_ledger import (
     PdfLedger,
     _find_account_key,
+    _lending_interest,
     _same_report,
     _well_formed,
     ignore_fields,
@@ -46,6 +50,10 @@ from engine.pdf_ledger import (
     koinly_slots,
     without_ignore,
 )
+
+# Optional row keys older builds did not write, with the value their absence means.
+_OPTIONAL_DEFAULTS: dict[str, Any] = {"owner_key": None}
+_BROKERAGE_OPTIONAL_DEFAULTS: dict[str, Any] = {"missing_fields": [], "ending_value": None}
 
 # Keys that differ between two scans of the same PDF; never part of a row's content.
 _SCAN_METADATA_KEYS = frozenset({"captured_at", "parser_version", "source", "provenance"})
@@ -182,8 +190,20 @@ def active_duplicate(ledger: Any, section: str, owner: str, key: str) -> tuple[s
 
 
 def _content(rec: dict[str, Any]) -> dict[str, Any]:
-    """*rec* without its ignore keys and scan metadata: what a separate scan reproduces."""
-    return {k: v for k, v in without_ignore(rec).items() if k not in _SCAN_METADATA_KEYS}
+    """*rec* without its ignore keys and scan metadata: what a separate scan reproduces.
+
+    Optional keys a row written by an older build lacks are filled with their
+    default first, so an older copy compares equal to a newer one: a Koinly
+    slot's ``interest`` is the provenance's lending interest (what
+    derive_koinly_interest falls back to); the rest are empty or None.
+    """
+    if "account_number" in rec:
+        full = {**_OPTIONAL_DEFAULTS, **_BROKERAGE_OPTIONAL_DEFAULTS, **without_ignore(rec)}
+        full["missing_fields"] = list(full["missing_fields"] or [])
+    else:
+        full = {**_OPTIONAL_DEFAULTS, **without_ignore(rec)}
+        full.setdefault("interest", _lending_interest(rec.get("provenance")))
+    return {k: v for k, v in full.items() if k not in _SCAN_METADATA_KEYS}
 
 
 def _kept_ignore(local: Any, incoming: dict[str, Any]) -> dict[str, Any]:

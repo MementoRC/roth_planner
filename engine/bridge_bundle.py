@@ -12,6 +12,7 @@ from engine.pdf_ledger import (
     _num,
     _well_formed,
     extract_owner,
+    has_ignored_rows,
     replace_owner,
     without_ignored_rows,
 )
@@ -116,6 +117,8 @@ def build_bundle(
         "sections": {
             "setup_scalars": dict(setup_scalars or {}),
             "portfolio": {"accounts": accounts},
+            # Format 4 cannot signal the ignore flag to an older reader, so the
+            # legacy builder leaves ignored rows out (the v5 builder carries them).
             "ledger": extract_owner(without_ignored_rows(ledger or {}), owner),
             "ytd": ytd_to_dict(ytd) if ytd is not None else None,
             "grants": [_equity_grant_to_dict(g) for g in grants] if grants is not None else None,
@@ -284,6 +287,13 @@ BUNDLE_FORMAT_VERSION_V5 = 5
 # here: koinly_slots() accepts the flat slot.
 BUNDLE_FORMAT_VERSION_V6 = 6
 
+# v6 -> v7: the same envelope, but ledger rows may carry an ``ignored`` flag
+# (engine.ledger_ignore) that every total must skip. A build that reads only
+# 1-6 would count those rows, so a bundle carrying at least one ignored row is
+# stamped 7 and such a build refuses it ("made by a newer version of the
+# app"). A bundle with no ignored row is still stamped 6.
+BUNDLE_FORMAT_VERSION_V7 = 7
+
 SLOT_NAMES: tuple[str, ...] = ("you", "spouse")
 SLOT_PREFIX: dict[str, str] = {"you": "your_", "spouse": "spouse_"}
 RECORD_OWNERS: tuple[str, ...] = ("you", "spouse", "household")
@@ -369,7 +379,9 @@ def build_bundle_v5(
     """Assemble a v5 envelope. Pure: inputs are deep-copied, never mutated.
 
     Stamped ``format_version`` 6 (:data:`BUNDLE_FORMAT_VERSION_V6`): the
-    ledger's Koinly slots are per tax year.
+    ledger's Koinly slots are per tax year. Stamped 7
+    (:data:`BUNDLE_FORMAT_VERSION_V7`) instead when the ledger carries an
+    ignored row, which travels with its flag, note and date.
 
     ``grants`` and ``grant_strikes`` ride in ``grants_owner``'s slot -- the
     person the grants belong to, as recorded when they were imported
@@ -428,14 +440,18 @@ def build_bundle_v5(
     ]
     records = {
         "portfolio": copy.deepcopy(accounts),
-        # Ignored rows never leave this planner (pdf_ledger.without_ignored_rows).
-        "ledger": without_ignored_rows(ledger) if ledger else {"koinly": {}, "brokerage": {}},
+        # Ignored rows travel WITH their flag, note and date (engine.ledger_ignore).
+        "ledger": copy.deepcopy(ledger) if ledger else {"koinly": {}, "brokerage": {}},
         "account_type_overrides": _normalise_overrides(scalars.get("account_type_overrides")),
     }
     joint = {k: v for k, v in scalars.items() if k in _JOINT_SCALAR_KEYS}
 
     envelope: dict = {
-        "format_version": BUNDLE_FORMAT_VERSION_V6,
+        # 7 only when an ignored row is carried, so a reader that predates the
+        # flag refuses the file instead of counting the row; else 6 as before.
+        "format_version": (
+            BUNDLE_FORMAT_VERSION_V7 if has_ignored_rows(ledger) else BUNDLE_FORMAT_VERSION_V6
+        ),
         "exported_at": now,
         "exported_by": exporter,
         "slots": slots,
@@ -603,7 +619,7 @@ class BundleFormatError(ValueError):
 
 _LEGACY_VERSIONS: frozenset[int] = frozenset({1, 2, 3, BUNDLE_FORMAT_VERSION})
 _SLOT_ENVELOPE_VERSIONS: frozenset[int] = frozenset(
-    {BUNDLE_FORMAT_VERSION_V5, BUNDLE_FORMAT_VERSION_V6}
+    {BUNDLE_FORMAT_VERSION_V5, BUNDLE_FORMAT_VERSION_V6, BUNDLE_FORMAT_VERSION_V7}
 )
 _NEWEST_VERSION = max(_LEGACY_VERSIONS | _SLOT_ENVELOPE_VERSIONS)
 
@@ -612,8 +628,9 @@ def classify_bundle(raw: Any) -> Literal["v4", "v5"]:
     """Classify a decrypted payload by ``format_version`` -- never guess.
 
     1-4 are the additive legacy history (see the notes at the top of this
-    module) and all route through the v4 path; 5 and 6 are the slot envelope
-    ("v5"; 6 differs only in its per-year Koinly slots). Anything else --
+    module) and all route through the v4 path; 5, 6 and 7 are the slot envelope
+    ("v5"; 6 differs only in its per-year Koinly slots, 7 in carrying ignored
+    ledger rows). Anything else --
     missing, a string, a bool, a float, a future version -- is refused with
     the offending value named; a future version is called out as made by a
     newer version of the app. Note that an unversioned

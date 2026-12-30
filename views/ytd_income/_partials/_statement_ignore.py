@@ -15,6 +15,7 @@ import streamlit as st
 from engine.ledger_ignore import LedgerRow, active_duplicate, ledger_rows, set_ignored
 from engine.pdf_ledger import PdfLedger, apply_koinly_totals, derive_brokerage_totals, save_ledger
 from engine.portfolio_sync import save_ytd_snapshot
+from engine.portfolio_sync.ytd import load_ytd_snapshot
 from models.ytd_income import describe_kept_manual
 from views._format import fmt_dollars, md_dollars
 from views._store_transaction import store_transaction
@@ -28,11 +29,15 @@ def _widget_key(prefix: str, row: LedgerRow) -> str:
 
 
 def _rederive(ledger: PdfLedger, section: str) -> list[str]:
-    """Re-land the toggled section's totals on the session snapshot IN PLACE; return warnings.
+    """Re-land the toggled section's totals on the YTD snapshot and persist it; return warnings.
 
-    No-op without a snapshot this session (nothing to overwrite onto).
+    The session snapshot, else the saved one (so a snapshot held only on disk
+    does not keep stale totals), as the Apply path does. No-op when there is
+    neither (nothing to overwrite onto).
     """
     snap = st.session_state.get("ytd_snapshot")
+    if snap is None:
+        snap = load_ytd_snapshot()
     if snap is None:
         return []
     if section == "brokerage":

@@ -96,7 +96,7 @@ class TestIssue96BundleFormatVersion:
         totals = derive_koinly_totals(parsed.records.ledger, tax_year=2026)
         assert totals == {"stcg": 40.0, "ltcg": 4.0, "income": 2.0}
 
-    @pytest.mark.parametrize("version", [7, 12])
+    @pytest.mark.parametrize("version", [8, 12])
     def test_newer_version_refused_as_newer(self, version):
         with pytest.raises(UnsupportedBundleVersionError, match="newer version") as exc:
             classify_bundle({"format_version": version})

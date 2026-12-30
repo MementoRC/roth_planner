@@ -258,21 +258,21 @@ def _flagged_file(rec: dict) -> dict:
 
 
 class TestBundle:
-    def test_an_export_leaves_ignored_rows_out(self) -> None:
+    def test_an_export_carries_ignored_rows_with_their_flag(self) -> None:
         ledger = _ledger(you={"k": _rec(ltcg=10_000.0, ignored=True), "a": _rec("A2", ltcg=5.0)})
         koinly = {"you": {"2026": {"tax_year": 2026, "stcg": 9.0, "ignored": True}}}
         bundle = _bundle({**ledger, "koinly": koinly})
-        assert list(bundle["records"]["ledger"]["brokerage"]["you"]) == ["a"]
-        assert not bundle["records"]["ledger"]["koinly"]["you"]
-        assert is_ignored(ledger["brokerage"]["you"]["k"])  # the local cache keeps it
+        assert sorted(bundle["records"]["ledger"]["brokerage"]["you"]) == ["a", "k"]
+        assert is_ignored(bundle["records"]["ledger"]["brokerage"]["you"]["k"])
+        assert is_ignored(bundle["records"]["ledger"]["koinly"]["you"]["2026"])
 
-    def test_importing_an_export_drops_the_senders_ignored_row(self) -> None:
+    def test_importing_an_export_applies_the_senders_ignore(self) -> None:
         local = _importer_local()
         local.ledger = _ledger(spouse={"k": _rec(ltcg=10_000.0)})
         _, result = _import(
             _bundle(_ledger(you={"k": _rec(ltcg=10_000.0, ignored=True)})), local, flip=True
         )
-        assert not result.ledger["brokerage"].get("spouse")
+        assert is_ignored(result.ledger["brokerage"]["spouse"]["k"])
         assert derive_brokerage_totals(result.ledger, tax_year=2026)["ltcg_ytd"] == 0.0
 
     def test_an_older_files_flag_survives_mirror_and_import(self) -> None:

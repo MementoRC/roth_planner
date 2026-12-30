@@ -119,13 +119,22 @@ def active_records(ledger: Any) -> PdfLedger:
     return out
 
 
-def without_ignored_rows(ledger: Any) -> PdfLedger:
-    """A deep copy of *ledger* with every ignored row removed (the export form).
+def has_ignored_rows(ledger: Any) -> bool:
+    """True when any row of *ledger* (brokerage or Koinly, any owner) is ignored."""
+    for section, entries in _well_formed(ledger).items():
+        for entry in entries.values():
+            rows = koinly_slots(entry) if section == "koinly" else entry
+            if any(is_ignored(r) for r in rows.values()):
+                return True
+    return False
 
-    An export never carries an ignored row: the receiver's slot replacement
-    then drops it, and a reader that predates the flag cannot count it. The
-    local ledger keeps the row so it can be counted again. Malformed entries
-    are copied unchanged (the bundle parser judges them).
+
+def without_ignored_rows(ledger: Any) -> PdfLedger:
+    """A deep copy of *ledger* with every ignored row removed.
+
+    The legacy format-4 export uses it: that format cannot tell an older
+    reader to skip a row, so it never carries an ignored one. Malformed
+    entries are copied unchanged (the bundle parser judges them).
     """
     out: PdfLedger = copy.deepcopy(ledger) if isinstance(ledger, dict) else {}
     for section in _SECTIONS:
