@@ -302,11 +302,15 @@ def correct_ubs_option_basis(
         return corrected, [_no_statement_warning(order, tax_year) for order in orders]
 
     pool, warnings = _funding_pool(statements, owner, has_orders=bool(orders))
+    # Global bound: never cut more than the NET UBS STCG reported (in the
+    # funding scope or overall, whatever any one order was eligible for),
+    # plus the fees of fully reported sales (below).
+    limit = max(0.0, min(sum(s.remaining for s in pool), sum(s.remaining for s in statements)))
     latest_period_end = max(statement.period_end for statement in pool)
-    reduction = 0.0
+    cuts: list[list] = []  # [order, cut, full cut?], latest order first
     held: list[str] = []
     for order in sorted(orders, key=lambda o: o.execution_date, reverse=True):
-        eligible = [s for s in pool if s.period_end >= order.execution_date]
+        eligible = [s for s in pool if _can_report(s, order)]
         if not eligible:
             warnings.append(
                 f"UBS exercise order {order.reference_number} (executed "
@@ -318,14 +322,19 @@ def correct_ubs_option_basis(
             )
             continue
         cut, full = _fund_order(order, eligible)
-        reduction += cut
+        cuts.append([order, cut, full])
         if not full:
             held.append(order.reference_number)
+    # A fully reported same-day sale's true STCG is -fees, so its fees are the
+    # one amount a cut may go past what UBS reported.
+    limit += sum(_fees(entry[0]) for entry in cuts if entry[2])
+    held += _clamp(cuts, limit)
+    reduction = sum(entry[1] for entry in cuts)
     if held:
         warnings.append(
             "UBS statements report less short-term gain than this exercise's bargain "
             "element — treated as exercise-and-hold; STCG not reduced beyond what UBS "
-            "reported. Orders: " + ", ".join(sorted(held)) + "."
+            "reported. Orders: " + ", ".join(sorted(set(held))) + "."
         )
     corrected["stcg_ytd"] = corrected.get("stcg_ytd", 0.0) - reduction
     return corrected, warnings
@@ -358,6 +367,31 @@ def _funding_pool(
     ]
 
 
+def _fees(order: UbsActivityOrder) -> float:
+    return sum(lot.total_fees for lot in order.lots)
+
+
+def _can_report(statement: _UbsStatement, order: UbsActivityOrder) -> bool:
+    """A statement can only hold a sale executed on or before its period end."""
+    return statement.period_end >= order.execution_date
+
+
+def _clamp(cuts: list[list], limit: float) -> list[str]:
+    """Reduce *cuts* IN PLACE (latest order first) until they total at most
+    *limit*; return the reference numbers of the orders reduced."""
+    excess = sum(entry[1] for entry in cuts) - limit
+    reduced: list[str] = []
+    for entry in cuts:
+        if excess <= 0.0:
+            break
+        take = min(entry[1], excess)
+        if take > 0.0:
+            entry[1] -= take
+            excess -= take
+            reduced.append(entry[0].reference_number)
+    return reduced
+
+
 def _fund_order(order: UbsActivityOrder, eligible: list[_UbsStatement]) -> tuple[float, bool]:
     """Draw *order*'s funding from *eligible* IN PLACE; return (cut, full cut?).
 
@@ -365,7 +399,7 @@ def _fund_order(order: UbsActivityOrder, eligible: list[_UbsStatement]) -> tuple
     same-day-sale gain (bargain - fees) for the full cut.
     """
     bargain = order.bargain_element
-    sale_gain = bargain - sum(lot.total_fees for lot in order.lots)
+    sale_gain = bargain - _fees(order)
     # NET of the eligible accounts: one account's loss offsets another's gain.
     available = max(0.0, sum(s.remaining for s in eligible))
     full = available > 0.0 and round(available, 2) >= round(sale_gain, 2)
@@ -410,10 +444,15 @@ def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[_Ub
 def ubs_correction_possible(
     ledger: PdfLedger, orders: Sequence[UbsActivityOrder], tax_year: int
 ) -> bool:
-    """True when *tax_year* has both a stored order and a UBS taxable record,
-    i.e. correct_ubs_option_basis could change that year's STCG."""
-    return any(o.execution_date.year == tax_year for o in orders) and bool(
-        _ubs_taxable_statements(ledger, tax_year)
+    """True when some *tax_year* order has a UBS taxable statement that can
+    report it (_can_report, the engine's own eligibility rule), i.e.
+    correct_ubs_option_basis could change that year's STCG."""
+    statements = _ubs_taxable_statements(ledger, tax_year)
+    return any(
+        _can_report(statement, order)
+        for order in orders
+        if order.execution_date.year == tax_year
+        for statement in statements
     )
 
 

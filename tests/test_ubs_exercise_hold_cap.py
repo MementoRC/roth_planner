@@ -8,6 +8,7 @@ large short-term loss. All figures are synthetic.
 
 from __future__ import annotations
 
+import random
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -192,6 +193,81 @@ class TestNetFunding:
         assert any(HOLD_WARNING in w and "EARLY" in w and "LATE" not in w for w in warnings)
 
 
+class TestGlobalClamp:
+    def test_an_ineligible_ubs_loss_still_bounds_the_total_cut(self) -> None:
+        june = _make_order("JUNE", date(2026, 6, 10), bargain_element=BARGAIN, fees=FEES)
+        ledger = _ledger(10_000.0)  # U1, June 30
+        ledger["brokerage"]["you"]["U2"] = _record("ubs", -9_000.0, period_end="2026-05-31")
+        stcg, warnings = _run(ledger, [june])
+        assert stcg == pytest.approx(0.0)
+        assert any(HOLD_WARNING in w and "JUNE" in w for w in warnings)
+
+
+def _random_case(rng: random.Random) -> tuple[dict, list]:
+    owners = ["you", "spouse"]
+    brokerage: dict = {}
+    for n in range(rng.randint(0, 5)):
+        owner = rng.choice(owners)
+        broker = rng.choice(["ubs", "ubs", "schwab", "UBS"])
+        month = rng.randint(1, 12)
+        year = rng.choice([2026, 2026, 2026, 2025])
+        record = _record(
+            broker,
+            round(rng.uniform(-30_000, 60_000), 2),
+            period_end=f"{year}-{month:02d}-28",
+        )
+        record["account_type"] = rng.choice(["taxable", "taxable", "taxable", "unknown"])
+        brokerage.setdefault(owner, {})[f"A{n}"] = record
+    orders = [
+        _make_order(
+            f"R{n}",
+            date(rng.choice([2026, 2026, 2025]), rng.randint(1, 12), rng.randint(1, 28)),
+            bargain_element=round(rng.uniform(0, 40_000), 2),
+            fees=round(rng.uniform(0, 200), 2),
+        )
+        for n in range(rng.randint(0, 4))
+    ]
+    return {"koinly": {}, "brokerage": brokerage}, orders
+
+
+def _net_ubs_stcg(ledger: dict) -> float:
+    return sum(
+        rec["stcg_net_ytd"]
+        for accounts in ledger["brokerage"].values()
+        for rec in accounts.values()
+        if rec["broker"].lower() == "ubs"
+        and rec["account_type"] == "taxable"
+        and rec["statement_period_end"].startswith("2026")
+    )
+
+
+def test_property_the_cut_is_bounded_and_deterministic() -> None:
+    rng = random.Random(165)
+    for _ in range(500):
+        ledger, orders = _random_case(rng)
+        owner = rng.choice(["you", "spouse", None])
+        totals = derive_brokerage_totals(ledger, tax_year=2026)
+        first, _ = correct_ubs_option_basis(totals, ledger, orders, tax_year=2026, owner=owner)
+        again, _ = correct_ubs_option_basis(totals, ledger, orders, tax_year=2026, owner=owner)
+        assert first == again
+        cut = totals["stcg_ytd"] - first["stcg_ytd"]
+        in_year = [o for o in orders if o.execution_date.year == 2026]
+        covered = sum(o.bargain_element for o in in_year)
+        # A fully reported same-day sale's true STCG is -fees, so its fees are
+        # the only amount a cut may exceed the reported UBS STCG by.
+        bound = max(0.0, _net_ubs_stcg(ledger)) + sum(
+            lot.total_fees for o in in_year for lot in o.lots
+        )
+        assert cut >= -1e-6
+        assert cut <= covered + 1e-6
+        assert cut <= bound + 1e-6
+        # Only stcg_ytd moves, and the non-UBS part of it is never cut into.
+        assert {k: v for k, v in first.items() if k != "stcg_ytd"} == {
+            k: v for k, v in totals.items() if k != "stcg_ytd"
+        }
+        assert first["stcg_ytd"] >= totals["stcg_ytd"] - bound - 1e-6
+
+
 @pytest.fixture
 def stored_order(monkeypatch):
     monkeypatch.setattr(sync_scan_mod, "operator_slot", lambda: "you")
@@ -322,6 +398,27 @@ class TestBundleImport:
         snap = YTDSnapshot(tax_year=2026)
         snap.set_household("stcg_ytd", 777.0)
         ledger = {"koinly": {}, "brokerage": {"you": {"S1": _record("schwab", 100.0)}}}
+        result = SimpleNamespace(ytd=None, ledger=ledger)
+        ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
+        mock_st = MagicMock()
+        mock_st.session_state = {"ytd_snapshot": snap}
+        with (
+            patch.object(data_bridge_mod, "st", mock_st),
+            patch.object(data_bridge_mod, "save_ytd_snapshot"),
+        ):
+            assert data_bridge_mod._settle_ytd(result, ready) is None  # type: ignore[arg-type]
+        assert snap.household_value("stcg_ytd") == 777.0
+
+    def test_unchanged_ledger_with_only_pre_exercise_statements_keeps_imported_stcg(
+        self, stored_order
+    ) -> None:
+        snap = YTDSnapshot(tax_year=2026)
+        snap.set_household("stcg_ytd", 777.0)
+        # The stored order executed 2026-03-10; the only UBS statement ends in February.
+        ledger = {
+            "koinly": {},
+            "brokerage": {"you": {"U1": _record("ubs", 100.0, period_end="2026-02-28")}},
+        }
         result = SimpleNamespace(ytd=None, ledger=ledger)
         ready = SimpleNamespace(version="v5", bundle=None, local=SimpleNamespace(ledger=ledger))
         mock_st = MagicMock()
