@@ -1,0 +1,155 @@
+"""The UBS option-basis correction never takes more STCG than UBS reported.
+
+An exercise-and-hold (or an exercise whose sale the UBS statement does not
+report) has no phantom gain to remove. Subtracting its bargain element from
+the household STCG turned other brokers' gains, or nothing at all, into a
+large short-term loss. All figures are synthetic.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import views._shared as shared_mod
+import views.setup.data_bridge as data_bridge_mod
+import views.ytd_income._partials._sync_scan as sync_scan_mod
+from engine.pdf_ledger import derive_brokerage_totals
+from engine.ubs_activity_store import save_ubs_orders
+from engine.ubs_exercise_ytd import correct_ubs_option_basis
+from models.ytd_income import YTDSnapshot
+from tests.test_ubs_exercise_ytd import _make_order
+
+BARGAIN = 20_000.0
+FEES = 40.0
+HOLD_WARNING = "treated as exercise-and-hold"
+
+
+def _record(broker: str, stcg: float, period_end: str = "2026-06-30") -> dict:
+    return {
+        "broker": broker,
+        "account_type": "taxable",
+        "statement_period_end": period_end,
+        "stcg_net_ytd": stcg,
+    }
+
+
+def _ledger(ubs_stcg: float, *, schwab_stcg: float = 0.0, spouse_stcg: float = 0.0) -> dict:
+    you = {"U1": _record("ubs", ubs_stcg)}
+    if schwab_stcg:
+        you["S1"] = _record("schwab", schwab_stcg)
+    brokerage: dict = {"you": you}
+    if spouse_stcg:
+        brokerage["spouse"] = {"V1": _record("vanguard", spouse_stcg)}
+    return {"koinly": {}, "brokerage": brokerage}
+
+
+def _order():
+    return _make_order("REF1", date(2026, 3, 10), bargain_element=BARGAIN, fees=FEES)
+
+
+def _correct(ledger: dict) -> tuple[float, list[str]]:
+    totals = derive_brokerage_totals(ledger, tax_year=2026)
+    corrected, warnings = correct_ubs_option_basis(totals, ledger, [_order()], tax_year=2026)
+    return corrected["stcg_ytd"], warnings
+
+
+class TestCap:
+    def test_zero_ubs_stcg_with_an_exercise_stays_zero(self) -> None:
+        stcg, warnings = _correct(_ledger(0.0))
+        assert stcg == 0.0
+        assert any(HOLD_WARNING in w for w in warnings)
+
+    def test_ubs_stcg_below_the_bargain_floors_the_ubs_part_at_zero(self) -> None:
+        stcg, warnings = _correct(_ledger(5_000.0))
+        assert stcg == 0.0
+        assert any(HOLD_WARNING in w for w in warnings)
+
+    def test_same_day_sale_leaves_minus_fees(self) -> None:
+        stcg, warnings = _correct(_ledger(BARGAIN - FEES))
+        assert stcg == pytest.approx(-FEES)
+        assert warnings == []
+
+    def test_other_broker_and_other_owner_are_untouched(self) -> None:
+        stcg, _ = _correct(_ledger(0.0, schwab_stcg=3_000.0, spouse_stcg=1_500.0))
+        assert stcg == pytest.approx(4_500.0)
+
+    def test_negative_ubs_stcg_is_not_reduced_further(self) -> None:
+        stcg, _ = _correct(_ledger(-200.0, schwab_stcg=3_000.0))
+        assert stcg == pytest.approx(2_800.0)
+
+
+@pytest.fixture
+def stored_order(monkeypatch):
+    monkeypatch.setattr(sync_scan_mod, "operator_slot", lambda: "you")
+    save_ubs_orders([_order()])
+
+
+class TestSyncScanApply:
+    def test_exercise_income_is_still_recorded_without_wages(self, stored_order) -> None:
+        ledger = _ledger(0.0)
+        snap = YTDSnapshot(tax_year=2026)
+        sync_scan_mod._apply_ubs_correction(
+            derive_brokerage_totals(ledger, tax_year=2026), ledger, snap
+        )
+        assert snap.wages_ytd == 0.0
+        assert snap.nqo_exercise_ytd == pytest.approx(BARGAIN)
+        assert snap.stcg_ytd == 0.0
+
+    def test_apply_after_import_runs_the_correction(self, stored_order) -> None:
+        snap = YTDSnapshot(tax_year=2026)
+        empty: dict = {"koinly": {}, "brokerage": {}}
+        # CSV import before any UBS statement: nothing to correct yet.
+        warnings = sync_scan_mod._apply_ubs_correction(
+            derive_brokerage_totals(empty, tax_year=2026), empty, snap
+        )
+        assert any("no applied UBS taxable statement for 2026" in w for w in warnings)
+        # The statement is applied later: the stored order is corrected then.
+        ledger = _ledger(BARGAIN - FEES)
+        sync_scan_mod._apply_ubs_correction(
+            derive_brokerage_totals(ledger, tax_year=2026), ledger, snap
+        )
+        assert snap.stcg_ytd == pytest.approx(-FEES)
+
+    def test_applying_twice_does_not_subtract_twice(self, stored_order) -> None:
+        ledger = _ledger(BARGAIN - FEES, schwab_stcg=1_000.0)
+        snap = YTDSnapshot(tax_year=2026)
+        for _ in range(2):
+            sync_scan_mod._apply_ubs_correction(
+                derive_brokerage_totals(ledger, tax_year=2026), ledger, snap
+            )
+        assert snap.stcg_ytd == pytest.approx(1_000.0 - FEES)
+
+
+def _rederive(ledger: dict, snap: YTDSnapshot) -> list[str] | None:
+    mock_st = MagicMock()
+    mock_st.session_state = {"ytd_snapshot": snap}
+    with (
+        patch.object(data_bridge_mod, "st", mock_st),
+        patch.object(shared_mod, "st", mock_st),
+        patch.object(data_bridge_mod, "save_ytd_snapshot"),
+    ):
+        return data_bridge_mod._rederive_ytd_from_ledger(ledger)
+
+
+class TestBundleImport:
+    def test_bundle_import_applies_the_correction(self, stored_order) -> None:
+        snap = YTDSnapshot(tax_year=2026)
+        _rederive(_ledger(BARGAIN - FEES, schwab_stcg=1_000.0), snap)
+        assert snap.stcg_ytd == pytest.approx(1_000.0 - FEES)
+
+    def test_bundle_import_twice_does_not_subtract_twice(self, stored_order) -> None:
+        snap = YTDSnapshot(tax_year=2026)
+        ledger = _ledger(BARGAIN - FEES)
+        _rederive(ledger, snap)
+        _rederive(ledger, snap)
+        assert snap.stcg_ytd == pytest.approx(-FEES)
+
+    def test_bundle_import_with_a_hold_warns_and_keeps_zero(self, stored_order) -> None:
+        snap = YTDSnapshot(tax_year=2026)
+        warnings = _rederive(_ledger(0.0), snap)
+        assert snap.stcg_ytd == 0.0
+        assert warnings is not None
+        assert any(HOLD_WARNING in w for w in warnings)

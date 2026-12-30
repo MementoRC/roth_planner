@@ -1156,8 +1156,10 @@ def _rederive_ytd_from_ledger(
         return None
 
     kept: tuple[str, ...] = ()
+    ubs_warnings: list[str] = []
     if "brokerage" in sections:
         brokerage_totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
+        brokerage_totals, ubs_warnings = _correct_ubs_basis(brokerage_totals, ledger, snap.tax_year)
         apply_brokerage_totals(snap, brokerage_totals)
         kept = snap.settle_manual_marks(
             as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
@@ -1168,7 +1170,24 @@ def _rederive_ytd_from_ledger(
     snap.with_snapshot_date()
     st.session_state["ytd_snapshot"] = snap
     save_ytd_snapshot(snap)
-    return describe_kept_manual(snap, kept)
+    return ubs_warnings + describe_kept_manual(snap, kept)
+
+
+def _correct_ubs_basis(
+    totals: dict[str, float], ledger: object, tax_year: int
+) -> tuple[dict[str, float], list[str]]:
+    """*totals* with the UBS option-basis correction applied from the stored
+    exercise orders, as every YTD-page apply does, so an import landing
+    brokerage totals neither restores nor doubles the correction. An unreadable
+    order store leaves *totals* uncorrected and says so."""
+    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+    from engine.ubs_exercise_ytd import correct_ubs_option_basis
+
+    try:
+        orders = load_ubs_orders()
+    except UbsActivityStoreError as exc:
+        return totals, [f"UBS exercise data could not be loaded, STCG not corrected: {exc}"]
+    return correct_ubs_option_basis(totals, ledger, orders, tax_year=tax_year)  # type: ignore[arg-type]
 
 
 def _handle_personal_exports() -> None:

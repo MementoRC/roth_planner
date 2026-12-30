@@ -31,7 +31,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date
 
-from engine.pdf_ledger import PdfLedger
+from engine.pdf_ledger import PdfLedger, _num
 from engine.ubs_activity_csv import (
     UbsActivityOrder,
     federal_withholding,
@@ -269,13 +269,66 @@ def correct_ubs_option_basis(
     a statement's YTD STCG can only contain exercises from its own year.
     Orders from other years are skipped silently here --
     apply_ubs_exercise_income already names them.
+
+    Cap (exercise-and-hold)
+    -----------------------
+    The correction only removes gain UBS actually reported. When the covering
+    UBS records' own STCG is at least the covered orders' bargain element
+    minus their fees (the same-day-sale reconciliation above, within $0.01),
+    the full bargain element is subtracted. Otherwise the statements do not
+    report the sale (an exercise-and-hold, or a sale UBS reports elsewhere):
+    the reduction is capped at UBS's own STCG floored at 0, so neither the
+    UBS part nor any other broker's or owner's STCG goes below what it
+    reported, and a warning says so. Every accepted order is a same-day sale
+    (engine.ubs_activity_csv refuses other types), so the cap, not the
+    transaction type, is what tells a held exercise apart.
     """
     corrected = dict(totals)
-    warnings: list[str] = []
     if tax_year is not None:
         orders = [order for order in orders if order.execution_date.year == tax_year]
 
-    ubs_period_ends: list[date] = []
+    ubs_period_ends, ubs_stcg = _ubs_taxable_statements(ledger, tax_year)
+    if not ubs_period_ends:
+        return corrected, [_no_statement_warning(order, tax_year) for order in orders]
+
+    latest_period_end = max(ubs_period_ends)
+    warnings: list[str] = []
+    covered: list[UbsActivityOrder] = []
+    for order in orders:
+        if order.execution_date <= latest_period_end:
+            covered.append(order)
+        else:
+            warnings.append(
+                f"UBS exercise order {order.reference_number} (executed "
+                f"{order.execution_date.isoformat()}) not covered: the latest UBS "
+                f"taxable statement period end in the ledger is "
+                f"{latest_period_end.isoformat()}, before this order's execution "
+                "date, so its bargain element was NOT subtracted from stcg_ytd "
+                "(the statement could not have reported it yet)."
+            )
+
+    covered_bargain = sum(order.bargain_element for order in covered)
+    covered_fees = sum(lot.total_fees for order in covered for lot in order.lots)
+    reduction = covered_bargain
+    if covered and ubs_stcg < covered_bargain - covered_fees - _CENT:
+        reduction = max(0.0, ubs_stcg)
+        warnings.append(
+            "UBS statements report less short-term gain than this exercise's bargain "
+            "element — treated as exercise-and-hold; STCG not reduced beyond what UBS "
+            "reported. Orders: " + ", ".join(order.reference_number for order in covered) + "."
+        )
+    corrected["stcg_ytd"] = corrected.get("stcg_ytd", 0.0) - reduction
+    return corrected, warnings
+
+
+_CENT = 0.01
+
+
+def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> tuple[list[date], float]:
+    """Period ends and summed reported STCG of the ledger's UBS taxable records
+    (in *tax_year* when given). Broker matched case-insensitively."""
+    period_ends: list[date] = []
+    stcg = 0.0
     for owner_accounts in ledger.get("brokerage", {}).values():
         if not isinstance(owner_accounts, dict):
             continue
@@ -292,33 +345,18 @@ def correct_ubs_option_basis(
             period_end = date.fromisoformat(str(period_end_raw))
             if tax_year is not None and period_end.year != tax_year:
                 continue
-            ubs_period_ends.append(period_end)
+            period_ends.append(period_end)
+            stcg += _num(record.get("stcg_net_ytd"))
+    return period_ends, stcg
 
-    if not ubs_period_ends:
-        for order in orders:
-            warnings.append(
-                f"UBS exercise order {order.reference_number} (executed "
-                f"{order.execution_date.isoformat()}) not covered: no UBS taxable "
-                "brokerage statement found in the ledger, so its bargain element "
-                "could not be confirmed as included in any statement's reported "
-                "STCG -- stcg_ytd was NOT corrected for this order."
-            )
-        return corrected, warnings
 
-    latest_period_end = max(ubs_period_ends)
-    covered_bargain_total = 0.0
-    for order in orders:
-        if order.execution_date <= latest_period_end:
-            covered_bargain_total += order.bargain_element
-        else:
-            warnings.append(
-                f"UBS exercise order {order.reference_number} (executed "
-                f"{order.execution_date.isoformat()}) not covered: the latest UBS "
-                f"taxable statement period end in the ledger is "
-                f"{latest_period_end.isoformat()}, before this order's execution "
-                "date, so its bargain element was NOT subtracted from stcg_ytd "
-                "(the statement could not have reported it yet)."
-            )
-
-    corrected["stcg_ytd"] = corrected.get("stcg_ytd", 0.0) - covered_bargain_total
-    return corrected, warnings
+def _no_statement_warning(order: UbsActivityOrder, tax_year: int | None) -> str:
+    year = tax_year if tax_year is not None else order.execution_date.year
+    return (
+        f"UBS exercise order {order.reference_number} (executed "
+        f"{order.execution_date.isoformat()}): no applied UBS taxable statement for "
+        f"{year} in the saved ledger yet. If you have one, mark the account taxable "
+        "and click Apply to YTD snapshot; the correction then runs automatically. "
+        "Until then STCG is not reduced for this order (only matters if your UBS "
+        "statement reports this sale)."
+    )
