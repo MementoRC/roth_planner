@@ -94,17 +94,29 @@ def _shown_now(key: str, ytd: YTDSnapshot) -> float:
     return shown(split_manual_key(key)[1], ytd.manual_value(key))
 
 
+def _precise_now(key: str, ytd: YTDSnapshot, shown_now: float) -> float:
+    """The saved value of *key* to the cent (what the form shows when not finite)."""
+    value = ytd.manual_value(key)
+    return round(value, 2) if math.isfinite(value) else shown_now
+
+
 def put_draft(
     drafts: Mapping[str, Any] | None,
     key: str,
     value: float,
     ytd: YTDSnapshot,
-) -> dict[str, dict[str, float]]:
-    """A copy of *drafts* with *key* set to *value*; the base is kept from the first edit."""
+    *,
+    precise: bool = False,
+) -> dict[str, Any]:
+    """A copy of *drafts* with *key* set to *value*; the base is kept from the first edit.
+
+    *precise* marks a cent-precise value (a statement prefill) that
+    reconcile_drafts compares to the cent rather than as the box shows it.
+    """
     out = {k: dict(v) for k, v in (drafts or {}).items() if isinstance(v, Mapping)}
     existing = _entry(out.get(key))
     base = existing[1] if existing else _shown_now(key, ytd)
-    out[key] = {"value": float(value), "base": base}
+    out[key] = {"value": float(value), "base": base, **({"precise": True} if precise else {})}
     return out
 
 
@@ -128,10 +140,14 @@ def reconcile_drafts(
             continue
         value, base = entry
         now = _shown_now(key, current)
+        # A statement prefill is compared to the cent: a whole-dollar box can show
+        # it as "unchanged" while it differs from the saved value by cents.
+        precise = isinstance(raw, Mapping) and raw.get("precise") is True
+        saved = _precise_now(key, current, now) if precise else now
         if abs(now - base) >= _SAME:
             stale.append(key)
-        elif abs(value - now) >= _SAME:
-            live[key] = {"value": value, "base": base}
+        elif abs(value - saved) >= _SAME:
+            live[key] = {"value": value, "base": base, **({"precise": True} if precise else {})}
     return live, stale
 
 

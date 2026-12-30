@@ -66,7 +66,6 @@ from engine.upload_merge import (
 from models.ytd_income import (
     MANUAL_HOUSEHOLD_FIELDS,
     PERSON_YTD_FIELDS,
-    STATEMENT_OVERRIDE_FIELDS,
     YTDSnapshot,
     iso_day,
     manual_key,
@@ -267,12 +266,7 @@ def _applies_ytd(bundle: BundleV5, slot: str, local_ytd: YTDSnapshot | None = No
         return False
     if slot == bundle.exported_by:
         return True
-    return bool(
-        payload.values
-        or payload.income_events
-        or payload.ira_conversions
-        or payload.statement_overrides
-    )
+    return bool(payload.values or payload.income_events or payload.ira_conversions)
 
 
 def _ledger_rows(bundle: BundleV5, slot: str) -> int:
@@ -377,7 +371,8 @@ def _slot_ytd_after(
         if abs(mark.value - out.owner_value(slot, name)) >= 0.005 or mark.as_of > cutoff:
             continue
         out.manual_marks[key] = mark
-    out = _slot_overrides_after(out, slot, payload, kept, as_of)
+    # Statement overrides are local only: this planner's stay as they are and
+    # are re-settled against the new ledger by the view after the import.
     old_events = [e for e in out.income_events if e.owner == slot]
     kept_events = [e for e in out.income_events if e.owner != slot]
     new_events = [copy.deepcopy(e) for e in payload.income_events]
@@ -387,39 +382,6 @@ def _slot_ytd_after(
     out.income_events = kept_events + new_events
     out.ira_distributions_ytd = max(0.0, out.ira_distributions_ytd - old_dist + new_dist)
     return out
-
-
-def _slot_overrides_after(
-    out: YTDSnapshot, slot: str, payload: Any, kept: set[str], cutoff: str | None
-) -> YTDSnapshot:
-    """*out* with *slot*'s statement overrides merged with the bundle's, per field.
-
-    The NEWER override by as-of wins: a local one whose hand entry was kept, or
-    one dated after the slot's capture (*cutoff*) when the file has none for
-    the field, survives; a file override beats an older local one (same day:
-    the file). A bundle with no ``statement_overrides`` key (an older build)
-    also keeps a local override where it did not carry the value. Other
-    owners' overrides stay.
-    """
-    incoming = getattr(payload, "statement_overrides", None) or {}
-    old_build = getattr(payload, "statement_overrides", None) is None
-    current = out.statement_overrides
-    merged = {k: v for k, v in current.items() if not k.startswith(f"{slot}.")}
-    for name in STATEMENT_OVERRIDE_FIELDS:
-        key = f"{slot}.{name}"
-        local, sent = current.get(key), incoming.get(name)
-        if local is not None and (
-            key in kept
-            or (sent is not None and local.as_of > sent.as_of)
-            or (sent is None and old_build and name not in payload.values)
-            or (sent is None and cutoff is not None and local.as_of > cutoff)
-        ):
-            merged[key] = local
-        elif sent is not None:
-            merged[key] = sent
-    if merged == current:
-        return out
-    return replace(out, statement_overrides=merged)
 
 
 def _ytd_fields(ytd: YTDSnapshot | None, slot: str) -> dict[str, float]:

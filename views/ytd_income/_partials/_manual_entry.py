@@ -9,6 +9,7 @@ from engine.data_bridge_browser import is_pyodide
 from engine.pdf_ledger import (
     check_statement_takebacks,
     load_ledger,
+    owner_statement_amounts,
     rederive_ordinary_dividends,
     settle_statement_overrides,
     statement_amounts_by_owner,
@@ -183,10 +184,10 @@ def _update_from_statements(owner: str) -> None:
     ytd = _saved_snapshot()
     if not ytd.by_owner:
         return  # the render attributes the snapshot first; nothing to pre-fill yet
-    prefill = prefill_from_statements(ytd, statement_amounts_by_owner(load_ledger(), ytd), owner)
+    prefill = prefill_from_statements(ytd, _form_amounts(load_ledger(), ytd), owner)
     drafts = st.session_state.get(DRAFT_KEY)
     for key, value in prefill.items():
-        drafts = put_draft(drafts, key, value, ytd)
+        drafts = put_draft(drafts, key, value, ytd, precise=True)
     st.session_state[DRAFT_KEY] = drafts or {}
     st.session_state[TAKEOVER_KEY] = sorted(_takeovers() | set(prefill))
 
@@ -217,6 +218,16 @@ def _revert(key: str) -> None:
     drafts.pop(key, None)
     st.session_state[DRAFT_KEY] = drafts
     st.session_state[TAKEOVER_KEY] = sorted(_takeovers() - {key})
+
+
+def _form_amounts(ledger: dict, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
+    """Each person's statement amount per field (engine.pdf_ledger.statement_amount,
+    the one source for display, pre-fill and override) plus the joint rows."""
+    amounts = owner_statement_amounts(ledger, ytd)
+    for field_name, parts in statement_amounts_by_owner(ledger, ytd).items():
+        if parts.get(HOUSEHOLD):
+            amounts.setdefault(field_name, {})[HOUSEHOLD] = parts[HOUSEHOLD]
+    return amounts
 
 
 def _rendered_keys(owner: str) -> list[str]:
@@ -543,7 +554,7 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     # A statement newer than an override takes the field back (notice shown once).
     # Only a take-back here: the bucket was not re-derived, so shares stay.
     retaken = check_statement_takebacks(ytd, ledger) if ytd.statement_overrides else []
-    amounts = statement_amounts_by_owner(ledger, ytd)
+    amounts = _form_amounts(ledger, ytd)
     drafts, stale = reconcile_drafts(st.session_state.get(DRAFT_KEY), ytd)
     drafts = {k: v for k, v in drafts.items() if split_manual_key(k)[0] != HOUSEHOLD}
     st.session_state[DRAFT_KEY] = drafts

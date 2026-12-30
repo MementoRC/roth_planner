@@ -832,26 +832,32 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # a permanent no-op in the browser.
         st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
     if not sections:
-        # Nothing re-derived, but the bucket is in step with the (unchanged)
-        # ledger: the imported overrides' shares still need setting from it.
-        return _settle_imported_overrides(result.ledger)
+        # No ledger section changed, but imported qualified dividends move the
+        # per-owner ordinary split, and this planner's overrides re-settle.
+        return _resettle_unchanged_ledger(result.ledger)
     return _rederive_ytd_from_ledger(result.ledger, sections=sections)
 
 
-def _settle_imported_overrides(ledger: object) -> list[str] | None:
-    """Refresh statement-override shares after an import that re-derived nothing.
-
-    The sender's shares are its own bucket's; here they become this planner's.
-    Returns the take-back notices, or None when there was nothing to settle.
+def _resettle_unchanged_ledger(ledger: object) -> list[str] | None:
+    """After an import that changed no ledger section: re-split ordinary
+    dividends (the imported qualified amounts may differ) and re-settle this
+    planner's statement overrides. Returns the notices, or None when nothing
+    changed.
     """
-    from engine.pdf_ledger import settle_statement_overrides
+    from engine.pdf_ledger import rederive_ordinary_dividends, settle_statement_overrides
+    from models.ytd_income import describe_kept_manual
 
     snap = st.session_state.get("ytd_snapshot")
-    if snap is None or not snap.statement_overrides:
+    if snap is None:
         return None
+    before = (snap.household_value("ordinary_dividends_ytd"), dict(snap.statement_overrides))
+    kept = rederive_ordinary_dividends(snap, ledger)  # type: ignore[arg-type]
     notices = settle_statement_overrides(snap, ledger)  # type: ignore[arg-type]
+    after = (snap.household_value("ordinary_dividends_ytd"), dict(snap.statement_overrides))
+    if before == after and not kept and not notices:
+        return None
     save_ytd_snapshot(snap)
-    return notices or None
+    return describe_kept_manual(snap, kept) + notices
 
 
 def slots_with_replaced_accounts(plan: ImportPlan, selected: frozenset[str]) -> list[str]:
@@ -1179,21 +1185,22 @@ def _rederive_ytd_from_ledger(
     if "brokerage" in sections:
         brokerage_totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
         apply_brokerage_totals(snap, brokerage_totals)
-        # The per-owner ordinary-dividend split statement overrides also use.
-        kept = rederive_ordinary_dividends(snap, ledger)  # type: ignore[arg-type]
-        kept += snap.settle_manual_marks(
+        kept = snap.settle_manual_marks(
             as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
             owner=HOUSEHOLD,
         )
     if "koinly" in sections:
         kept += apply_koinly_totals(snap, ledger)  # type: ignore[arg-type]
-    # Statement overrides (incl. ones that came in the bundle): refresh the
-    # dropped shares; a newer statement takes its field back.
+    # The per-owner ordinary-dividend split (the one statement overrides use),
+    # also when only qualified dividends came in.
+    kept += rederive_ordinary_dividends(snap, ledger)  # type: ignore[arg-type]
+    # This planner's statement overrides (local only): refresh the dropped
+    # shares from the new ledger; a newer statement takes its field back.
     retaken = settle_statement_overrides(snap, ledger)  # type: ignore[arg-type]
     snap.with_snapshot_date()
     st.session_state["ytd_snapshot"] = snap
     save_ytd_snapshot(snap)
-    return describe_kept_manual(snap, kept) + retaken
+    return describe_kept_manual(snap, dict.fromkeys(kept)) + retaken
 
 
 def _handle_personal_exports() -> None:

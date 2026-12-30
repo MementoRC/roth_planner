@@ -835,7 +835,7 @@ def take_over_statement_fields(
     the current value); a take-back or revert restores it. A field already
     overridden keeps its original prior hand figure and share.
     """
-    amounts = statement_amounts_by_owner(ledger, ytd)
+    raw = statement_amounts_by_owner(ledger, ytd)
     prior = prior_hand or {}
     for field_name in fields:
         seen = _owner_statement_date(ledger, owner, field_name, ytd.tax_year)
@@ -850,35 +850,60 @@ def take_over_statement_fields(
             owner,
             field_name,
             as_of=day,
-            share=_bucket_share(ytd, ledger, amounts, owner, field_name),
+            share=statement_amount(ledger, ytd, owner, field_name, raw),
             prior_hand=prior.get(field_name, ytd.owner_value(owner, field_name)),
         )
 
 
-def _bucket_share(
-    ytd: YTDSnapshot,
+def statement_amount(
     ledger: PdfLedger,
-    amounts: dict[str, dict[str, float]],
+    ytd: YTDSnapshot,
     owner: str,
     field_name: str,
+    raw: dict[str, dict[str, float]] | None = None,
 ) -> float:
-    """*owner*'s OWN contribution to the household bucket for *field_name*.
+    """THE statement amount of *owner* for *field_name*: what the form shows
+    ("From statements"), what "Update from statements" pre-fills and what an
+    override drops. One definition, so the three can never disagree.
 
-    That is the owner's ledger amount: every ledger write re-derives the
-    bucket from the same ledger. Whatever the bucket holds beyond the ledger
-    rows is joint and never charged to an overrider -- with one exception:
-    the UBS phantom-STCG correction (engine.ubs_exercise_ytd) lowers
-    ``stcg_ytd`` for UBS accounts, so the STCG gap belongs to the owner of the
-    UBS accounts when exactly one person holds them. Never-negative fields are
-    clamped to [0, bucket].
+    It is the owner's OWN contribution to the household bucket: their ledger
+    rows (ordinary dividends: their taxable minus their qualified, floored at
+    0 -- the split rederive_ordinary_dividends lands). Everything else in the
+    bucket is JOINT and never dropped: "household" ledger rows, any
+    bucket-vs-ledger gap, and the UBS phantom-STCG correction -- except that
+    the correction (the STCG gap) belongs to the UBS account holder when
+    exactly one person holds UBS accounts. Never-negative fields are clamped
+    to [0, bucket]. *raw* is statement_amounts_by_owner(ledger, ytd), when the
+    caller already has it.
     """
-    share = amounts.get(field_name, {}).get(owner, 0.0)
+    parts = (raw if raw is not None else statement_amounts_by_owner(ledger, ytd)).get(
+        field_name, {}
+    )
+    amount = parts.get(owner, 0.0)
     bucket = ytd.household_value(field_name)
     if field_name == "stcg_ytd" and _ubs_owners(ledger, ytd.tax_year) == {owner}:
-        share += bucket - sum(amounts.get(field_name, {}).values())
+        amount += bucket - sum(parts.values())
     if field_name not in SIGNED_STATEMENT_FIELDS:
-        share = min(max(share, 0.0), max(bucket, 0.0))
-    return round(share, 2)
+        amount = min(max(amount, 0.0), max(bucket, 0.0))
+    return round(amount, 2)
+
+
+def owner_statement_amounts(ledger: PdfLedger, ytd: YTDSnapshot) -> dict[str, dict[str, float]]:
+    """``{field: {"you": x, "spouse": y}}`` of :func:`statement_amount`, zeros omitted.
+
+    The manual-entry form's single source for the statement amounts it shows,
+    pre-fills and overrides.
+    """
+    raw = statement_amounts_by_owner(ledger, ytd)
+    out: dict[str, dict[str, float]] = {}
+    for field_name in STATEMENT_YTD_FIELDS:
+        parts = {
+            owner: statement_amount(ledger, ytd, owner, field_name, raw) for owner in YTD_OWNERS
+        }
+        parts = {o: v for o, v in parts.items() if abs(v) >= 0.005}
+        if parts:
+            out[field_name] = parts
+    return out
 
 
 def _ubs_owners(ledger: PdfLedger, tax_year: int) -> set[str]:
@@ -935,13 +960,13 @@ def settle_statement_overrides(
     if not ytd.statement_overrides:
         return []
     notices = check_statement_takebacks(ytd, ledger)
-    amounts = statement_amounts_by_owner(ledger, ytd)
+    raw = statement_amounts_by_owner(ledger, ytd)
     wanted = set(fields) if fields is not None else None
     for key, override in sorted(ytd.statement_overrides.items()):
         owner, field_name = split_override_key(key)
         if wanted is not None and field_name not in wanted:
             continue
-        share = _bucket_share(ytd, ledger, amounts, owner, field_name)
+        share = statement_amount(ledger, ytd, owner, field_name, raw)
         if abs(share - override.statement_share) >= 0.005:
             ytd.set_statement_override(owner, field_name, as_of=override.as_of, share=share)
     return notices
