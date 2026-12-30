@@ -47,6 +47,7 @@ from engine.brokerage_statement_pdf import statement_year
 from engine.pdf_ledger import (
     PdfLedger,
     _find_account_key,
+    _koinly_year,
     _lending_interest,
     _same_report,
     _well_formed,
@@ -83,6 +84,8 @@ class LedgerRow:
     figures: tuple[tuple[str, float], ...]
     ignored: bool
     note: str
+    # Tax year the row's figures belong to (statement period / report year), None if unreadable.
+    year: int | None = None
 
 
 def _figure(rec: dict[str, Any], name: str) -> float:
@@ -97,13 +100,16 @@ def _row(section: str, owner: str, key: str, rec: dict[str, Any]) -> LedgerRow:
     if section == "koinly":
         label = f"Koinly report {rec.get('tax_year', key)} ({owner})"
         names = _KOINLY_FIGURES
+        year = _koinly_year(rec)
     else:
         label = (
             f"{str(rec.get('broker', '')).title()} account {rec.get('account_number', key)}, "
             f"statement ending {rec.get('statement_period_end', '?')} ({owner})"
         )
         names = _BROKERAGE_FIGURES
+        year = statement_year(rec.get("statement_period_end"))
     return LedgerRow(
+        year=year,
         section=section,
         owner=owner,
         key=key,

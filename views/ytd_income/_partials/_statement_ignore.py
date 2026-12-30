@@ -27,7 +27,7 @@ def _widget_key(prefix: str, row: LedgerRow) -> str:
     return f"{prefix}_{row.section}_{row.owner}_{row.key}"
 
 
-def _rederive(ledger: PdfLedger, section: str) -> list[str]:
+def _rederive(ledger: PdfLedger, section: str, year: int | None) -> list[str]:
     """Re-land the toggled section's totals on the YTD snapshot and persist it; return warnings.
 
     The session snapshot, else the saved one (so a snapshot held only on disk
@@ -39,11 +39,17 @@ def _rederive(ledger: PdfLedger, section: str) -> list[str]:
     left exactly as they are (re-running the exercise apply would zero an
     imported withholding when the local store holds only prior-year orders).
     """
-    if st.session_state.get("ytd_snapshot") is None:
-        saved = load_ytd_snapshot()
-        if saved is None:
+    snap = st.session_state.get("ytd_snapshot")
+    if snap is None:
+        snap = load_ytd_snapshot()
+        if snap is None:
             return []
-        st.session_state["ytd_snapshot"] = saved
+    if year is not None and year != snap.tax_year:
+        # A row of another tax year is not in this snapshot's totals: leave the
+        # current-year figures untouched (a re-derive would replace them with
+        # this year's ledger rows, possibly none).
+        return []
+    st.session_state["ytd_snapshot"] = snap
     return _rederive_ytd_from_ledger(ledger, sections=(section,)) or []
 
 
@@ -53,7 +59,7 @@ def _apply(ledger: PdfLedger, row: LedgerRow, ignored: bool, note: str) -> None:
     # One transaction (spec §2): the ledger and the YTD snapshot together or not at all.
     with store_transaction(st.session_state, "ytd_snapshot"):
         save_ledger(updated)
-        warnings = _rederive(updated, row.section)
+        warnings = _rederive(updated, row.section, row.year)
     if ignored:
         done = "now ignored in totals"
     elif duplicate is not None:
