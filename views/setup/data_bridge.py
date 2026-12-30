@@ -818,12 +818,15 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         # re-derive only a ledger section whose COUNTED rows the import
         # changed (an ignore flag or note on an already-ignored row, or a
         # flags-only import that matched nothing, changes no total).
-        from engine.pdf_ledger import active_records
+        # Only the snapshot's tax year counts: a prior-year row's change must
+        # not re-derive (and so zero) this year's figures.
+        from engine.pdf_ledger import needs_rederive
 
-        imported_active = active_records(result.ledger)
-        local_active = active_records(ready.local.ledger)
+        snap_year = getattr(st.session_state.get("ytd_snapshot"), "tax_year", None)
         sections = tuple(
-            name for name in sections if imported_active.get(name, {}) != local_active.get(name, {})
+            name
+            for name in sections
+            if needs_rederive(ready.local.ledger, result.ledger, name, snap_year)
         )
         # Brokerage unchanged, but the adopted snapshot's STCG may predate the
         # UBS option-basis correction: land the corrected STCG and nothing else.

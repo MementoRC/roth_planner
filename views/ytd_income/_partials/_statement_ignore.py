@@ -14,7 +14,7 @@ import streamlit as st
 
 from engine.ledger_ignore import LedgerRow, active_duplicate, ledger_rows, set_ignored
 from engine.ledger_overlap import possible_double_counts
-from engine.pdf_ledger import PdfLedger, save_ledger
+from engine.pdf_ledger import PdfLedger, needs_rederive, save_ledger
 from engine.portfolio_sync.ytd import load_ytd_snapshot
 from views._format import fmt_dollars, md_dollars
 from views._store_transaction import store_transaction
@@ -27,7 +27,7 @@ def _widget_key(prefix: str, row: LedgerRow) -> str:
     return f"{prefix}_{row.section}_{row.owner}_{row.key}"
 
 
-def _rederive(ledger: PdfLedger, section: str, year: int | None) -> list[str]:
+def _rederive(before: PdfLedger, ledger: PdfLedger, section: str) -> list[str]:
     """Re-land the toggled section's totals on the YTD snapshot and persist it; return warnings.
 
     The session snapshot, else the saved one (so a snapshot held only on disk
@@ -44,10 +44,9 @@ def _rederive(ledger: PdfLedger, section: str, year: int | None) -> list[str]:
         snap = load_ytd_snapshot()
         if snap is None:
             return []
-    if year is not None and year != snap.tax_year:
-        # A row of another tax year is not in this snapshot's totals: leave the
-        # current-year figures untouched (a re-derive would replace them with
-        # this year's ledger rows, possibly none).
+    if not needs_rederive(before, ledger, section, snap.tax_year):
+        # The counted rows of the snapshot's year did not change (e.g. a
+        # prior-year row): leave the current-year figures untouched.
         return []
     st.session_state["ytd_snapshot"] = snap
     return _rederive_ytd_from_ledger(ledger, sections=(section,)) or []
@@ -59,7 +58,7 @@ def _apply(ledger: PdfLedger, row: LedgerRow, ignored: bool, note: str) -> None:
     # One transaction (spec §2): the ledger and the YTD snapshot together or not at all.
     with store_transaction(st.session_state, "ytd_snapshot"):
         save_ledger(updated)
-        warnings = _rederive(updated, row.section, row.year)
+        warnings = _rederive(ledger, updated, row.section)
     if ignored:
         done = "now ignored in totals"
     elif duplicate is not None:

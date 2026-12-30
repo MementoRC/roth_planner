@@ -119,6 +119,26 @@ def active_records(ledger: Any) -> PdfLedger:
     return out
 
 
+def _counted_rows(ledger: Any, section: str, tax_year: int | None) -> dict[str, dict[str, Any]]:
+    """The ACTIVE rows of *section* that count toward *tax_year*, per owner."""
+    year_of = _koinly_year if section == "koinly" else _record_year
+    return {
+        owner: counted
+        for owner, rows in active_records(ledger).get(section, {}).items()
+        if (counted := {k: r for k, r in rows.items() if _in_year(year_of(r), tax_year)})
+    }
+
+
+def needs_rederive(before: Any, after: Any, section: str, tax_year: int | None) -> bool:
+    """True when the ACTIVE *section* rows counting toward *tax_year* differ.
+
+    The one gate every path that re-derives YTD from the ledger (a toggle, a
+    bundle import) uses: a change to another year's rows, or to ignored rows,
+    changes no total for *tax_year*, so that year's saved figures are kept.
+    """
+    return _counted_rows(before, section, tax_year) != _counted_rows(after, section, tax_year)
+
+
 def has_ignored_rows(ledger: Any) -> bool:
     """True when any row of *ledger* (brokerage or Koinly, any owner) is ignored."""
     for section, entries in _well_formed(ledger).items():
