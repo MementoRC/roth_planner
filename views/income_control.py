@@ -19,6 +19,7 @@ from engine.income_control import (
     build_income_control,
 )
 from engine.room_lines import LINE_KEYS, HarvestSizing
+from engine.roth_contribution import PersonRothContribution, RothContributionYear
 from models.household import Household
 from views._exercised import exercised_this_year, show_exercise_warnings
 from views._format import DOLLAR_TICKFORMAT, DOLLAR_TICKFORMATSTOPS, fmt_dollars, md_dollars
@@ -173,6 +174,37 @@ def harvest_notes(row: IncomeControlYear) -> list[str]:
     return notes
 
 
+ROTH_COLUMN = "Roth contribution"
+ROTH_CAPTION = (
+    "Roth conversions have no income limit. A backdoor Roth is affected by the pro-rata "
+    "rule when pre-tax IRA balances exist; see Roth Eligibility."
+)
+_PERSON_NAMES = {"you": "You", "spouse": "Spouse"}
+
+
+def roth_person_text(person: PersonRothContribution) -> str:
+    """One person's direct Roth allowance, with the reason when it is $0."""
+    name = _PERSON_NAMES[person.person]
+    if person.allowed > 0:
+        return f"{name} {fmt_dollars(person.allowed)}"
+    return f"{name} $0 ({person.reason})"
+
+
+def roth_room_text(roth: RothContributionYear) -> tuple[str, bool]:
+    """(room line, crossed): MAGI left before the phase-out starts, or how far inside it."""
+    room = roth.room_to_phaseout
+    if room < 0:
+        return f"Roth phase-out: MAGI over the start by {fmt_dollars(-room)}", True
+    return f"Roth phase-out: {fmt_dollars(room)} left before it starts", False
+
+
+def roth_cell(roth: RothContributionYear | None) -> str:
+    """All-years table cell: each person's allowance, or a dash on hand-built rows."""
+    if roth is None:
+        return "-"
+    return " / ".join(roth_person_text(p) for p in roth.persons)
+
+
 def table_rows(result: IncomeControlResult) -> list[dict[str, object]]:
     """One display row per year for the all-years table."""
     out: list[dict[str, object]] = []
@@ -198,6 +230,7 @@ def table_rows(result: IncomeControlResult) -> list[dict[str, object]]:
             entry[LINE_LABELS[key]] = "n/a" if room is None else fmt_dollars(room)
         entry[HARVEST_COLUMN] = "-" if row.harvest is None else harvest_dollars(row.harvest.amount)
         entry["Binding line"] = _binding_name(row)
+        entry[ROTH_COLUMN] = roth_cell(row.roth_contribution)
         out.append(entry)
     return out
 
@@ -390,6 +423,19 @@ def _render_detail(row: IncomeControlYear, *, is_base: bool, snapshot_date: str)
         st.caption(_binding_note(row))
         for note in harvest_notes(row):
             st.caption(md_dollars(note))
+        _render_roth(row.roth_contribution)
+
+
+def _render_roth(roth: RothContributionYear | None) -> None:
+    """Direct Roth IRA contribution per person, the phase-out room, and the caption."""
+    if roth is None:
+        return
+    st.markdown("**Roth IRA contribution (direct)**")
+    for person in roth.persons:
+        st.markdown(md_dollars(roth_person_text(person)))
+    text, crossed = roth_room_text(roth)
+    st.markdown(md_dollars(f":red[{text}]" if crossed else text))
+    st.caption(ROTH_CAPTION)
 
 
 def render(hh: Household) -> None:

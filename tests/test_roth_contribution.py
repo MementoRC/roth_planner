@@ -1,0 +1,233 @@
+"""Direct Roth IRA contribution per projected year (Income Control). Synthetic data only."""
+
+from __future__ import annotations
+
+import pytest
+
+from engine import roth_contribution as rc
+from engine.income_control import _row
+from engine.scenario_types import YearResult
+from models.household import Household, SurvivorScenario
+from models.ytd_income import YTDSnapshot
+from views import roth_eligibility as re_view
+
+REASON_PHASEOUT = "income above phase-out"
+REASON_NO_EARNED = "no earned income"
+
+
+def _hh(filing: str = "MFJ", **kw: object) -> Household:
+    return Household(
+        base_year=2026,
+        your_age=60,
+        spouse_age=58,
+        filing_status=filing,
+        cpi_assumption=0.0,
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def _yr(
+    *, magi: float, status: str = "MFJ", your_age: int = 60, spouse_age: int = 58, **kw: float
+) -> YearResult:
+    return YearResult(
+        year=2026,
+        your_age=your_age,
+        spouse_age=spouse_age,
+        phase="clean",
+        filing_status=status,
+        magi=magi,
+        **kw,
+    )
+
+
+def _wages(you: float = 0.0, spouse: float = 0.0, **extra: float) -> YTDSnapshot:
+    return YTDSnapshot(
+        by_owner={"you": {"wages_ytd": you, **extra}, "spouse": {"wages_ytd": spouse}}
+    )
+
+
+def _by_person(result: rc.RothContributionYear) -> dict[str, rc.PersonRothContribution]:
+    return {p.person: p for p in result.persons}
+
+
+class TestPhaseoutEdges:
+    def test_mfj_below_start_gets_full_limit_with_catchup(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=200_000), _wages(100_000, 100_000))
+        p = _by_person(res)
+        assert p["you"].allowed == 8_600.0
+        assert p["spouse"].allowed == 8_600.0
+        assert p["you"].reason is None
+        assert res.phaseout_start == 242_000.0
+        assert res.room_to_phaseout == 42_000.0
+
+    def test_mfj_mid_range_is_reduced(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=247_000), _wages(100_000, 100_000))
+        assert _by_person(res)["you"].allowed == 4_300.0
+        assert res.room_to_phaseout == -5_000.0
+
+    def test_mfj_above_end_is_zero_with_phaseout_reason(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=260_000), _wages(100_000, 100_000))
+        p = _by_person(res)
+        assert p["you"].allowed == 0.0
+        assert p["you"].reason == REASON_PHASEOUT
+        assert p["spouse"].reason == REASON_PHASEOUT
+
+    def test_mfj_exactly_at_start_is_full(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=242_000), _wages(100_000, 100_000))
+        assert _by_person(res)["you"].allowed == 8_600.0
+
+    def test_single_edges(self) -> None:
+        hh = _hh("Single")
+        wages = _wages(you=100_000)
+
+        def run(magi: float) -> rc.RothContributionYear:
+            return rc.roth_contribution_for_year(
+                hh, _yr(status="Single", your_age=40, magi=magi), wages
+            )
+
+        below, mid, above = run(100_000), run(160_500), run(170_000)
+        assert [p.person for p in below.persons] == ["you"]
+        assert below.persons[0].allowed == 7_500.0
+        assert mid.persons[0].allowed == 3_750.0
+        assert above.persons[0].allowed == 0.0
+        assert above.persons[0].reason == REASON_PHASEOUT
+
+
+class TestCatchupAndCompensation:
+    def test_under_50_has_no_catchup(self) -> None:
+        res = rc.roth_contribution_for_year(
+            _hh(), _yr(magi=100_000, your_age=49, spouse_age=50), _wages(100_000, 100_000)
+        )
+        p = _by_person(res)
+        assert p["you"].allowed == 7_500.0
+        assert p["spouse"].allowed == 8_600.0
+
+    def test_zero_compensation_gives_zero_no_earned_income(self) -> None:
+        res = rc.roth_contribution_for_year(_hh("Single"), _yr(status="Single", magi=50_000), None)
+        person = res.persons[0]
+        assert person.allowed == 0.0
+        assert person.reason == REASON_NO_EARNED
+
+    def test_single_contribution_capped_by_own_compensation(self) -> None:
+        res = rc.roth_contribution_for_year(
+            _hh("Single"), _yr(status="Single", magi=50_000), _wages(you=3_000)
+        )
+        assert res.persons[0].allowed == 3_000.0
+
+    def test_mfj_spousal_rule_lets_non_working_spouse_contribute(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), _wages(you=50_000))
+        p = _by_person(res)
+        assert p["you"].allowed == 8_600.0
+        assert p["spouse"].allowed == 8_600.0
+        assert p["spouse"].reason is None
+
+    def test_mfj_combined_compensation_caps_the_couple(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), _wages(you=5_000))
+        p = _by_person(res)
+        assert p["you"].allowed == 5_000.0
+        assert p["spouse"].allowed == 0.0
+        assert p["spouse"].reason == REASON_NO_EARNED
+        assert sum(x.allowed for x in res.persons) == 5_000.0
+
+    def test_self_employment_income_counts(self) -> None:
+        snap = YTDSnapshot(nec_income_ytd=4_000.0)
+        res = rc.roth_contribution_for_year(_hh("Single"), _yr(status="Single", magi=50_000), snap)
+        assert res.persons[0].allowed == 4_000.0
+
+    def test_option_exercise_is_compensation_and_raises_magi(self) -> None:
+        hh = _hh("Single")
+        # The scenario puts the exercise in yr.magi; no wages at all.
+        yr = _yr(status="Single", your_age=40, magi=140_000, option_income=140_000)
+        res = rc.roth_contribution_for_year(hh, yr, None)
+        assert res.persons[0].allowed == 7_500.0
+        assert res.roth_magi == 140_000.0
+        high = _yr(status="Single", your_age=40, magi=160_500, option_income=160_500)
+        assert rc.roth_contribution_for_year(hh, high, None).persons[0].allowed == 3_750.0
+
+    def test_realized_exercise_counts_even_above_schedule(self) -> None:
+        snap = _wages(nqo_exercise_ytd=20_000.0)
+        res = rc.roth_contribution_for_year(
+            _hh("Single"),
+            _yr(status="Single", your_age=40, magi=20_000, option_income=5_000.0),
+            snap,
+        )
+        assert res.persons[0].allowed == 7_500.0
+
+
+class TestRothMagi:
+    def test_large_conversion_alone_does_not_phase_out(self) -> None:
+        yr = _yr(magi=600_000, your_conversion=500_000.0)
+        res = rc.roth_contribution_for_year(_hh(), yr, _wages(100_000, 0.0))
+        assert res.roth_magi == 100_000.0
+        assert _by_person(res)["you"].allowed == 8_600.0
+
+    def test_ytd_conversions_and_muni_interest_are_excluded(self) -> None:
+        snap = _wages(100_000, 0.0)
+        snap.ira_conversions_ytd = 200_000.0
+        snap.spouse_ira_conversions_ytd = 100_000.0
+        snap.tax_exempt_interest_ytd = 10_000.0
+        yr = _yr(magi=410_000, your_conversion=50_000.0, spouse_conversion=50_000.0)
+        res = rc.roth_contribution_for_year(_hh(), yr, snap)
+        assert res.roth_magi == 0.0 + 410_000.0 - 400_000.0 - 10_000.0
+
+    def test_non_conversion_distributions_still_count(self) -> None:
+        yr = _yr(magi=300_000, your_conversion=0.0)
+        res = rc.roth_contribution_for_year(_hh(), yr, _wages(100_000, 100_000))
+        assert res.roth_magi == 300_000.0
+        assert _by_person(res)["you"].allowed == 0.0
+
+    def test_roth_magi_never_negative(self) -> None:
+        yr = _yr(magi=10_000, your_conversion=50_000.0)
+        assert rc.roth_magi_for_year(yr, None) == 0.0
+
+
+class TestSurvivor:
+    def test_widowed_year_lists_only_the_survivor_on_single_table(self) -> None:
+        hh = _hh(survivor=SurvivorScenario("you", 2026))
+        yr = _yr(status="Single", magi=100_000)
+        res = rc.roth_contribution_for_year(hh, yr, _wages(0.0, 50_000))
+        assert [p.person for p in res.persons] == ["spouse"]
+        assert res.filing_status == "Single"
+        assert res.phaseout_start == 153_000.0
+
+
+class TestIncomeControlRow:
+    def test_row_carries_the_roth_contribution(self) -> None:
+        row = _row(_hh(), _yr(magi=100_000), None, _wages(100_000, 0.0))
+        assert row.roth_contribution is not None
+        assert row.roth_contribution.persons[0].allowed == 8_600.0
+
+
+class TestIncomeControlText:
+    def test_person_text_and_room_text(self) -> None:
+        from views import income_control as view
+
+        over = rc.roth_contribution_for_year(_hh(), _yr(magi=260_000), _wages(100_000, 100_000))
+        assert view.roth_person_text(over.persons[0]) == f"You $0 ({REASON_PHASEOUT})"
+        text, crossed = view.roth_room_text(over)
+        assert crossed
+        assert "over the start by $18,000" in text
+        under = rc.roth_contribution_for_year(_hh(), _yr(magi=200_000), _wages(100_000, 100_000))
+        assert view.roth_cell(under) == "You $8,600 / Spouse $8,600"
+        assert view.roth_room_text(under) == (
+            "Roth phase-out: $42,000 left before it starts",
+            False,
+        )
+        assert view.roth_cell(None) == "-"
+
+
+class TestSingleSourceOfTruth:
+    def test_view_reexports_the_engine_rules(self) -> None:
+        assert re_view.contrib_limit_for_year is rc.contrib_limit_for_year
+        assert re_view.catchup_50_for_year is rc.catchup_50_for_year
+        assert re_view.roth_phaseout_for_year is rc.roth_phaseout_for_year
+        assert re_view.CONTRIB_LIMIT_BY_YEAR is rc.CONTRIB_LIMIT_BY_YEAR
+        assert re_view.ROTH_PHASEOUT_BY_YEAR is rc.ROTH_PHASEOUT_BY_YEAR
+
+    @pytest.mark.parametrize(
+        ("magi", "expected"),
+        [(150_000, 7_000.0), (153_000, 5_600.0), (160_000, 2_340.0), (165_000, 0.0)],
+    )
+    def test_phase_out_values_are_unchanged(self, magi: float, expected: float) -> None:
+        assert re_view._phase_out(magi, 150_000.0, 165_000.0, 7_000.0) == expected
+        assert rc.phase_out(magi, 150_000.0, 165_000.0, 7_000.0) == expected

@@ -19,6 +19,7 @@ from engine.room_lines import (
     room_after,
     room_lines_for_year,
 )
+from engine.roth_contribution import RothContributionYear, roth_contribution_for_year
 from engine.scenario import run_scenario
 from engine.scenario_types import ConversionPlan, YearResult
 from engine.this_year import first_rmd_year
@@ -128,6 +129,9 @@ class IncomeControlYear:
     # year re-priced (room_lines.ltcg_room_without); None without a conversion or
     # on hand-built rows. The view compares it with rooms["ltcg_zero"].
     ltcg_room_without_conversion: float | None = None
+    # Direct Roth IRA contribution each person may make this year (engine.roth_contribution);
+    # None on hand-built rows. Advisory: nothing here feeds the projection.
+    roth_contribution: RothContributionYear | None = None
 
     @property
     def fixed_income(self) -> float:
@@ -468,6 +472,7 @@ def _row(
         has_actuals=ytd is not None,
         harvest=harvest,
         ltcg_room_without_conversion=room_without_conversion,
+        roth_contribution=roth_contribution_for_year(hh, yr, ytd),
     )
 
 
