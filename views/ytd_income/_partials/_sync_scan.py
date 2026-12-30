@@ -44,10 +44,14 @@ from engine.netbenefits_statement_pdf import (
 )
 from engine.pdf_import import PdfImportResult
 from engine.pdf_ledger import (
+    IGNORE_CLEARED_NOTICE,
     PdfLedger,
+    active_records,
     apply_koinly_totals,
     derive_brokerage_totals,
     derive_koinly_totals,
+    ignore_cleared,
+    koinly_ignore_cleared,
     latest_brokerage_period_end,
     load_ledger,
     off_year_contributions,
@@ -568,6 +572,8 @@ def _write_scan_result(
             # same-number account is keyed "<broker>:<number>".
             resolved = _brokerage_owner(rec, account_overrides, instance_owner, owner_map)
             _warn_on_brokerage_holder_mismatch(rec, account_overrides, instance_owner, owner_map)
+            if ignore_cleared(ledger, rec):
+                notices.append(("info", f"{_slot_label(rec)}: {IGNORE_CLEARED_NOTICE}"))
             ledger = write_brokerage_contribution(ledger, resolved, rec)
 
         save_ledger(ledger)
@@ -605,6 +611,8 @@ def _write_scan_result(
                 f"Koinly {report.tax_year}",
                 ("koinly", override_key),
             )
+            if koinly_ignore_cleared(ledger, report):
+                notices.append(("info", f"Koinly {report.tax_year}: {IGNORE_CLEARED_NOTICE}"))
             ledger = write_koinly_contribution(ledger, resolved, report)
 
         save_ledger(ledger)
@@ -1974,6 +1982,9 @@ def _render_scan_review(
             # One transaction (spec §2): the ledger and the YTD snapshot are saved
             # together or not at all.
             with store_transaction(st.session_state, "ytd_snapshot", "holder_name_mismatches"):
+                cleared = [
+                    _slot_label(r) for r in stmt_taxable.values() if ignore_cleared(ledger, r)
+                ]
                 for rec in stmt_taxable.values():
                     resolved = _brokerage_owner(rec, account_overrides, instance_owner, owner_map)
                     if _warn_on_brokerage_holder_mismatch(
@@ -2012,7 +2023,9 @@ def _render_scan_review(
                 )
             for warning in ubs_warnings:
                 st.warning(warning)
-            if ubs_warnings:
+            for label in cleared:
+                st.info(f"{label}: {IGNORE_CLEARED_NOTICE}")
+            if ubs_warnings or cleared:
                 _apply_had_mismatch = True
             # WARN, NEVER BLOCK: the write(s) above already completed --
             # this only withholds the immediate rerun so BOTH the "Applied"
@@ -2082,13 +2095,17 @@ def _render_koinly_summary(ledger: PdfLedger) -> None:
     if ledger.get("brokerage"):
         tax_year = st.session_state.get("ytd_snapshot", YTDSnapshot()).tax_year
         with st.expander(f"Per-owner brokerage breakdown ({tax_year})"):
+            active = active_records(ledger).get("brokerage", {})
             for owner, accounts in sorted(ledger["brokerage"].items()):
+                counted = active.get(owner, {})
                 totals = derive_brokerage_totals(
-                    {"koinly": {}, "brokerage": {owner: accounts}}, tax_year=tax_year
+                    {"koinly": {}, "brokerage": {owner: counted}}, tax_year=tax_year
                 )
+                skipped = len(accounts) - len(counted)
+                ignored_note = f", {skipped} ignored" if skipped else ""
                 st.caption(
                     md_dollars(
-                        f"{owner.title()} ({len(accounts)} account(s)): "
+                        f"{owner.title()} ({len(counted)} account(s){ignored_note}): "
                         f"Interest {fmt_dollars(totals['interest_ytd'])}, "
                         f"Dividends {fmt_dollars(totals['ordinary_dividends_ytd'])}, "
                         f"STCG {fmt_dollars(totals['stcg_ytd'])}, "

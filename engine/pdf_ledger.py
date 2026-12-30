@@ -119,6 +119,28 @@ def active_records(ledger: Any) -> PdfLedger:
     return out
 
 
+def without_ignored_rows(ledger: Any) -> PdfLedger:
+    """A deep copy of *ledger* with every ignored row removed (the export form).
+
+    An export never carries an ignored row: the receiver's slot replacement
+    then drops it, and a reader that predates the flag cannot count it. The
+    local ledger keeps the row so it can be counted again. Malformed entries
+    are copied unchanged (the bundle parser judges them).
+    """
+    out: PdfLedger = copy.deepcopy(ledger) if isinstance(ledger, dict) else {}
+    for section in _SECTIONS:
+        entries = out.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for owner, entry in list(entries.items()):
+            if not isinstance(entry, dict):
+                continue
+            rows = koinly_slots(entry) if section == "koinly" else entry
+            if any(is_ignored(r) for r in rows.values()):
+                entries[owner] = {k: r for k, r in rows.items() if not is_ignored(r)}
+    return out
+
+
 def _same_report(slot: dict[str, Any], other: dict[str, Any]) -> bool:
     """True when two Koinly slots are the identical report (see
     write_koinly_contribution for why identity is inferred from content)."""
@@ -274,6 +296,22 @@ def merge_owner_slots(owner_slice: dict[str, Any], incoming: dict[str, Any]) -> 
     return {"koinly": koinly, "brokerage": brokerage}
 
 
+def _koinly_slot(report: KoinlyReport) -> dict[str, Any]:
+    """The ledger slot a Koinly report is stored as."""
+    return {
+        "tax_year": report.tax_year,
+        "stcg": float(report.crypto_stcg),
+        "ltcg": float(report.crypto_ltcg),
+        "income": float(report.crypto_income),
+        "interest": _lending_interest(report.provenance),
+        "captured_at": report.captured_at,
+        "source": report.source,
+        "parser_version": report.parser_version,
+        "provenance": report.provenance,
+        "owner_key": report.owner_key,
+    }
+
+
 def write_koinly_contribution(ledger: PdfLedger, owner: str, report: KoinlyReport) -> PdfLedger:
     """Return a NEW ledger with *owner*'s Koinly slot for *report*'s tax year
     set to its figures, pruning that SAME report from any OTHER owner slot it
@@ -311,31 +349,11 @@ def write_koinly_contribution(ledger: PdfLedger, owner: str, report: KoinlyRepor
         "koinly": dict(ledger.get("koinly", {})),
         "brokerage": dict(ledger.get("brokerage", {})),
     }
-    new_slot = {
-        "tax_year": report.tax_year,
-        "stcg": float(report.crypto_stcg),
-        "ltcg": float(report.crypto_ltcg),
-        "income": float(report.crypto_income),
-        "interest": _lending_interest(report.provenance),
-        "captured_at": report.captured_at,
-        "source": report.source,
-        "parser_version": report.parser_version,
-        "provenance": report.provenance,
-        "owner_key": report.owner_key,
-    }
-    # Re-scanning the SAME report (under any owner) keeps the user's ignore
-    # flag; a different report for the year is a new row and is active.
-    new_slot.update(
-        next(
-            (
-                ignore_fields(s)
-                for entry in updated["koinly"].values()
-                for s in koinly_slots(entry).values()
-                if is_ignored(s) and _same_report(s, new_slot)
-            ),
-            {},
-        )
-    )
+    new_slot = _koinly_slot(report)
+    # Re-scanning the SAME report keeps the user's ignore flag only when every
+    # copy of it is ignored (an active copy wins, see _merged_ignore); a
+    # different report for the year is a new row and is active.
+    new_slot.update(_merged_ignore(_koinly_copies(updated, new_slot)))
 
     # Prune the same report from every OTHER owner so a stale owner
     # assignment (e.g. the "household" fallback later corrected to a named
@@ -398,8 +416,9 @@ def write_brokerage_contribution(
             and str(accounts[key].get("statement_period_end", "")) > record.statement_period_end
         ):
             return updated
-    # Re-importing the SAME statement keeps the user's ignore flag; a newer
-    # one replacing it is a new statement and is active.
+    # Re-importing the SAME statement keeps the user's ignore flag only when
+    # every copy of it is ignored (an active copy wins, see _merged_ignore); a
+    # newer one replacing it is a new statement and is active.
     carried = same_statement_ignore(updated, record)
 
     # Prune the same account from every OTHER owner so an owner change MOVES
@@ -426,21 +445,71 @@ def write_brokerage_contribution(
     return updated
 
 
-def same_statement_ignore(ledger: Any, record: BrokerageStatementRecord) -> dict[str, Any]:
-    """The ignore keys of the ledgered row that IS *record* (any owner, same
-    account, tax year and period end), or empty when there is none or it is active."""
+IGNORE_CLEARED_NOTICE = "Ignore flag cleared: an active copy of this statement was found."
+
+
+def _statement_copies(ledger: Any, record: BrokerageStatementRecord) -> list[dict[str, Any]]:
+    """Every ledgered row that IS *record*: any owner, same account, tax year and period end."""
+    copies = []
     for accounts in _well_formed(ledger).get("brokerage", {}).values():
         key = _slot_key_for(accounts, record)
         if key is not None and str(accounts[key].get("statement_period_end", "")) == (
             record.statement_period_end
         ):
-            return ignore_fields(accounts[key])
-    return {}
+            copies.append(accounts[key])
+    return copies
+
+
+def _merged_ignore(copies: list[dict[str, Any]]) -> dict[str, Any]:
+    """The ignore keys a rewrite of these copies of one row keeps.
+
+    The flag only when EVERY copy is ignored: a dedupe never trades an active
+    copy for an ignored one, because a lost ignore decision is visible and
+    recoverable but lost counted income is not. With mixed flags only the
+    note is kept, so the user can ignore the row again.
+    """
+    ignored = [c for c in copies if is_ignored(c)]
+    if not ignored:
+        return {}
+    if len(ignored) == len(copies):
+        return ignore_fields(ignored[0])
+    note = ignored[0].get("ignored_note")
+    return {"ignored_note": note} if note else {}
+
+
+def _mixed(copies: list[dict[str, Any]]) -> bool:
+    flags = {is_ignored(c) for c in copies}
+    return flags == {True, False}
+
+
+def same_statement_ignore(ledger: Any, record: BrokerageStatementRecord) -> dict[str, Any]:
+    """The ignore keys a rescan of *record* keeps (see _merged_ignore); empty when none."""
+    return _merged_ignore(_statement_copies(ledger, record))
 
 
 def statement_is_ignored(ledger: Any, record: BrokerageStatementRecord) -> bool:
-    """True when *record* is already in the ledger and the user ignored it."""
-    return bool(same_statement_ignore(ledger, record))
+    """True when *record* is already in the ledger and a rescan of it stays ignored."""
+    return same_statement_ignore(ledger, record).get("ignored") is True
+
+
+def ignore_cleared(ledger: Any, record: BrokerageStatementRecord) -> bool:
+    """True when writing *record* clears an ignore flag (an active copy of it exists)."""
+    return _mixed(_statement_copies(ledger, record))
+
+
+def _koinly_copies(ledger: Any, slot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every Koinly slot (any owner) that is the same report as *slot*."""
+    return [
+        s
+        for entry in _well_formed(ledger).get("koinly", {}).values()
+        for s in koinly_slots(entry).values()
+        if _same_report(s, slot)
+    ]
+
+
+def koinly_ignore_cleared(ledger: Any, report: KoinlyReport) -> bool:
+    """True when writing *report* clears an ignore flag (an active copy of it exists)."""
+    return _mixed(_koinly_copies(ledger, _koinly_slot(report)))
 
 
 def _slot_key_for(accounts: dict[str, Any], record: BrokerageStatementRecord) -> str | None:

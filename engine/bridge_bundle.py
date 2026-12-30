@@ -8,7 +8,13 @@ from typing import Any, Literal
 
 from config.scalar_registry import SCALAR_REGISTRY, joint_keys
 from engine.ledger_ignore import keep_local_ignores
-from engine.pdf_ledger import _num, _well_formed, extract_owner, replace_owner
+from engine.pdf_ledger import (
+    _num,
+    _well_formed,
+    extract_owner,
+    replace_owner,
+    without_ignored_rows,
+)
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.shapes import AccountSummary, EquityGrant, account_summary_from_dict
 from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
@@ -110,7 +116,7 @@ def build_bundle(
         "sections": {
             "setup_scalars": dict(setup_scalars or {}),
             "portfolio": {"accounts": accounts},
-            "ledger": extract_owner(ledger or {}, owner),
+            "ledger": extract_owner(without_ignored_rows(ledger or {}), owner),
             "ytd": ytd_to_dict(ytd) if ytd is not None else None,
             "grants": [_equity_grant_to_dict(g) for g in grants] if grants is not None else None,
         },
@@ -422,7 +428,8 @@ def build_bundle_v5(
     ]
     records = {
         "portfolio": copy.deepcopy(accounts),
-        "ledger": copy.deepcopy(ledger) if ledger else {"koinly": {}, "brokerage": {}},
+        # Ignored rows never leave this planner (pdf_ledger.without_ignored_rows).
+        "ledger": without_ignored_rows(ledger) if ledger else {"koinly": {}, "brokerage": {}},
         "account_type_overrides": _normalise_overrides(scalars.get("account_type_overrides")),
     }
     joint = {k: v for k, v in scalars.items() if k in _JOINT_SCALAR_KEYS}

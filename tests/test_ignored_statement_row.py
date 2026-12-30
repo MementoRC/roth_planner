@@ -11,15 +11,18 @@ from streamlit.testing.v1 import AppTest
 from engine.bridge_bundle import build_bundle_v5, mirror_bundle
 from engine.brokerage_statement_pdf import BrokerageStatementRecord
 from engine.koinly_report_pdf import KoinlyReport
-from engine.ledger_ignore import keep_local_ignores, ledger_rows, set_ignored
+from engine.ledger_ignore import active_duplicate, keep_local_ignores, ledger_rows, set_ignored
 from engine.ledger_overlap import possible_double_counts
 from engine.pdf_ledger import (
+    IGNORE_CLEARED_NOTICE,
     active_records,
     derive_brokerage_totals,
     derive_koinly_interest,
     derive_koinly_totals,
     drop_duplicate_koinly,
+    ignore_cleared,
     is_ignored,
+    koinly_ignore_cleared,
     load_ledger,
     rederive_ordinary_dividends,
     save_ledger,
@@ -193,6 +196,34 @@ class TestReimport:
         assert not out["brokerage"]["you"]
         assert is_ignored(next(iter(out["brokerage"]["spouse"].values())))
 
+    def _mixed(self) -> dict:
+        """The same statement held twice: ignored under "you", ACTIVE under "spouse"."""
+        ledger = self._ignored()
+        ledger["brokerage"]["spouse"] = {"S": _rec(ltcg=10_000.0)}
+        return ledger
+
+    @pytest.mark.parametrize("owner", ["you", "spouse"])
+    def test_an_active_copy_wins_over_an_ignored_one(self, owner) -> None:
+        ledger = self._mixed()
+        assert ignore_cleared(ledger, _record(ltcg=10_000.0))
+        out = write_brokerage_contribution(ledger, owner, _record(ltcg=10_000.0))
+        (rec,) = (r for accounts in out["brokerage"].values() for r in accounts.values())
+        assert not is_ignored(rec)
+        assert rec["ignored_note"] == "stray"  # kept, so the decision is recoverable
+        assert derive_brokerage_totals(out, tax_year=2026)["ltcg_ytd"] == 10_000.0
+        assert not statement_is_ignored(ledger, _record(ltcg=10_000.0))
+
+    def test_no_clear_notice_when_every_copy_is_ignored(self) -> None:
+        assert not ignore_cleared(self._ignored(), _record(ltcg=10_000.0))
+        assert IGNORE_CLEARED_NOTICE.startswith("Ignore flag cleared")
+
+    def test_unignoring_beside_an_active_copy_counts_it_once(self) -> None:
+        ledger = self._mixed()
+        assert active_duplicate(ledger, "brokerage", "you", "A1000001") == ("spouse", "S")
+        out = set_ignored(ledger, "brokerage", "you", "A1000001", ignored=False)
+        assert derive_brokerage_totals(out, tax_year=2026)["ltcg_ytd"] == 10_000.0
+        assert not out["brokerage"]["you"]
+
     def test_a_newer_statement_replacing_an_ignored_one_is_active(self) -> None:
         newer = _record(ltcg=12_000.0, end="2026-09-30")
         out = write_brokerage_contribution(self._ignored(), "you", newer)
@@ -219,21 +250,55 @@ def _bundle(ledger: dict) -> dict:
     )
 
 
+def _flagged_file(rec: dict) -> dict:
+    """An older file that carried an ignored row (exports no longer do)."""
+    bundle = _bundle(_ledger(you={"other": _rec("C3000003", ltcg=1.0)}))
+    bundle["records"]["ledger"]["brokerage"]["you"]["k"] = rec
+    return bundle
+
+
 class TestBundle:
-    def test_the_flag_survives_export_mirror_and_import(self) -> None:
-        bundle = _bundle(_ledger(you={"k": _rec(ltcg=10_000.0, ignored=True, ignored_note="n")}))
+    def test_an_export_leaves_ignored_rows_out(self) -> None:
+        ledger = _ledger(you={"k": _rec(ltcg=10_000.0, ignored=True), "a": _rec("A2", ltcg=5.0)})
+        koinly = {"you": {"2026": {"tax_year": 2026, "stcg": 9.0, "ignored": True}}}
+        bundle = _bundle({**ledger, "koinly": koinly})
+        assert list(bundle["records"]["ledger"]["brokerage"]["you"]) == ["a"]
+        assert not bundle["records"]["ledger"]["koinly"]["you"]
+        assert is_ignored(ledger["brokerage"]["you"]["k"])  # the local cache keeps it
+
+    def test_importing_an_export_drops_the_senders_ignored_row(self) -> None:
+        local = _importer_local()
+        local.ledger = _ledger(spouse={"k": _rec(ltcg=10_000.0)})
+        _, result = _import(
+            _bundle(_ledger(you={"k": _rec(ltcg=10_000.0, ignored=True)})), local, flip=True
+        )
+        assert not result.ledger["brokerage"].get("spouse")
+        assert derive_brokerage_totals(result.ledger, tax_year=2026)["ltcg_ytd"] == 0.0
+
+    def test_an_older_files_flag_survives_mirror_and_import(self) -> None:
+        bundle = _flagged_file(_rec(ltcg=10_000.0, ignored=True, ignored_note="n"))
         mirrored = mirror_bundle(bundle)
         assert is_ignored(mirrored["records"]["ledger"]["brokerage"]["spouse"]["k"])
         _, result = _import(bundle, _importer_local(), flip=True)
         rec = result.ledger["brokerage"]["spouse"]["k"]
         assert rec["ignored"] is True
         assert rec["ignored_note"] == "n"
-        assert derive_brokerage_totals(result.ledger, tax_year=2026)["ltcg_ytd"] == 0.0
+        assert derive_brokerage_totals(result.ledger, tax_year=2026)["ltcg_ytd"] == 1.0
 
-    def test_the_flag_survives_an_own_restore(self) -> None:
-        bundle = _bundle(_ledger(you={"k": _rec(ltcg=10_000.0, ignored=True)}))
+    def test_an_older_files_flag_survives_an_own_restore(self) -> None:
+        bundle = _flagged_file(_rec(ltcg=10_000.0, ignored=True))
         _, result = _import(bundle, _importer_local(), flip=False, selected=("you",))
         assert is_ignored(result.ledger["brokerage"]["you"]["k"])
+
+    def test_a_separate_scan_of_the_same_pdf_stays_ignored(self) -> None:
+        local = _importer_local()
+        local.ledger = _ledger(
+            spouse={"mine": _rec(ltcg=10_000.0, ignored=True, captured_at="2026-08-01T09:00:00")}
+        )
+        rescanned = _rec(ltcg=10_000.0, captured_at="2026-11-30T18:00:00", parser_version="9.9")
+        _, result = _import(_bundle(_ledger(you={"k": rescanned})), local, flip=True)
+        (rec,) = result.ledger["brokerage"]["spouse"].values()
+        assert is_ignored(rec)
 
     def test_an_old_bundle_without_the_flag_imports_active(self) -> None:
         _, result = _import(
@@ -319,6 +384,27 @@ class TestKoinly:
         moved = write_koinly_contribution(self._ignored(), "spouse", _report())
         assert is_ignored(moved["koinly"]["spouse"]["2026"])
 
+    def _mixed(self) -> dict:
+        ledger = self._ignored()
+        ledger["koinly"]["spouse"] = copy.deepcopy(ledger["koinly"]["you"])
+        del ledger["koinly"]["spouse"]["2026"]["ignored"]
+        return ledger
+
+    @pytest.mark.parametrize("owner", ["you", "spouse"])
+    def test_a_rescan_beside_an_active_copy_is_active(self, owner) -> None:
+        ledger = self._mixed()
+        assert koinly_ignore_cleared(ledger, _report())
+        out = write_koinly_contribution(ledger, owner, _report())
+        assert not is_ignored(out["koinly"][owner]["2026"])
+        assert derive_koinly_totals(out, tax_year=2026)["stcg"] == 100.0
+
+    def test_unignoring_beside_an_active_copy_counts_it_once(self) -> None:
+        ledger = self._mixed()
+        assert active_duplicate(ledger, "koinly", "you", "2026") == ("spouse", "2026")
+        out = set_ignored(ledger, "koinly", "you", "2026", ignored=False)
+        assert derive_koinly_totals(out, tax_year=2026)["stcg"] == 100.0
+        assert active_duplicate(self._ignored(), "koinly", "you", "2026") is None
+
     def test_a_different_report_for_the_year_is_active(self) -> None:
         out = write_koinly_contribution(self._ignored(), "you", _report(stcg=300.0))
         assert not is_ignored(out["koinly"]["you"]["2026"])
@@ -363,6 +449,24 @@ def _render_ignore_list() -> None:
 
     st.session_state.setdefault("instance_owner", "you")
     render_statement_ignore_list(load_ledger())
+
+
+def _render_breakdown() -> None:
+    from engine.pdf_ledger import load_ledger
+    from views.ytd_income._partials._sync_scan import _render_koinly_summary
+
+    _render_koinly_summary(load_ledger())
+
+
+def test_the_per_owner_breakdown_leaves_ignored_rows_out() -> None:
+    save_ledger(_with_stray_ltcg())
+    at = AppTest.from_function(_render_breakdown, default_timeout=30)
+    at.session_state["ytd_snapshot"] = YTDSnapshot(tax_year=2026)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    (line,) = [c.value for c in at.caption if c.value.startswith("You")]
+    assert "1 account(s), 1 ignored" in line
+    assert "LTCG \\$1,000" in line
 
 
 def test_manual_entry_says_ignored_statements_are_excluded(monkeypatch) -> None:

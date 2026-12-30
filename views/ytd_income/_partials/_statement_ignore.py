@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from engine.ledger_ignore import LedgerRow, ledger_rows, set_ignored
+from engine.ledger_ignore import LedgerRow, active_duplicate, ledger_rows, set_ignored
 from engine.pdf_ledger import PdfLedger, apply_koinly_totals, derive_brokerage_totals, save_ledger
 from engine.portfolio_sync import save_ytd_snapshot
 from models.ytd_income import describe_kept_manual
@@ -47,12 +47,21 @@ def _rederive(ledger: PdfLedger, section: str) -> list[str]:
 
 
 def _apply(ledger: PdfLedger, row: LedgerRow, ignored: bool, note: str) -> None:
+    duplicate = None if ignored else active_duplicate(ledger, row.section, row.owner, row.key)
     updated = set_ignored(ledger, row.section, row.owner, row.key, ignored=ignored, note=note)
     # One transaction (spec §2): the ledger and the YTD snapshot together or not at all.
     with store_transaction(st.session_state, "ytd_snapshot"):
         save_ledger(updated)
         warnings = _rederive(updated, row.section)
-    done = "now ignored in totals" if ignored else "counted in totals again"
+    if ignored:
+        done = "now ignored in totals"
+    elif duplicate is not None:
+        done = (
+            f"an active copy is already counted (under {duplicate[0]}), "
+            "so this copy was removed and the statement is counted once"
+        )
+    else:
+        done = "counted in totals again"
     st.session_state[_FLASH_KEY] = [
         ("success", f"{row.label}: {done}."),
         *(("warning", w) for w in warnings),

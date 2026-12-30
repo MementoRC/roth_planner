@@ -6,15 +6,26 @@ import and the mirror swap with no separate sync, and a row without it is
 active. Every total reads engine.pdf_ledger.active_records, so an ignored row
 stays in the ledger but is never counted.
 
-Re-import rules:
+An ignored row never leaves this planner: exports drop it
+(pdf_ledger.without_ignored_rows), so a receiver's slot replacement drops its
+copy too and a reader that predates the flag cannot count it.
+
+Rules (a dedupe never trades an ACTIVE copy for an ignored one: a lost ignore
+decision is visible and recoverable, lost counted income is not):
 
 - A scan (write_brokerage_contribution / write_koinly_contribution): the SAME
   statement (same account and period end) or the SAME Koinly report scanned
-  again keeps the flag. A newer statement, or a different report for the year,
-  replacing an ignored row is a new row and is active.
-- A bundle import (keep_local_ignores): the incoming row's flag wins -- it is
-  the sender's decision about their own row -- except that a row ignored here
-  stays ignored when the incoming row is identical to it apart from the flag.
+  again keeps the flag when every copy of it is ignored. When an active copy
+  exists the result is active (the note is kept, IGNORE_CLEARED_NOTICE says
+  so). A newer statement, or a different report for the year, replacing an
+  ignored row is a new row and is active.
+- Counting a row again (set_ignored, ignored=False) while an active copy of it
+  is held elsewhere removes the row instead, so it is counted once.
+- A bundle import (keep_local_ignores): the incoming row's flag wins (only
+  older files carry one) except that a row ignored here stays ignored when the
+  incoming row has the same content: scan metadata (capture time, parser
+  version, source, provenance) and the ignore keys are not compared, so a
+  separate scan of the same PDF is still the same row.
 """
 
 from __future__ import annotations
@@ -28,12 +39,16 @@ from engine.brokerage_statement_pdf import statement_year
 from engine.pdf_ledger import (
     PdfLedger,
     _find_account_key,
+    _same_report,
     _well_formed,
     ignore_fields,
     is_ignored,
     koinly_slots,
     without_ignore,
 )
+
+# Keys that differ between two scans of the same PDF; never part of a row's content.
+_SCAN_METADATA_KEYS = frozenset({"captured_at", "parser_version", "source", "provenance"})
 
 _BROKERAGE_FIGURES = (
     ("Interest", "interest_taxable_ytd"),
@@ -109,8 +124,10 @@ def set_ignored(
 ) -> PdfLedger:
     """A NEW ledger with one row marked ignored (with an optional note and the date) or active.
 
-    Making a row active removes all three ignore keys. Raises KeyError when the
-    row does not exist. A legacy flat Koinly slot is stored as a per-year map.
+    Making a row active removes all three ignore keys; when an active copy of
+    the row is already held (active_duplicate) the row is removed instead, so
+    it is counted once. Raises KeyError when the row does not exist. A legacy
+    flat Koinly slot is stored as a per-year map.
     """
     out = copy.deepcopy(ledger)
     entries = out.get(section)
@@ -127,16 +144,53 @@ def set_ignored(
         if note.strip():
             updated["ignored_note"] = note.strip()
         updated["ignored_at"] = today or date.today().isoformat()
-    slots[key] = updated
+        slots[key] = updated
+    elif active_duplicate(ledger, section, owner, key) is not None:
+        del slots[key]
+    else:
+        slots[key] = updated
     entries[owner] = slots
     return out
+
+
+def _same_row(section: str, rec: dict[str, Any], other: Any) -> bool:
+    """True when *other* is a copy of the ledger row *rec* (the identity a scan dedupes by)."""
+    if not isinstance(other, dict):
+        return False
+    if section == "koinly":
+        return _same_report(rec, other)
+    return all(
+        str(rec.get(f, "")) == str(other.get(f, ""))
+        for f in ("broker", "account_number", "statement_period_end")
+    )
+
+
+def active_duplicate(ledger: Any, section: str, owner: str, key: str) -> tuple[str, str] | None:
+    """(owner, key) of another ACTIVE copy of the row *section*/*owner*/*key*, or None."""
+    clean = _well_formed(ledger).get(section, {})
+    rec = (koinly_slots(clean.get(owner)) if section == "koinly" else clean.get(owner, {})).get(key)
+    if not isinstance(rec, dict):
+        return None
+    for other_owner, entry in sorted(clean.items()):
+        slots = koinly_slots(entry) if section == "koinly" else entry
+        for other_key, other in sorted(slots.items()):
+            if (other_owner, other_key) == (owner, key) or is_ignored(other):
+                continue
+            if _same_row(section, rec, other):
+                return other_owner, other_key
+    return None
+
+
+def _content(rec: dict[str, Any]) -> dict[str, Any]:
+    """*rec* without its ignore keys and scan metadata: what a separate scan reproduces."""
+    return {k: v for k, v in without_ignore(rec).items() if k not in _SCAN_METADATA_KEYS}
 
 
 def _kept_ignore(local: Any, incoming: dict[str, Any]) -> dict[str, Any]:
     """The local ignore keys to keep on *incoming*: only when it is the same row, flag aside."""
     if not is_ignored(local) or is_ignored(incoming):
         return {}
-    return ignore_fields(local) if without_ignore(local) == without_ignore(incoming) else {}
+    return ignore_fields(local) if _content(local) == _content(incoming) else {}
 
 
 def keep_local_ignores(local_slice: Any, new_slice: dict[str, Any]) -> dict[str, Any]:
