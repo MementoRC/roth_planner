@@ -6,6 +6,7 @@ import views.option_exercise as _option_exercise
 from engine.data_sources.candidate_store import CandidateStore
 from engine.data_sources.choices import ChoiceMap
 from engine.data_sources.resolver import has_pending_candidate
+from engine.market_quote import BROWSER_QUOTE_UNAVAILABLE, QuoteResult
 from models.exercise_schedule import ExerciseSchedule
 from models.household import GrowthProfile, Household, project_price
 from models.sourced import Source
@@ -51,6 +52,18 @@ def _reproject_assumed_cells(
             st.session_state.pop(_price_key(year), None)
 
 
+def show_quote_failure(result: QuoteResult) -> None:
+    """Explain a failed live-quote fetch; the browser case is a notice, not an error."""
+    if result.browser_unavailable:
+        st.info(BROWSER_QUOTE_UNAVAILABLE)
+        return
+    reason = friendly_sync_error_text(result.error, "Yahoo Finance")
+    st.warning(f"Couldn't fetch a live quote: {reason} Using last known price.")
+    if result.error:
+        with st.expander("Details"):
+            st.code(result.error)
+
+
 def render_price_basis_partial(
     hh: Household,
     years: list[int],
@@ -84,11 +97,7 @@ def render_price_basis_partial(
                     "Until then this page keeps the current price."
                 )
             else:
-                reason = friendly_sync_error_text(result.error, "Yahoo Finance")
-                st.warning(f"Couldn't fetch a live quote: {reason} Using last known price.")
-                if result.error:
-                    with st.expander("Details"):
-                        st.code(result.error)
+                show_quote_failure(result)
     with qc2:
         render_readonly_input(
             "Current price",
