@@ -193,29 +193,15 @@ def _room_at(
 
 
 def _allocate_room(
-    hh: Household,
-    room: float,
-    ya: int,
-    sa: int,
-    your_ira: float,
-    spouse_ira: float,
-    *,
-    your_left: float | None = None,
-    spouse_left: float | None = None,
+    hh: Household, room: float, ya: int, sa: int, your_ira: float, spouse_ira: float
 ) -> tuple[float | None, float | None]:
     """Split ``room`` into (your, spouse) conversions; None = no plan cell.
 
     Symmetric allocation: older pre-RMD person first (drains the IRA closest to
     RMD). On age tie, larger IRA first. Both criteria are symmetric under
     me↔spouse swap.
-
-    ``your_left`` / ``spouse_left`` (PR #174 Codex r2) bound each cell by the
-    IRA balance remaining after the year's accepted waterfall draw; they
-    default to the full balances, which also drive the ordering.
     """
     left = room
-    your_cap = your_ira if your_left is None else your_left
-    spouse_cap = spouse_ira if spouse_left is None else spouse_left
 
     def _take(eligible: bool, balance: float) -> float | None:
         nonlocal left
@@ -228,10 +214,10 @@ def _allocate_room(
     you_ok = ya < hh.your_rmd_start_age
     spouse_ok = sa < hh.spouse_rmd_start_age
     if (ya > sa) or (ya == sa and your_ira >= spouse_ira):
-        yc = _take(you_ok, your_cap)
-        return yc, _take(spouse_ok, spouse_cap)
-    sc = _take(spouse_ok, spouse_cap)
-    return _take(you_ok, your_cap), sc
+        yc = _take(you_ok, your_ira)
+        return yc, _take(spouse_ok, spouse_ira)
+    sc = _take(spouse_ok, spouse_ira)
+    return _take(you_ok, your_ira), sc
 
 
 def _write_cells(
@@ -696,18 +682,7 @@ def _auto_fill_core(
                 else 0.0
             )
             total = _conversion_for_draw(_inputs, draw, room_fn, roth_earnings)
-            cells = _allocate_room(
-                hh,
-                total,
-                _ya,
-                _sa,
-                _your_ira,
-                _spouse_ira,
-                your_left=max(_your_ira - (draw.your_ira_draw if draw is not None else 0.0), 0.0),
-                spouse_left=max(
-                    _spouse_ira - (draw.spouse_ira_draw if draw is not None else 0.0), 0.0
-                ),
-            )
+            cells = _allocate_room(hh, total, _ya, _sa, _your_ira, _spouse_ira)
             _write_cells(plan, _year, *cells, _ytd_year)
             probe_state = _proj.copy()
             outcome = project_year_with_draw(
@@ -719,16 +694,7 @@ def _auto_fill_core(
         room, year_result, proj = _solve_year(
             _probe, proj.brokerage_basis, (proj.your_roth_ledger, proj.spouse_roth_ledger)
         )
-        your_cell, spouse_cell = _allocate_room(
-            hh,
-            room,
-            ya,
-            sa,
-            your_ira,
-            spouse_ira,
-            your_left=max(your_ira - year_result.forced_your_ira_draw, 0.0),
-            spouse_left=max(spouse_ira - year_result.forced_spouse_ira_draw, 0.0),
-        )
+        your_cell, spouse_cell = _allocate_room(hh, room, ya, sa, your_ira, spouse_ira)
         _write_cells(plan, year, your_cell, spouse_cell, ytd_year)
         # yc / sc are the still-to-come amounts (net of YTD) for the roll-forward.
         yc = your_cell or 0.0

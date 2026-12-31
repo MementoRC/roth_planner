@@ -180,11 +180,11 @@ class TestAutoFillCharacterization:
             (2030, 51920, 0),
             (2031, 53792, 0),
             (2032, 49756, 0),
-            (2033, 16770, 30838),
+            (2033, 19789, 28179),
             (2034, 0, 45393),
             (2035, 0, 43113),
             (2036, 0, 42415),
-            (2037, 0, 9499),
+            (2037, 0, 43681),
             (2038, 0, 0),
             (2039, 0, 0),
             (2040, 0, 0),
@@ -214,14 +214,12 @@ class TestAutoFillCharacterization:
         # (both the exercise-schedule redesign and issue #598's forced IRA draw).
         # 2026/2027 moved $1 when the #598 draw solve was made cheaper: both
         # solvers land within their $1 tolerance of the same root.
-        # Re-captured for PR #174 Codex r2: each cell is capped at the IRA left
-        # after the year's accepted waterfall draw, so 2028-2030 shift.
         expected: list[tuple[int, int, int]] = [
             (2026, 137008, 0),
             (2027, 135008, 0),
-            (2028, 132829, 120),
+            (2028, 132984, 0),
             (2029, 0, 130827),
-            (2030, 0, 130849),
+            (2030, 0, 139810),
             (2031, 0, 0),
             (2032, 0, 0),
             (2033, 0, 0),
@@ -268,9 +266,9 @@ class TestAutoFillCharacterization:
             (2026, 117666, 0),
             (2027, 115666, 0),
             (2028, 113606, 0),
-            (2029, 52549, 58936),
+            (2029, 67733, 47338),
             (2030, 0, 118308),
-            (2031, 0, 88856),
+            (2031, 0, 114728),
             (2032, 0, 0),
             (2033, 0, 0),
             (2034, 0, 0),
@@ -1387,11 +1385,6 @@ class TestMagiCeilingWaterfallActivation:
         grows by COLA from the base year, so every SS year is larger, which
         shifts the base income and forced draw the fill is sized against; the
         premise is unchanged.
-
-        UPDATE (PR #174 Codex r2): 2_751_694 -> 2_752_407. Auto-fill cells are
-        now capped at the IRA left after each year's waterfall draw, so a cell
-        no longer asks for IRA dollars the draw already took, and the room
-        spills to the other owner instead.
         """
         hh = Household(your_age=60, spouse_age=54, your_ira=1_600_000, spouse_ira=1_600_000)
         plan = auto_fill_22(hh)
@@ -1401,7 +1394,7 @@ class TestMagiCeilingWaterfallActivation:
             sum(yr.your_conversion + yr.spouse_conversion for yr in result.years)
         )
         assert total_achieved > 0, "precondition: the 22%-fill plan must convert something"
-        assert total_achieved == approx(2_752_407, tol=1)
+        assert total_achieved == approx(2_751_694, tol=1)
 
 
 class TestWaterfallMarginalBaselineC8Followup:
