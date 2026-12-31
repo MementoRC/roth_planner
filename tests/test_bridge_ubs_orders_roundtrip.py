@@ -216,6 +216,85 @@ def test_malformed_orders_are_skipped_with_a_warning(store):
     assert sum("ubs_orders" in w for w in parsed.warnings) == 2
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), -1.0, 10**13, 1e13])
+def test_an_order_with_a_nonfinite_negative_or_oversized_fee_is_dropped(store, value):
+    data = _through_the_wire(_bundle(_orders()))
+    data["records"]["ubs_orders"]["you"][0]["lots"][0]["total_fees"] = value
+    parsed = parse_v5(data)
+    assert parsed.records.ubs_orders == {"you": (_orders()[1],)}
+    assert any("malformed order" in w for w in parsed.warnings)
+
+
+def test_a_nan_price_and_a_negative_quantity_are_dropped(store):
+    data = _through_the_wire(_bundle(_orders()))
+    data["records"]["ubs_orders"]["you"][0]["execution_price"] = float("nan")
+    data["records"]["ubs_orders"]["you"][1]["quantity"] = -5
+    assert parse_v5(data).records.ubs_orders == {}
+
+
+def test_an_in_bundle_duplicate_reference_is_counted_once(store, monkeypatch):
+    first, second = _orders()
+    bundle = _bundle([first, second, second])
+    session = _run_import(monkeypatch, _through_the_wire(bundle))
+    assert [o.reference_number for o in ubs.load_ubs_orders()] == ["REF1", "REF2"]
+    assert _stcg(session) == pytest.approx(-5.0)  # not -10
+    assert any("Ignored 1 UBS exercise order" in n for n in _notices(session))
+
+
+def test_the_correction_uses_the_merged_orders_when_the_post_write_load_raises(store, monkeypatch):
+    real_save = ubs.save_ubs_orders
+    saved: list[bool] = []
+
+    def save(orders):
+        real_save(orders)
+        saved.append(True)
+
+    def load_after_write_fails(*a, **k):
+        if saved:
+            raise ubs.UbsActivityStoreError("read failed after the write")
+        return real_load()
+
+    real_load = ubs.load_ubs_orders
+    monkeypatch.setattr(ubs, "save_ubs_orders", save)
+    monkeypatch.setattr(ubs, "load_ubs_orders", load_after_write_fails)
+    session = _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
+    assert saved
+    assert _stcg(session) == pytest.approx(-5.0)
+
+
+def test_a_correction_that_cannot_be_computed_aborts_the_import(store, monkeypatch):
+    import engine.ubs_exercise_ytd as ytd_mod
+
+    def broken(*a, **k):
+        raise RuntimeError("cannot compute")
+
+    monkeypatch.setattr(ytd_mod, "correct_ubs_option_basis", broken)
+    errors: list[str] = []
+    session = _run_import(monkeypatch, _through_the_wire(_bundle(_orders())), errors=errors)
+    assert len(errors) == 1
+    assert "UBS" in errors[0]
+    assert not session.get(db.IMPORT_APPLIED_KEY)
+    assert db.load_ytd_snapshot() is None
+    monkeypatch.undo()
+    assert ubs.load_ubs_orders() == []
+
+
+def test_the_order_merge_happens_inside_the_transaction(store, monkeypatch):
+    """A local order saved after the plan but before the write must survive."""
+    concurrent = _make_order("CONCURRENT", date(2026, 5, 5), bargain_element=7.0, fees=1.0)
+    real_plan = db._plan_ubs_orders
+
+    def plan_then_concurrent_save(incoming, ready):
+        planned = real_plan(incoming, ready)
+        ubs.save_ubs_orders([concurrent])
+        return planned
+
+    monkeypatch.setattr(db, "_plan_ubs_orders", plan_then_concurrent_save)
+    _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
+    refs = {o.reference_number for o in ubs.load_ubs_orders()}
+    assert refs == {"CONCURRENT", "REF1", "REF2"}
+
+
 def test_an_order_with_a_wrong_typed_field_is_dropped_and_reported(store):
     data = _through_the_wire(_bundle(_orders()))
     data["records"]["ubs_orders"]["you"][0]["lots"][0]["total_fees"] = "forty"

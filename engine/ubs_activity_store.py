@@ -132,6 +132,9 @@ def order_from_dict(data: dict[str, Any]) -> UbsActivityOrder:
     )
 
 
+_MAX_MAGNITUDE = 1e12
+
+
 def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
@@ -148,15 +151,17 @@ def validate_order(order: UbsActivityOrder) -> None:
         order.entered_through,
         order.proceeds_method,
     ]
-    numbers = [order.quantity, order.execution_price, order.total_shares_delivered]
+    # Quantities, prices, fees and taxes cannot be negative; proceeds can be.
+    unsigned = [order.quantity, order.execution_price, order.total_shares_delivered]
+    signed: list[Any] = []
     if order.limit_price is not None:
-        numbers.append(order.limit_price)
+        unsigned.append(order.limit_price)
     dates = [order.entry_date, order.execution_date]
     if order.funds_available_date is not None:
         dates.append(order.funds_available_date)
     for lot in order.lots:
         texts.append(lot.grant_number)
-        numbers += [
+        unsigned += [
             lot.grant_price,
             lot.grant_quantity,
             lot.execution_quantity,
@@ -164,18 +169,22 @@ def validate_order(order: UbsActivityOrder) -> None:
             lot.cancel_quantity,
             lot.total_fees,
             lot.total_taxes,
-            lot.gross_proceeds,
-            lot.net_proceeds,
         ]
+        signed += [lot.gross_proceeds, lot.net_proceeds]
         dates.append(lot.grant_date)
         if lot.funds_available_date is not None:
             dates.append(lot.funds_available_date)
     if not (
         all(isinstance(t, str) for t in texts)
-        and all(_is_number(n) for n in numbers)
+        and all(_is_number(n) for n in unsigned + signed)
         and all(isinstance(d, date) for d in dates)
     ):
         raise ValueError("UBS order has a field of the wrong type")
+    # NaN and inf fail the bound comparison; the bound also rejects absurd ints.
+    if not all(0 <= n <= _MAX_MAGNITUDE for n in unsigned) or not all(
+        abs(n) <= _MAX_MAGNITUDE for n in signed
+    ):
+        raise ValueError("UBS order has a non-finite, negative or oversized number")
 
 
 def save_ubs_orders(orders: Sequence[UbsActivityOrder]) -> None:
