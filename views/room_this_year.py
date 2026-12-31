@@ -254,14 +254,14 @@ def _current_result(sig: tuple) -> RoomResult | None:
 def _run(hh: Household, sig: tuple) -> None:
     ytd = ytd_with_exercised(_actuals(), hh)
     current = _current_plan()
-    discount_rate, terminal_tax_rate = optimizer_panel.optimizer_settings()
+    discount_rate, heir_tax_rate = optimizer_panel.optimizer_settings()
     nii = optimizer_panel.manual_nii()
     best = optimize_exercises(
         hh,
         current_plan=current,
         ytd=ytd,
         discount_rate=discount_rate,
-        terminal_tax_rate=terminal_tax_rate,
+        heir_tax_rate=heir_tax_rate,
         net_inv_income=nii,
         exercised=exercised_this_year(hh),
     ).best
@@ -301,6 +301,7 @@ def _apply_split(hh: Household, result: RoomResult) -> None:
     # The plan changed under both cached optimizer results.
     for key in (optimizer_panel.RESULT_KEY, optimizer_panel.SIG_KEY, RESULT_KEY, SIG_KEY):
         st.session_state.pop(key, None)
+    optimizer_panel.invalidate_comparison()
     st.session_state[FLASH_KEY] = (
         "Split applied: this year's conversions to the Conversion Plan (session only) "
         "and exercises to the saved schedule."

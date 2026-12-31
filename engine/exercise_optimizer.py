@@ -49,6 +49,11 @@ _MAGI_STRATEGIES = ("irmaa-safe", "aca-safe")
 # the eventual recipient; callers can pass their own rate.
 DEFAULT_TERMINAL_IRA_TAX_RATE = 0.24
 
+# Step 3a: the two heir-bracket scenarios the optimizer is run under. Defaults
+# the user can change in the optimizer panel (heirs in a low vs a high bracket).
+HEIR_TAX_RATE_LOW = 0.12
+HEIR_TAX_RATE_HIGH = 0.32
+
 
 @dataclass
 class OptimizedPlan:
@@ -452,11 +457,11 @@ def _year_cost(yr: YearResult) -> float:
     )
 
 
-def _terminal_deferred_tax(years: list[YearResult], terminal_tax_rate: float) -> float:
+def _terminal_deferred_tax(years: list[YearResult], heir_tax_rate: float) -> float:
     """Tax still owed on the pre-tax balances left at the end of the projection
     (audit-1008 F-07): traditional plus inherited IRA closing balances of the
-    final year, at ``terminal_tax_rate``. Roth and brokerage balances carry no
-    deferred ordinary-income tax."""
+    final year, at ``heir_tax_rate``. Roth balances are tax-free and brokerage
+    balances get a stepped-up basis at death, so neither carries heir tax."""
     if not years:
         return 0.0
     final = years[-1]
@@ -466,7 +471,7 @@ def _terminal_deferred_tax(years: list[YearResult], terminal_tax_rate: float) ->
         + final.your_inherited_balance_end
         + final.spouse_inherited_balance_end
     )
-    return max(pre_tax, 0.0) * terminal_tax_rate
+    return max(pre_tax, 0.0) * heir_tax_rate
 
 
 def _ranking_score(
@@ -502,7 +507,7 @@ def _score_candidate(
     magi_ceiling_fn: Callable[[int, str], float] | None = None,
     magi_of: Callable[[YearResult], float] | None = None,
     discount_rate: float = 0.0,
-    terminal_tax_rate: float = DEFAULT_TERMINAL_IRA_TAX_RATE,
+    heir_tax_rate: float = DEFAULT_TERMINAL_IRA_TAX_RATE,
     qcds: Mapping[int, float] | None = None,
     spouse_qcds: Mapping[int, float] | None = None,
     net_inv_income: float = 0.0,
@@ -539,7 +544,7 @@ def _score_candidate(
             for yr in result.years
             if tested_magi(yr) > magi_ceiling_fn(yr.year, yr.filing_status or hh.filing_status)
         ]
-    terminal = _terminal_deferred_tax(result.years, terminal_tax_rate)
+    terminal = _terminal_deferred_tax(result.years, heir_tax_rate)
     return OptimizedPlan(
         ceiling_label,
         schedule,
@@ -596,7 +601,7 @@ def optimize_exercises(
     ceilings: list[tuple[str, str, _AutofillFn]] | None = None,
     *,
     discount_rate: float = 0.0,
-    terminal_tax_rate: float = DEFAULT_TERMINAL_IRA_TAX_RATE,
+    heir_tax_rate: float = DEFAULT_TERMINAL_IRA_TAX_RATE,
     net_inv_income: float = 0.0,
     exercised: GrantExercises | None = None,
 ) -> OptimizerResult:
@@ -616,7 +621,7 @@ def optimize_exercises(
 
     audit-1008 F-07 (user decision D2): the score also counts the tax still
     owed on traditional/inherited IRA money left at the end
-    (``terminal_tax_rate``), so a plan cannot look cheap just by deferring
+    (``heir_tax_rate``), so a plan cannot look cheap just by deferring
     tax past the horizon. ``discount_rate`` (default 0) discounts each year's
     cost to the base year; at 0 the score is the plain nominal sum.
 
@@ -702,7 +707,7 @@ def optimize_exercises(
             magi_ceiling_fn=magi_fn,
             magi_of=_aca_magi if strategy == "aca-safe" else None,
             discount_rate=discount_rate,
-            terminal_tax_rate=terminal_tax_rate,
+            heir_tax_rate=heir_tax_rate,
             qcds=current_plan.qcds if current_plan is not None else None,
             spouse_qcds=current_plan.spouse_qcds if current_plan is not None else None,
             net_inv_income=net_inv_income,
@@ -719,7 +724,7 @@ def optimize_exercises(
         hh_copy, baseline_conv, end_age=end_age, ytd=ytd, net_inv_income=net_inv_income
     )
     baseline_cost = _lifetime_total_cost(baseline_result.years)
-    baseline_terminal = _terminal_deferred_tax(baseline_result.years, terminal_tax_rate)
+    baseline_terminal = _terminal_deferred_tax(baseline_result.years, heir_tax_rate)
     baseline_score = _ranking_score(
         baseline_result.years, hh.base_year, discount_rate, baseline_terminal
     )
@@ -741,3 +746,122 @@ def optimize_exercises(
         baseline_cost=baseline_cost,
         baseline_score=baseline_score,
     )
+
+
+@dataclass
+class ScenarioComparison:
+    """The optimizer run under several named heir-rate scenarios.
+
+    ``results[s]`` is the optimizer's result under scenario ``s``; its winner is
+    that scenario's plan. ``scores[plan][scenario]`` scores each scenario's
+    plan under every scenario's rate; ``regret[plan][scenario]`` is that score
+    minus the best score any plan achieves under the scenario; ``worst_regret``
+    is the per-plan maximum of those.
+    """
+
+    rates: dict[str, float]
+    results: dict[str, OptimizerResult]
+    scores: dict[str, dict[str, float]]
+    regret: dict[str, dict[str, float]]
+    worst_regret: dict[str, float]
+
+    @property
+    def min_regret_plan(self) -> str:
+        """Scenario name whose plan has the smallest worst-case regret (ties go
+        to the first scenario)."""
+        return min(self.worst_regret, key=lambda name: self.worst_regret[name])
+
+
+def regret_table(
+    scores: Mapping[str, Mapping[str, float]],
+) -> tuple[dict[str, dict[str, float]], dict[str, float]]:
+    """Regret of each plan under each scenario, and each plan's worst case.
+
+    ``scores[plan][scenario]`` is a cost (lower is better). The regret of a plan
+    under a scenario is its cost minus the lowest cost any plan reaches there.
+    """
+    scenarios = {s for per_scenario in scores.values() for s in per_scenario}
+    best = {s: min(per[s] for per in scores.values()) for s in scenarios}
+    regret = {p: {s: per[s] - best[s] for s in per} for p, per in scores.items()}
+    worst = {p: max(r.values()) for p, r in regret.items()}
+    return regret, worst
+
+
+def score_plan(
+    hh: Household,
+    plan: OptimizedPlan,
+    *,
+    ytd: YTDSnapshot | None = None,
+    end_age: int = 95,
+    discount_rate: float = 0.0,
+    heir_tax_rate: float = DEFAULT_TERMINAL_IRA_TAX_RATE,
+    net_inv_income: float = 0.0,
+    exercised: GrantExercises | None = None,
+) -> float:
+    """Ranking score of an already-built plan under the given heir tax rate.
+
+    ``hh`` is the household as passed to ``optimize_exercises`` (the exercised
+    adjustment is applied here the same way)."""
+    realized = exercised if exercised is not None else exercises_from_ytd(ytd)
+    hh_copy = copy.deepcopy(household_with_exercised(hh, realized))
+    hh_copy.exercise_schedule = plan.schedule
+    result = run_scenario(
+        hh_copy, plan.conversions, end_age=end_age, ytd=ytd, net_inv_income=net_inv_income
+    )
+    terminal = _terminal_deferred_tax(result.years, heir_tax_rate)
+    return _ranking_score(result.years, hh.base_year, discount_rate, terminal)
+
+
+def optimize_under_scenarios(
+    hh: Household,
+    scenarios: Mapping[str, float],
+    current_plan: ConversionPlan | None = None,
+    ytd: YTDSnapshot | None = None,
+    end_age: int = 95,
+    ceilings: list[tuple[str, str, _AutofillFn]] | None = None,
+    *,
+    discount_rate: float = 0.0,
+    net_inv_income: float = 0.0,
+    exercised: GrantExercises | None = None,
+) -> ScenarioComparison:
+    """Run the optimizer once per named heir-tax-rate scenario and cross-score.
+
+    ``scenarios`` maps a scenario name to its heir tax rate (a fraction). Each
+    scenario's winning plan is re-scored under every scenario's rate, giving the
+    plans x scenarios table and each plan's worst-case regret (groundwork for a
+    minimax-regret choice).
+    """
+    common = {
+        "current_plan": current_plan,
+        "ytd": ytd,
+        "end_age": end_age,
+        "ceilings": ceilings,
+        "discount_rate": discount_rate,
+        "net_inv_income": net_inv_income,
+        "exercised": exercised,
+    }
+    results = {
+        name: optimize_exercises(hh, heir_tax_rate=rate, **common)  # type: ignore[arg-type]
+        for name, rate in scenarios.items()
+    }
+    score_kwargs = {
+        "ytd": ytd,
+        "end_age": end_age,
+        "discount_rate": discount_rate,
+        "net_inv_income": net_inv_income,
+        "exercised": exercised,
+    }
+    scores = {
+        plan_name: {
+            scen_name: score_plan(
+                hh,
+                results[plan_name].best,
+                heir_tax_rate=rate,
+                **score_kwargs,  # type: ignore[arg-type]
+            )
+            for scen_name, rate in scenarios.items()
+        }
+        for plan_name in scenarios
+    }
+    regret, worst = regret_table(scores)
+    return ScenarioComparison(dict(scenarios), results, scores, regret, worst)
