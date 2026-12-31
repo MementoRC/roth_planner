@@ -8,6 +8,7 @@ from engine.data_bridge_browser import is_pyodide
 from engine.ledger_ignore import ledger_rows
 from engine.pdf_ledger import load_ledger, rederive_ordinary_dividends, statement_amounts_by_owner
 from engine.tax import LTCG_RATES_MFJ
+from engine.ytd_year import prepare_manual_snapshot
 from models.household import Household
 from models.ytd_income import (
     HOUSEHOLD,
@@ -357,6 +358,14 @@ def _render_save_discard(owner: str, operator: str, drafts: dict, single: bool) 
             st.button("Discard changes", key="ytd_manual_discard", on_click=_discard)
 
 
+def _render_other_year_notice(hh: Household, other_year: int) -> None:
+    st.warning(
+        f"The saved year-to-date figures are for {other_year}, not {hh.base_year}. They are "
+        f"left out of every projection and cannot be edited here as {hh.base_year} figures. "
+        f"Clear them or re-import the {hh.base_year} year-to-date data to enter figures here."
+    )
+
+
 def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     manual = st.checkbox(
         "Manual entry",
@@ -366,7 +375,12 @@ def render_manual_entry_partial(hh: Household) -> YTDSnapshot:
     )
 
     # Get existing snapshot or create empty
-    ytd: YTDSnapshot = st.session_state.get("ytd_snapshot", YTDSnapshot())
+    ytd, other_year = prepare_manual_snapshot(
+        hh, st.session_state.get("ytd_snapshot", YTDSnapshot(tax_year=hh.base_year))
+    )
+    if other_year is not None:
+        _render_other_year_notice(hh, other_year)
+        return ytd
     ledger = load_ledger()
     amounts = statement_amounts_by_owner(ledger, ytd)
     has_ignored = any(row.ignored for row in ledger_rows(ledger))
