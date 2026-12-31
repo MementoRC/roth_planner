@@ -15,6 +15,7 @@ from engine.scenario_autofill import auto_fill_12
 from engine.scenario_types import ConversionPlan
 from models.household import Household
 from models.ytd_income import YTDSnapshot
+from views.ytd_access import projection_ytd
 
 PLAN_STATE_KEYS = (
     "conv_plan_your",
@@ -26,18 +27,14 @@ PLANNER_PLAN_LABEL = "Conversion Plan"
 FALLBACK_PLAN_LABEL = "Fill 12%"
 
 
-def scenario_ytd_and_nii() -> tuple[YTDSnapshot | None, int]:
+def scenario_ytd_and_nii(hh: Household) -> tuple[YTDSnapshot | None, int]:
     """This year's actuals (when the sidebar toggle is on) and the NIIT
     estimate, as the Conversion Plan page feeds them to run_scenario."""
     # C26 (audit-0721): thread base-year YTD actuals through, mirroring the
     # apply_ytd_to_projection gating already used by sweet_spot.py/aca_irmaa.py
     # -- otherwise the sidebar's "Include this year's actuals" toggle has
-    # no effect on this page. run_scenario itself narrows ytd to the base year.
-    ytd = (
-        st.session_state.get("ytd_snapshot")
-        if st.session_state.get("apply_ytd_to_projection", False)
-        else None
-    )
+    # no effect on this page. #129: only a snapshot for the base year comes back.
+    ytd = projection_ytd(hh)
     nii = int(st.session_state.get("net_inv_income", scalar_default("net_inv_income")))
     return ytd, nii
 
@@ -59,7 +56,7 @@ def conversion_plan_from_state() -> ConversionPlan:
 
 def active_plan(hh: Household) -> tuple[ConversionPlan, YTDSnapshot | None, int, str]:
     """``(plan, ytd, nii, plan_label)`` for the plan the user is working on."""
-    ytd, nii = scenario_ytd_and_nii()
+    ytd, nii = scenario_ytd_and_nii(hh)
     if planner_state_present():
         return conversion_plan_from_state(), ytd, nii, PLANNER_PLAN_LABEL
     # audit-1018 F-10: size Fill 12% with the same YTD the projection runs with.

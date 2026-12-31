@@ -36,6 +36,7 @@ from views._exercised import exercised_this_year
 from views._format import fmt_dollars
 from views.conversion_state import clear_conversion_widgets
 from views.setup._state import autosave_user_defaults
+from views.ytd_access import projection_ytd
 
 RESULT_KEY = "_auto_opt_result"
 SIG_KEY = "_auto_opt_sig"
@@ -188,12 +189,11 @@ def _render_settings(half: str) -> None:
         )
 
 
-def _projection_ytd() -> YTDSnapshot | None:
+def _projection_ytd(hh: Household) -> YTDSnapshot | None:
     """This year's actuals when the sidebar's "Include this year's actuals"
-    toggle is on (same gating as views/planner.py), else None."""
-    if not st.session_state.get("apply_ytd_to_projection", False):
-        return None
-    return st.session_state.get("ytd_snapshot")
+    toggle is on (same gating as views/planner.py) and they are for the base
+    year, else None."""
+    return projection_ytd(hh)
 
 
 def _current_plan() -> ConversionPlan:
@@ -240,7 +240,7 @@ def _signature(
 
 def _render_signature(hh: Household) -> tuple:
     hh.effective_schedule()  # run its idempotent in-place key migration first
-    return _signature(hh, _projection_ytd(), _current_plan(), exercised_this_year(hh))
+    return _signature(hh, _projection_ytd(hh), _current_plan(), exercised_this_year(hh))
 
 
 def current_result(hh: Household, sig: tuple | None = None) -> OptimizerResult | None:
@@ -254,7 +254,7 @@ def current_result(hh: Household, sig: tuple | None = None) -> OptimizerResult |
 
 
 def _run_optimizer(hh: Household, sig: tuple) -> None:
-    ytd = _projection_ytd()
+    ytd = _projection_ytd(hh)
     current_plan = _current_plan()
     discount_rate, heir_tax_rate = optimizer_settings()
     st.session_state[RESULT_KEY] = optimize_exercises(

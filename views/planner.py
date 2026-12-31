@@ -249,7 +249,7 @@ def grid_normalized_conversions(
     years outside the window dropped, RMD-era zeroed, IRA-balance clamp), so
     writing the result into conv_plan_* makes the grid's round-trip a no-op.
     """
-    ytd, nii = scenario_ytd_and_nii()
+    ytd, nii = scenario_ytd_and_nii(hh)
     plan = ConversionPlan(
         your_conversions=dict(your),
         spouse_conversions=dict(spouse),
@@ -299,7 +299,7 @@ def render(hh: Household) -> None:
     with col_btn1:
         if st.button("🎯 Auto-Fill to 12%", use_container_width=True):
             # audit-1018 F-10: size with the same YTD the projection below uses.
-            plan = auto_fill_12(hh, *scenario_ytd_and_nii())
+            plan = auto_fill_12(hh, *scenario_ytd_and_nii(hh))
             st.session_state.conv_plan_your = plan.your_conversions
             st.session_state.conv_plan_spouse = plan.spouse_conversions
             st.session_state.conv_plan_qcd = plan.qcds
@@ -318,7 +318,7 @@ def render(hh: Household) -> None:
 
     render_conversion_half(hh)
 
-    _ytd, net_inv_income = scenario_ytd_and_nii()
+    _ytd, net_inv_income = scenario_ytd_and_nii(hh)
     render_readonly_input(
         "Additional net investment income (NIIT estimate)",
         f"${net_inv_income:,.0f}/yr",
@@ -330,11 +330,6 @@ def render(hh: Household) -> None:
     # --- Build and run scenario ---
     plan = conversion_plan_from_state()
     result = run_scenario(hh, plan, "Custom", end_age=95, ytd=_ytd, net_inv_income=net_inv_income)
-    if result.ytd_ignored_tax_year is not None:
-        st.warning(
-            f"The saved year-to-date figures are for {result.ytd_ignored_tax_year}, "
-            f"not {hh.base_year}, so they are not applied to this projection."
-        )
 
     # Filter to the conversion window (WINDOW_YEARS years from the starting age)
     conv_window = _conversion_window(hh, result.years)

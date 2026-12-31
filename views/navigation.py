@@ -17,6 +17,7 @@ import streamlit as st
 from models.household import Household
 from views._exercised import effective_household, holdings_missing_notice
 from views._shared import NAV_KEY, _go_to
+from views.ytd_access import raw_session_ytd, render_ytd_mismatch_warning
 from views.ytd_drafts import DRAFT_KEY, has_unsaved
 
 
@@ -139,8 +140,12 @@ def render_routed_page(page_id: str, hh: Household) -> None:
     """Render *page_id*: projection pages (``NETTED_PAGES``) get the effective
     household, every other page the raw one. A projection page without a
     holdings import warns that this year's exercises are not counted."""
-    if page_id in NETTED_PAGES and (notice := holdings_missing_notice(hh)):
-        st.warning(notice)
+    if page_id in NETTED_PAGES:
+        if notice := holdings_missing_notice(hh):
+            st.warning(notice)
+        # #129: one warning for every projection page that now leaves a
+        # prior-year snapshot out.
+        render_ytd_mismatch_warning(hh)
     route_target(page_id)(effective_household(hh) if page_id in NETTED_PAGES else hh)
 
 
@@ -185,9 +190,7 @@ def render_sidebar_nav() -> str:
                     on_click=_go_to(page_id),  # _go_to is a factory: it returns the callback
                     width="stretch",
                 )
-        if group == "This Year" and has_unsaved(
-            st.session_state.get(DRAFT_KEY), st.session_state.get("ytd_snapshot")
-        ):
+        if group == "This Year" and has_unsaved(st.session_state.get(DRAFT_KEY), raw_session_ytd()):
             # Outside the expander: a collapsed expander's children are not
             # rendered. Never on the button label.
             st.sidebar.caption("✎ Unsaved YTD entries — open This Year's Income to save")

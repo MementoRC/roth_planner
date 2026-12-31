@@ -353,7 +353,7 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         # A null/invalid tax_year falls back to the fresh-snapshot default.
         and not (k == "tax_year" and (type(v) is not int or v < 1900))
     }
-    return YTDSnapshot(
+    snapshot = YTDSnapshot(
         **data,
         gain_events=events,
         income_events=income_events,
@@ -362,6 +362,21 @@ def ytd_from_dict(data: dict) -> YTDSnapshot:
         manual_marks=manual_marks,
         ubs_withholding_by_owner=ubs_withholding,
     )
+    if "tax_year" not in data:
+        # A legacy file with no (valid) year must not read as the model default
+        # 2026 (#129). Its saved-at year is the best evidence of the year it
+        # holds; with no date either the year stays unknown (None) and the
+        # snapshot is applied as it always was.
+        snapshot.tax_year = _saved_year(snapshot.snapshot_date)  # type: ignore[assignment]
+    return snapshot
+
+
+def _saved_year(snapshot_date: object) -> int | None:
+    """The year of an ISO ``YYYY-MM-DD`` date, or None when it is not one."""
+    if isinstance(snapshot_date, str) and snapshot_date[:4].isdigit():
+        year = int(snapshot_date[:4])
+        return year if year >= 1900 else None
+    return None
 
 
 def save_ytd_snapshot(ytd: YTDSnapshot) -> None:

@@ -26,6 +26,7 @@ from views._format import (
 )
 from views._shared import render_completeness_badge
 from views._style import render_page_header
+from views.ytd_access import projection_ytd
 
 
 def render(hh: Household):
@@ -61,8 +62,7 @@ def render(hh: Household):
     # -- otherwise the sidebar's "Include this year's actuals" toggle has
     # no effect on the dashboard. run_scenario/run_no_conversion narrow ytd to
     # the base year internally.
-    _apply_ytd = st.session_state.get("apply_ytd_to_projection", False)
-    _ytd = st.session_state.get("ytd_snapshot") if _apply_ytd else None
+    _ytd = projection_ytd(hh)
     # audit-1008 F-78: price NIIT on the Assumptions NII estimate, as Conversion
     # Plan and Sweet Spot do.
     _nii = int(st.session_state.get("net_inv_income", scalar_default("net_inv_income")))

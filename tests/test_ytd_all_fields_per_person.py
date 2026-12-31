@@ -528,9 +528,10 @@ def test_ytd_from_dict_cleans_oversized_and_wrong_type_amounts() -> None:
     assert out.total_ordinary_income == 12.5
 
 
-def test_ytd_from_dict_null_tax_year_falls_back_to_default() -> None:
-    assert ytd_from_dict({"tax_year": None}).tax_year == YTDSnapshot().tax_year
-    assert ytd_from_dict({"tax_year": "2026"}).tax_year == YTDSnapshot().tax_year
+def test_ytd_from_dict_invalid_tax_year_is_unknown_not_the_default() -> None:
+    # #129: a null/invalid year is "unknown", never silently the model default.
+    assert ytd_from_dict({"tax_year": None}).tax_year is None
+    assert ytd_from_dict({"tax_year": "2026"}).tax_year is None
     assert ytd_from_dict({"tax_year": 2025}).tax_year == 2025
 
 

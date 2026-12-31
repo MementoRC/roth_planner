@@ -40,6 +40,7 @@ from views._format import fmt_dollars, fmt_pct
 from views._shared import edit_link_button
 from views._style import render_page_header
 from views.conversion_state import clear_conversion_widgets
+from views.ytd_access import session_ytd
 
 RESULT_KEY = "_room_result"
 SIG_KEY = "_room_sig"
@@ -199,10 +200,11 @@ def _md(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _actuals() -> YTDSnapshot | None:
+def _actuals(hh: Household) -> YTDSnapshot | None:
     """This year's actuals, regardless of the sidebar toggle: the toggle
-    governs projections on other pages; this page is about this year."""
-    return st.session_state.get("ytd_snapshot")
+    governs projections on other pages; this page is about this year. A
+    snapshot for another tax year is not this year's actuals (#129)."""
+    return session_ytd(hh)
 
 
 def _current_plan() -> ConversionPlan:
@@ -252,7 +254,7 @@ def _current_result(sig: tuple) -> RoomResult | None:
 
 
 def _run(hh: Household, sig: tuple) -> None:
-    ytd = ytd_with_exercised(_actuals(), hh)
+    ytd = ytd_with_exercised(_actuals(hh), hh)
     current = _current_plan()
     discount_rate, heir_tax_rate = optimizer_panel.optimizer_settings()
     nii = optimizer_panel.manual_nii()
@@ -472,7 +474,7 @@ def render(hh: Household) -> None:
         "year's actuals\" is on."
     )
     show_exercise_warnings(hh)
-    ytd = _actuals()
+    ytd = _actuals(hh)
     hh.effective_schedule()  # run its idempotent in-place key migration first
     sig = _signature(
         hh, ytd, _current_plan(), exercised_this_year(hh)

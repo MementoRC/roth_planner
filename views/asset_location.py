@@ -21,6 +21,7 @@ from views._format import (
 )
 from views._shared import render_completeness_badge
 from views._style import render_page_header
+from views.ytd_access import projection_ytd
 
 STRATEGIES = {
     "equity_first": ("Equity First", "#22c55e"),
@@ -90,8 +91,7 @@ def render(hh: Household):
     # Use the auto-fill 12% plan as the conversion schedule
     # issue #41 (audit-1018 F-10): size Fill 12% exactly as the Dashboard does,
     # with the sidebar-gated YTD snapshot and the Assumptions NII estimate.
-    _apply_ytd = st.session_state.get("apply_ytd_to_projection", False)
-    _ytd = st.session_state.get("ytd_snapshot") if _apply_ytd else None
+    _ytd = projection_ytd(hh)
     _nii = int(st.session_state.get("net_inv_income", scalar_default("net_inv_income")))
     plan = auto_fill_12(hh, _ytd, _nii)
     # Combine your + spouse conversions into a single annual amount

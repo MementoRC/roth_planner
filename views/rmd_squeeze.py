@@ -43,6 +43,7 @@ from views._format import (
 )
 from views._shared import render_completeness_badge, render_readonly_input
 from views._style import render_page_header
+from views.ytd_access import projection_ytd
 
 
 def plan_qcds(state) -> tuple[dict[int, float], dict[int, float]]:
@@ -84,8 +85,7 @@ def render(hh: Household):
     # --- Run scenarios ---
     # Inject base-year realized YTD income when the user opted in (mirrors
     # Sweet Spot / ACA+IRMAA gating, views/sweet_spot.py).
-    _apply_ytd = st.session_state.get("apply_ytd_to_projection", False)
-    _ytd = st.session_state.get("ytd_snapshot") if _apply_ytd else None
+    _ytd = projection_ytd(hh)
     # audit-1008 F-78: price NIIT on the Assumptions NII estimate, as Conversion
     # Plan and Sweet Spot do.
     _nii = int(st.session_state.get("net_inv_income", scalar_default("net_inv_income")))

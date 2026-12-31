@@ -64,13 +64,14 @@ def test_ytd_is_used_only_when_the_toggle_is_on() -> None:
     def _app() -> None:
         import streamlit as st
 
+        from models.household import Household
         from views.plan_source import scenario_ytd_and_nii
 
         st.session_state["ytd_snapshot"] = "SNAP"
         st.session_state["apply_ytd_to_projection"] = False
-        off = scenario_ytd_and_nii()
+        off = scenario_ytd_and_nii(Household())
         st.session_state["apply_ytd_to_projection"] = True
-        on = scenario_ytd_and_nii()
+        on = scenario_ytd_and_nii(Household())
         st.session_state["out"] = (off[0], on[0])
 
     at = AppTest.from_function(_app, default_timeout=60)

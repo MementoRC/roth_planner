@@ -101,7 +101,7 @@ def test_room_page_passes_the_manual_estimate(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(page, "summarize_this_year", fake_summary)
     monkeypatch.setattr(page, "rmd_lookahead", fake_lookahead)
-    monkeypatch.setattr(page, "_actuals", lambda: None)
+    monkeypatch.setattr(page, "_actuals", lambda _hh: None)
     monkeypatch.setattr(page, "_current_plan", ConversionPlan)
     monkeypatch.setattr(page.st, "session_state", {})
     page._run(_hh(), ())

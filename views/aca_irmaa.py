@@ -40,6 +40,7 @@ from views._format import (
 )
 from views._shared import render_completeness_badge, render_readonly_input
 from views._style import render_page_header
+from views.ytd_access import projection_ytd
 
 # The shared 3-significant-digit dollar tick format (views/_format.py).
 DOLLAR_TICKS = DOLLAR_TICKFORMAT
@@ -119,8 +120,7 @@ def render(hh: Household):
 
     # Inject base-year realized YTD investment income when the user opted in
     # (mirrors Sweet Spot's apply_ytd_to_projection gating, views/sweet_spot.py).
-    _apply_ytd = st.session_state.get("apply_ytd_to_projection", False)
-    _ytd = st.session_state.get("ytd_snapshot") if _apply_ytd else None
+    _ytd = projection_ytd(hh)
     net_inv_income = int(st.session_state.get("net_inv_income", scalar_default("net_inv_income")))
 
     with col_info:

@@ -46,6 +46,7 @@ from engine.withdrawal_waterfall import (
     allocate_ira_draw,
     solve_waterfall,
 )
+from engine.ytd_year import applicable_ytd
 from models.household import Household, SurvivorScenario
 from models.ytd_income import (
     YTDSnapshot,
@@ -2293,17 +2294,6 @@ def run_scenario(
     )
 
 
-def applicable_ytd(hh: Household, ytd: YTDSnapshot | None) -> YTDSnapshot | None:
-    """``ytd`` if it is for the base year, else None (#129).
-
-    A snapshot left over from another tax year must not be merged into the base
-    year. A legacy snapshot with no tax year (None) is applied as before.
-    """
-    if ytd is None or ytd.tax_year in (None, hh.base_year):
-        return ytd
-    return None
-
-
 @dataclass
 class ProjectionState:
     """The loop-carried state of a projection, between two calendar years.
@@ -2532,6 +2522,7 @@ def project_year_with_draw(
     legacy expense debit realized no gain and ran after tax was computed.
     Only the brokerage is sold; a need it cannot cover stays unfunded.
     """
+    ytd = applicable_ytd(hh, ytd)
     irmaa_fallback = _irmaa_fallback_magi(yr_idx, hh, plan, ytd, net_inv_income, state)
     if draw is not None:
         return _project_given_draw(

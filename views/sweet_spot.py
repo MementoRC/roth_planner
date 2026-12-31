@@ -47,6 +47,7 @@ from views._format import (
 )
 from views._shared import render_completeness_badge, render_readonly_input
 from views._style import render_page_header
+from views.ytd_access import projection_ytd
 
 
 def render(hh: Household) -> None:
@@ -109,8 +110,7 @@ def render(hh: Household) -> None:
 
     # --- Compute base income ---
     # Inject base-year realized YTD income into MAGI when the user opted in (niit-5).
-    _apply_ytd = st.session_state.get("apply_ytd_to_projection", False)
-    _ytd = st.session_state.get("ytd_snapshot") if _apply_ytd else None
+    _ytd = projection_ytd(hh)
     # audit-0809 #08: the traditional-IRA withdrawal that funds living expenses,
     # IRMAA surcharges and ACA premiums belongs in every base this page computes
     # -- without it the whole page priced a household that pays its bills from
