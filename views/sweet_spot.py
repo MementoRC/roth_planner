@@ -163,8 +163,8 @@ def render(hh: Household) -> None:
     c4.metric("Base MAGI", fmt_dollars(base.base_magi))
     if _selected_draw > 0:
         st.caption(
-            f"Base MAGI includes {fmt_dollars(_selected_draw)} of traditional-IRA "
-            "withdrawal needed to fund living expenses, IRMAA surcharges and ACA "
+            f"Base MAGI includes {fmt_dollars(_selected_draw)} of taxable "
+            "withdrawals needed to fund living expenses, IRMAA surcharges and ACA "
             "premiums this year -- every zone below is measured on top of it."
         )
 

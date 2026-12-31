@@ -920,7 +920,16 @@ def _own_history_fills(
     gated = {year: (0.0, 0.0)}
     ledgers = zero_conversion_roth_ledgers(hh, zero_years, year)
 
+    # PR #174 Codex r2: a conversion cannot exceed what the waterfall leaves in
+    # the traditional IRAs (Roth-funded years draw the rest from Roth).
+    ira_left = max(zero_year.your_ira_begin - zero_year.forced_your_ira_draw, 0.0) + max(
+        zero_year.spouse_ira_begin - zero_year.forced_spouse_ira_draw, 0.0
+    )
+
     def _fill(bracket: int, blind: float) -> float:
+        return min(_boundary(bracket, blind), ira_left)
+
+    def _boundary(bracket: int, blind: float) -> float:
         return draw_aware_boundary(
             hh,
             base,

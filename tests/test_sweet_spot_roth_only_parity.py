@@ -9,9 +9,11 @@ Synthetic households only.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
-from engine.scenario_autofill import _conversion_for_draw, _RoomInputs
+from engine.scenario_autofill import _conversion_for_draw, _RoomInputs, auto_fill_22
 from engine.sweet_spot_compute import (
     base_income_for_year,
     forced_draw_fills,
@@ -50,6 +52,45 @@ def _earnings_year(hh: Household) -> int:
     year = next((y for y, yr in sorted(years.items()) if yr.roth_earnings_income > 0.0), None)
     assert year is not None, "synthetic household must reach a taxable Roth-earnings year"
     return year
+
+
+def test_roth_funded_year_with_no_ira_gets_zero_fill_in_every_year() -> None:
+    hh = _roth_only_hh()
+    draws = zero_conversion_ira_draws(hh)
+
+    fills = forced_draw_fills(hh, ytd=None, net_inv_income=0.0, ira_draws=draws)
+
+    assert fills
+    assert all(fill == (0.0, 0.0) for fill in fills.values())
+
+
+def test_partial_ira_left_after_the_draw_caps_the_fill() -> None:
+    hh = _roth_only_hh()
+    year = _earnings_year(hh)
+    zero_years = dict(zero_conversion_years(hh))
+    zero_years[year] = replace(
+        zero_years[year], your_ira_begin=40_000.0, forced_your_ira_draw=10_000.0
+    )
+    draws = zero_conversion_ira_draws(hh)
+
+    fills = forced_draw_fills(
+        hh, ytd=None, net_inv_income=0.0, ira_draws=draws, zero_years=zero_years
+    )
+
+    assert fills[year][0] <= 30_000.0 + 1.0
+    assert fills[year][1] == pytest.approx(30_000.0, abs=1.0)
+
+
+def test_autofill_cell_is_zero_when_the_waterfall_draws_the_whole_ira() -> None:
+    hh = _roth_only_hh()
+    hh.your_ira = 30_000.0
+    first = zero_conversion_years(hh)[BASE_YEAR]
+    assert first.forced_your_ira_draw >= 30_000.0 - 1.0
+
+    plan = auto_fill_22(hh)
+
+    assert (plan.your_conversions.get(BASE_YEAR) or 0.0) == pytest.approx(0.0, abs=1.0)
+    assert (plan.spouse_conversions.get(BASE_YEAR) or 0.0) == 0.0
 
 
 def test_sweet_spot_base_magi_matches_run_scenario_in_a_roth_only_year() -> None:
