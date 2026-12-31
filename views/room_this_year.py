@@ -254,14 +254,14 @@ def _current_result(sig: tuple) -> RoomResult | None:
 def _run(hh: Household, sig: tuple) -> None:
     ytd = ytd_with_exercised(_actuals(), hh)
     current = _current_plan()
-    discount_rate, terminal_tax_rate = optimizer_panel.optimizer_settings()
+    discount_rate, heir_tax_rate = optimizer_panel.optimizer_settings()
     nii = optimizer_panel.manual_nii()
     best = optimize_exercises(
         hh,
         current_plan=current,
         ytd=ytd,
         discount_rate=discount_rate,
-        heir_tax_rate=terminal_tax_rate,
+        heir_tax_rate=heir_tax_rate,
         net_inv_income=nii,
         exercised=exercised_this_year(hh),
     ).best

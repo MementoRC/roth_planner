@@ -107,7 +107,7 @@ def manual_nii() -> float:
 
 
 def optimizer_settings() -> tuple[float, float]:
-    """(discount_rate, terminal_tax_rate) as fractions, from the session."""
+    """(discount_rate, heir_tax_rate) as fractions, from the session."""
     discount = float(st.session_state.get(DISCOUNT_STORE_KEY, _DEFAULT_DISCOUNT_PCT))
     return discount / 100.0, terminal_rate_pct() / 100.0
 
@@ -256,13 +256,13 @@ def current_result(hh: Household, sig: tuple | None = None) -> OptimizerResult |
 def _run_optimizer(hh: Household, sig: tuple) -> None:
     ytd = _projection_ytd()
     current_plan = _current_plan()
-    discount_rate, terminal_tax_rate = optimizer_settings()
+    discount_rate, heir_tax_rate = optimizer_settings()
     st.session_state[RESULT_KEY] = optimize_exercises(
         hh,
         current_plan=current_plan,
         ytd=ytd,
         discount_rate=discount_rate,
-        heir_tax_rate=terminal_tax_rate,
+        heir_tax_rate=heir_tax_rate,
         net_inv_income=manual_nii(),
         exercised=exercised_this_year(hh),
     )
@@ -276,6 +276,14 @@ def _run_optimizer(hh: Household, sig: tuple) -> None:
         exercised=exercised_this_year(hh),
     )
     st.session_state[SIG_KEY] = sig
+
+
+def regret_caption(worst_regret: dict[str, float], pick: str) -> str:
+    """Caption naming the min-regret plan; both plans when they tie within $1."""
+    best = worst_regret[pick]
+    if all(abs(regret - best) <= 1.0 for regret in worst_regret.values()):
+        return f"Both plans have the same worst-case regret ({fmt_dollars(best)})."
+    return f"The {pick} plan has the smaller worst-case regret ({fmt_dollars(best)})."
 
 
 def _render_scenarios(comparison: ScenarioComparison) -> None:
@@ -296,10 +304,7 @@ def _render_scenarios(comparison: ScenarioComparison) -> None:
     ]
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     pick = comparison.min_regret_plan
-    st.caption(
-        f"The {pick} plan has the smaller worst-case regret "
-        f"({fmt_dollars(comparison.worst_regret[pick])})."
-    )
+    st.caption(regret_caption(comparison.worst_regret, pick))
     for name in names:
         best = comparison.results[name].best
         st.caption(

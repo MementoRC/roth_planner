@@ -92,7 +92,7 @@ def test_terminal_deferred_tax_matches_the_final_pre_tax_balances() -> None:
     assert never.terminal_deferred_tax == pytest.approx(pre_tax * DEFAULT_TERMINAL_IRA_TAX_RATE)
 
 
-def test_terminal_tax_rate_is_configurable() -> None:
+def test_heir_tax_rate_is_configurable() -> None:
     hh = _household()
     low = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, heir_tax_rate=0.10)
     high = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, heir_tax_rate=0.37)

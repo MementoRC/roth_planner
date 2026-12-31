@@ -21,6 +21,7 @@ from engine.exercise_optimizer import (
 from engine.scenario_autofill import auto_fill_22
 from engine.scenario_types import ConversionPlan, YearResult
 from models.household import Household
+from views.optimizer_panel import regret_caption
 
 
 def _no_conversions(hh: Household, ytd: object, net_inv_income: float = 0.0) -> ConversionPlan:
@@ -143,3 +144,14 @@ def test_optimize_under_scenarios_cross_evaluates_consistently() -> None:
         assert min(cmp.regret[p][s] for p in scen) == pytest.approx(0.0)
     assert cmp.min_regret_plan in scen
     assert cmp.worst_regret[cmp.min_regret_plan] == min(cmp.worst_regret.values())
+
+
+def test_regret_caption_says_both_plans_tie_within_a_dollar() -> None:
+    caption = regret_caption({"low": 500.0, "high": 500.5}, "low")
+    assert caption.startswith("Both plans have the same worst-case regret")
+    assert "smaller" not in caption
+
+
+def test_regret_caption_names_the_smaller_regret_plan() -> None:
+    caption = regret_caption({"low": 500.0, "high": 900.0}, "low")
+    assert caption.startswith("The low plan has the smaller worst-case regret")
