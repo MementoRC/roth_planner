@@ -25,6 +25,7 @@ from engine.ubs_activity_csv import (
     UbsActivityOrder,
     UbsActivityParseError,
     classify_ubs_csv_text,
+    latest_settled_withholding_rate,
     parse_ubs_activity_text,
 )
 from engine.ubs_activity_store import (
@@ -127,6 +128,15 @@ def _notice_failed(notices: Iterable[Notice]) -> bool:
     return any(kind == "error" for kind, _ in notices)
 
 
+def _stored_withholding_rate() -> float | None:
+    """Rate UBS withheld on the last settled stored order, to price a
+    provisional (taxes N/A) upload; None when nothing usable is stored."""
+    try:
+        return latest_settled_withholding_rate(load_ubs_orders())
+    except UbsActivityStoreError:
+        return None
+
+
 def import_option_exercise_files(
     files: Iterable[tuple[str, bytes]], import_orders: OrderImporter, today: date
 ) -> tuple[list[Notice], bool]:
@@ -140,12 +150,13 @@ def import_option_exercise_files(
     notices: list[Notice] = []
     orders: list[UbsActivityOrder] = []
     saved = False
+    observed_rate = _stored_withholding_rate()
     for name, raw in files:
         try:
             text = raw.decode("utf-8-sig")
             kind = classify_ubs_csv_text(text)
             if kind == KIND_ORDER:
-                order = parse_ubs_activity_text(text)
+                order = parse_ubs_activity_text(text, withholding_rate=observed_rate)
                 orders.append(order)
                 tag = " Taxes (provisional)." if order.taxes_provisional else ""
                 notices.append(("info", f"{name}: detected as exercise order.{tag}"))
