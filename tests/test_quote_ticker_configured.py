@@ -58,6 +58,38 @@ def test_default_fetch_requests_configured_ticker_url(monkeypatch: pytest.Monkey
     assert urls[0].endswith("/ZZZZ")
 
 
+def test_browser_unavailable_shows_info_notice_not_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.market_quote import BROWSER_QUOTE_UNAVAILABLE
+    from views.option_exercise._partials import _price_basis
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(st, "info", lambda msg, *a, **k: calls.append(("info", str(msg))))
+    monkeypatch.setattr(st, "warning", lambda msg, *a, **k: calls.append(("warning", str(msg))))
+    result = QuoteResult("ZZZZ", None, None, None, "d", error=BROWSER_QUOTE_UNAVAILABLE)
+
+    _price_basis.show_quote_failure(result)
+
+    assert calls == [
+        ("info", "Live quote unavailable in the browser version — enter the price manually.")
+    ]
+
+
+def test_other_failure_keeps_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    from views.option_exercise._partials import _price_basis
+
+    calls: list[str] = []
+    monkeypatch.setattr(st, "info", lambda *a, **k: calls.append("info"))
+    monkeypatch.setattr(st, "warning", lambda *a, **k: calls.append("warning"))
+    monkeypatch.setattr(st, "expander", lambda *a, **k: __import__("contextlib").nullcontext())
+    monkeypatch.setattr(st, "code", lambda *a, **k: None)
+
+    _price_basis.show_quote_failure(QuoteResult("ZZZZ", None, None, None, "d", error="HTTP 503"))
+
+    assert calls == ["warning"]
+
+
 def test_configured_ticker_falls_back_to_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(st, "session_state", {})
     assert configured_ticker() == load_defaults()["stock_ticker"]

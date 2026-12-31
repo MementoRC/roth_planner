@@ -15,11 +15,21 @@ unhandled exception.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import requests  # type: ignore[import-untyped]
+
+try:  # only importable inside Pyodide (the stlite browser build)
+    from pyodide.ffi import JsException  # type: ignore[import-not-found,unused-ignore]
+except ImportError:
+    JsException = None
+
+BROWSER_QUOTE_UNAVAILABLE = (
+    "Live quote unavailable in the browser version — enter the price manually."
+)
 
 _CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
 _USER_AGENT = (
@@ -43,6 +53,18 @@ class QuoteResult:
     def ok(self) -> bool:
         return self.price is not None and self.error is None
 
+    @property
+    def browser_unavailable(self) -> bool:
+        """True when the quote cannot be fetched because we run in the browser."""
+        return self.error == BROWSER_QUOTE_UNAVAILABLE
+
+
+def _network_errors() -> tuple[type[BaseException], ...]:
+    """requests failures, plus Pyodide's JsException (browser CORS) when present."""
+    if JsException is None:
+        return (requests.RequestException,)
+    return (requests.RequestException, JsException)
+
 
 def fetch_stock_quote(
     ticker: str = "ACME",
@@ -62,11 +84,27 @@ def fetch_stock_quote(
     detail = f"Yahoo Finance {ticker}"
     url = _CHART_URL.format(ticker=ticker)
 
+    if sys.platform == "emscripten":  # the browser blocks this request (CORS)
+        return QuoteResult(
+            ticker=ticker,
+            price=None,
+            currency=None,
+            fetched_at=None,
+            detail=detail,
+            error=BROWSER_QUOTE_UNAVAILABLE,
+        )
+
     try:
         resp = http.get(url, headers={"User-Agent": _USER_AGENT}, timeout=timeout)
-    except requests.RequestException as exc:
+    except _network_errors() as exc:
+        is_browser_block = JsException is not None and isinstance(exc, JsException)
         return QuoteResult(
-            ticker=ticker, price=None, currency=None, fetched_at=None, detail=detail, error=str(exc)
+            ticker=ticker,
+            price=None,
+            currency=None,
+            fetched_at=None,
+            detail=detail,
+            error=BROWSER_QUOTE_UNAVAILABLE if is_browser_block else str(exc),
         )
 
     if resp.status_code != 200:

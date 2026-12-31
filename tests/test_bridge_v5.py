@@ -260,7 +260,7 @@ class TestClassify:
         with pytest.raises(UnsupportedBundleVersionError, match="no format_version"):
             classify_bundle({"your_age": 61, "filing_status": "MFJ"})
 
-    @pytest.mark.parametrize("version", [7, 0, -1, "5", True, 5.0])
+    @pytest.mark.parametrize("version", [8, 0, -1, "5", True, 5.0])
     def test_classify_future_or_bogus_version_refused(self, version):
         with pytest.raises(UnsupportedBundleVersionError, match=repr(version)):
             classify_bundle({"format_version": version})

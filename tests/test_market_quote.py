@@ -50,6 +50,61 @@ def _chart_payload(price: float | None, currency: str = "USD") -> dict:
     }
 
 
+class _FakeJsError(Exception):
+    """Stand-in for ``pyodide.ffi.JsException`` (browser CORS/NetworkError)."""
+
+
+class TestFetchStockQuoteBrowser:
+    def test_js_exception_becomes_browser_notice(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import engine.market_quote as mq
+
+        monkeypatch.setattr(mq, "JsException", _FakeJsError)
+        session = _FakeSession(exc=_FakeJsError("NetworkError: Failed to load"))
+
+        result = fetch_stock_quote("ZZZZ", session=session)
+
+        assert result.ok is False
+        assert result.price is None
+        assert result.error == mq.BROWSER_QUOTE_UNAVAILABLE
+        assert result.browser_unavailable is True
+
+    def test_non_network_exception_still_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import engine.market_quote as mq
+
+        monkeypatch.setattr(mq, "JsException", _FakeJsError)
+        session = _FakeSession(exc=RuntimeError("real defect"))
+
+        with pytest.raises(RuntimeError):
+            fetch_stock_quote("ZZZZ", session=session)
+
+    def test_without_pyodide_js_exception_is_not_swallowed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import engine.market_quote as mq
+
+        monkeypatch.setattr(mq, "JsException", None)
+        session = _FakeSession(exc=_FakeJsError("boom"))
+
+        with pytest.raises(_FakeJsError):
+            fetch_stock_quote("ZZZZ", session=session)
+
+    def test_emscripten_skips_the_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import engine.market_quote as mq
+
+        monkeypatch.setattr(mq.sys, "platform", "emscripten")
+        session = _FakeSession(_FakeResponse(200, _chart_payload(1.0)))
+
+        result = fetch_stock_quote("ZZZZ", session=session)
+
+        assert session.calls == []
+        assert result.error == mq.BROWSER_QUOTE_UNAVAILABLE
+        assert result.browser_unavailable is True
+
+    def test_ordinary_failure_is_not_browser_unavailable(self) -> None:
+        session = _FakeSession(_FakeResponse(503))
+        assert fetch_stock_quote(session=session).browser_unavailable is False
+
+
 class TestFetchStockQuoteHappyPath:
     def test_parses_regular_market_price(self) -> None:
         session = _FakeSession(_FakeResponse(200, _chart_payload(202.35)))
