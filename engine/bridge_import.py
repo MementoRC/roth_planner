@@ -60,6 +60,7 @@ from engine.portfolio_sync.shapes import (
     PortfolioSnapshot,
     account_summary_from_dict,
 )
+from engine.ubs_activity_csv import UbsActivityOrder
 from engine.upload_merge import (
     build_user_defaults_session_updates,
     extract_bundle_magi,
@@ -665,6 +666,8 @@ class ImportResult:
     magi_candidates: dict[int, float]
     joint_conflicts: tuple[dict[str, Any], ...]
     notices: tuple[str, ...] = ()  # things the import kept or skipped, for the view to say
+    # UBS exercise orders of the selected slots, for the view to merge into the order store.
+    ubs_orders: tuple[UbsActivityOrder, ...] = ()
 
 
 # Accounts are grouped by owner after an import, keeping each owner's own
@@ -927,6 +930,10 @@ def _apply_v5(
         magi_candidates=magi,
         joint_conflicts=conflicts,
         notices=(*notices, *override_notices, *_double_count_notices(ledger)),
+        # The order store has no owner field: only the operator's own slot lands.
+        ubs_orders=(
+            tuple(bundle.records.ubs_orders.get(operator, ())) if operator in record_slots else ()
+        ),
     )
 
 

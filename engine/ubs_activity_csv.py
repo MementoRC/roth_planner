@@ -46,7 +46,7 @@ number/reference-number data.
 
 Only NQO same-day-sale exercises (Transaction Type "SDS") have been observed
 in an export. Any other transaction type is refused outright (see
-_KNOWN_TRANSACTION_TYPES) rather than silently run through this module's
+KNOWN_TRANSACTION_TYPES) rather than silently run through this module's
 same-day-sale bargain-element math, which has not been verified to hold for
 a hold-to-expiry or cashless-hold exercise.
 
@@ -128,7 +128,7 @@ _LOT_HEADER_FIRST_COLUMN = "Grant Number"
 
 # Transaction types this module knows how to model. "SDS" (same-day sale) is
 # the only one observed in exports so far -- see module docstring.
-_KNOWN_TRANSACTION_TYPES = frozenset({"SDS"})
+KNOWN_TRANSACTION_TYPES = frozenset({"SDS"})
 
 _NET_PROCEEDS_TOLERANCE = 0.01
 
@@ -309,11 +309,11 @@ def _validate_lots(order: UbsActivityOrder) -> None:
 
 def _build_order(order_row: list[str], lot_rows: list[list[str]]) -> UbsActivityOrder:
     transaction_type = order_row[6].strip()
-    if transaction_type not in _KNOWN_TRANSACTION_TYPES:
+    if transaction_type not in KNOWN_TRANSACTION_TYPES:
         raise UbsActivityParseError(
             f"Unrecognized transaction type {transaction_type!r} for order "
-            f"{order_row[0]!r} -- only {sorted(_KNOWN_TRANSACTION_TYPES)} are modeled "
-            "by this parser. Do not extend _KNOWN_TRANSACTION_TYPES without first "
+            f"{order_row[0]!r} -- only {sorted(KNOWN_TRANSACTION_TYPES)} are modeled "
+            "by this parser. Do not extend KNOWN_TRANSACTION_TYPES without first "
             "verifying this module's same-day-sale bargain-element math against a "
             "real export of the new type."
         )

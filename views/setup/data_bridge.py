@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -59,7 +60,7 @@ from engine.data_sources.committed import (
 )
 from engine.data_sources.orchestrator import BUNDLE_SCALARS_KEY, stamp_bundle_scalars
 from engine.data_sources.record import discard_pdf_balance_candidates, record_magi_candidates
-from engine.demo_mode import is_demo_mode
+from engine.demo_mode import demo_for_run, is_demo_mode
 from engine.instance_identity import (
     CorruptInstanceOwnerError,
     adopt_instance_id,
@@ -792,8 +793,14 @@ def _consistent_selection(ready: _ReadyImport) -> frozenset[str]:
     return selected if ticked is True else selected - {ready.operator}
 
 
-def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
+def _settle_ytd(
+    result: ImportResult, ready: _ReadyImport, orders: list[Any] | None = None
+) -> list[str] | None:
     """Land the import's YTD in the session, then re-derive the ledger-derived fields.
+
+    *orders*: the UBS orders this import just merged and saved; the STCG
+    correction uses them and never re-reads the store after the write (``None``:
+    the import carried none, so the store is read as the other YTD paths do).
 
     Returns ``_rederive_ytd_from_ledger``'s result: ``None`` when nothing was
     updated, else the kept-manual warnings for the caller to show after commit.
@@ -850,14 +857,14 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         ready.version == "v5"
         and "brokerage" not in sections
         and not (not sections and _flags_only_import(ready))
-        and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger)
+        and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger, orders)
     )
-    ubs_notes = _land_corrected_stcg(result.ledger) if stcg_only else None
+    ubs_notes = _land_corrected_stcg(result.ledger, orders) if stcg_only else None
     if ready.version == "v5" and "brokerage" not in sections:
         _resplit_dividends_if_qualified_changed(result, ready)
     if not sections:
         return ubs_notes
-    derived = _rederive_ytd_from_ledger(result.ledger, sections=sections)
+    derived = _rederive_ytd_from_ledger(result.ledger, sections=sections, orders=orders)
     return derived if ubs_notes is None else ubs_notes + (derived or [])
 
 
@@ -910,7 +917,7 @@ def _flags_only_import(ready: Any) -> bool:
     return bool(selected) and all(getattr(slots.get(s), "flags_only", False) for s in selected)
 
 
-def _land_corrected_stcg(ledger: object) -> list[str] | None:
+def _land_corrected_stcg(ledger: object, orders: list[Any] | None = None) -> list[str] | None:
     """Write ONLY the UBS-corrected household STCG onto the session snapshot;
     every other brokerage field keeps its imported value. A household STCG
     hand entry is settled as the full brokerage landing settles it. Returns
@@ -920,7 +927,7 @@ def _land_corrected_stcg(ledger: object) -> list[str] | None:
 
     snap = st.session_state["ytd_snapshot"]
     totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
-    corrected, warnings = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    corrected, warnings = _correct_ubs_basis(totals, ledger, snap.tax_year, orders)
     if abs(corrected["stcg_ytd"] - snap.household_value("stcg_ytd")) < 0.005:
         # Already corrected: a strict no-op (no write, no mark settled, no notice).
         return None
@@ -967,6 +974,92 @@ def _stamp_bundle_scalars_in_baseline(scalar_updates: dict) -> None:
         return
 
 
+class _UbsOrdersError(Exception):
+    """The UBS exercise orders could not be read or written: the import is aborted."""
+
+
+def _foreign_order_count(ready: _ReadyImport, *, own_import: bool) -> int:
+    """Orders in the file that the order store cannot hold for this planner.
+
+    The store has no owner field, so only the operator's own orders of a
+    non-mirrored own import are taken; every other slot's are counted here.
+    """
+    by_slot = getattr(getattr(ready.bundle, "records", None), "ubs_orders", None) or {}
+    return sum(
+        len(orders)
+        for slot, orders in by_slot.items()
+        if slot in ready.selected and not (own_import and slot == ready.operator)
+    )
+
+
+def _plan_ubs_orders(
+    incoming: Sequence[Any], ready: _ReadyImport
+) -> tuple[list[Any] | None, list[str]]:
+    """The file's orders to merge (``None``: nothing to write), deduplicated by
+    reference number, and the notes to show.
+
+    Runs BEFORE the import transaction and reads no store: the read-merge-write
+    is :func:`_write_ubs_orders`, inside it. Only the operator's own orders of a
+    non-mirrored own import land. Demo mode writes nothing.
+    """
+    own_import = ready.version == "v5" and ready.source == "own" and not ready.flipped
+    notes: list[str] = []
+    if _foreign_order_count(ready, own_import=own_import):
+        notes.append(
+            "UBS exercise orders in the file were not imported: they are only imported "
+            "for you, from your own export, not for the other person."
+        )
+    if not incoming or not own_import:
+        return None, notes
+    if demo_for_run():
+        notes.append(
+            "UBS exercise orders were not imported in demo mode; the UBS basis "
+            "correction is not applied in demo."
+        )
+        return None, notes
+    unique: dict[str, Any] = {}
+    for order in incoming:
+        unique.setdefault(order.reference_number, order)  # the first copy wins
+    if duplicates := len(incoming) - len(unique):
+        notes.append(
+            f"Ignored {duplicates} UBS exercise order(s) repeated in the file "
+            "(same reference number); the first copy was kept."
+        )
+    return list(unique.values()), notes
+
+
+def _write_ubs_orders(incoming: list[Any] | None, notes: list[str]) -> list[Any] | None:
+    """Read, merge (a local order wins over the file's copy) and save the orders,
+    all INSIDE the import transaction so no concurrent save is overwritten.
+
+    Returns the merged list (``None``: this import carries no orders, so
+    nothing was read or written). A failure is never swallowed: it propagates,
+    rolling the whole import back.
+    """
+    if incoming is None:
+        return None
+    import engine.ubs_activity_store as ubs_store
+
+    try:
+        existing = ubs_store.load_ubs_orders()
+    except (ubs_store.UbsActivityStoreError, StoreUnavailableError) as exc:
+        raise _UbsOrdersError("the saved UBS exercise orders could not be read") from exc
+    held = {o.reference_number for o in existing}
+    fresh = [o for o in incoming if o.reference_number not in held]
+    if skipped := len(incoming) - len(fresh):
+        notes.append(
+            f"Kept your {skipped} saved UBS exercise order(s) over the file's copy "
+            "with the same reference number."
+        )
+    merged = existing + fresh
+    if fresh:
+        try:
+            ubs_store.save_ubs_orders(merged)
+        except Exception as exc:  # noqa: BLE001 - re-raised as the import-aborting error
+            raise _UbsOrdersError("the UBS exercise orders could not be saved") from exc
+    return merged
+
+
 def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
     """Apply a previewed upload: one store transaction, then stage the session.
 
@@ -990,6 +1083,8 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             operator=ready.operator,
             apply_v4_bundle=apply_bundle,
         )
+        # Everything that can fail on a read is checked before the transaction.
+        incoming_orders, order_notes = _plan_ubs_orders(getattr(result, "ubs_orders", ()), ready)
         with store_transaction(st.session_state, BUNDLE_SCALARS_KEY, "ytd_snapshot"):
             commit_import(
                 result,
@@ -1007,7 +1102,9 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             # A statement-PDF balance candidate was computed from accounts this
             # import just replaced; leaving it would offer a superseded figure.
             discard_pdf_balance_candidates(slots_with_replaced_accounts(ready.plan, ready.selected))
-            kept_warnings = _settle_ytd(result, ready)
+            # Before the re-derive: the UBS STCG correction reads these orders.
+            merged_orders = _write_ubs_orders(incoming_orders, order_notes)
+            kept_warnings = _settle_ytd(result, ready, merged_orders)
     except EmptySnapshotWriteRefusedError:
         st.error(
             "Import refused: this bundle would remove every account from your "
@@ -1021,6 +1118,9 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             "Import refused: the saved portfolio could not be read, so it was "
             "left untouched and nothing was imported."
         )
+        return
+    except _UbsOrdersError as exc:
+        st.error(f"Import aborted: {exc}. Nothing was imported or changed.")
         return
 
     st.session_state[IMPORT_APPLIED_KEY] = True
@@ -1076,6 +1176,7 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             )
         )
     notices.extend(("warning", note) for note in getattr(result, "notices", ()))
+    notices.extend(("warning", note) for note in order_notes)
     applied = " + ".join(s for s in SLOT_ORDER if s in ready.selected)
     notices.append(("success", f"Applied: {name} ({applied})."))
     if manual_entry_kept_explicit:
@@ -1231,7 +1332,10 @@ def _handle_personal_uploads() -> None:
 
 
 def _rederive_ytd_from_ledger(
-    ledger: object, *, sections: tuple[str, ...] = ("brokerage", "koinly")
+    ledger: object,
+    *,
+    sections: tuple[str, ...] = ("brokerage", "koinly"),
+    orders: list[Any] | None = None,
 ) -> list[str] | None:
     """Re-derive brokerage + Koinly YTD fields onto the session snapshot after an import.
 
@@ -1263,7 +1367,9 @@ def _rederive_ytd_from_ledger(
     ubs_warnings: list[str] = []
     if "brokerage" in sections:
         brokerage_totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
-        brokerage_totals, ubs_warnings = _correct_ubs_basis(brokerage_totals, ledger, snap.tax_year)
+        brokerage_totals, ubs_warnings = _correct_ubs_basis(
+            brokerage_totals, ledger, snap.tax_year, orders
+        )
         apply_brokerage_totals(snap, brokerage_totals)
         kept = snap.settle_manual_marks(
             as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
@@ -1277,7 +1383,9 @@ def _rederive_ytd_from_ledger(
     return ubs_warnings + describe_kept_manual(snap, kept)
 
 
-def _ubs_correction_possible(snap: YTDSnapshot | None, ledger: object) -> bool:
+def _ubs_correction_possible(
+    snap: YTDSnapshot | None, ledger: object, orders: list[Any] | None = None
+) -> bool:
     """True when the UBS option-basis correction, computed here exactly as the
     re-derive would, cuts a nonzero amount from *ledger*'s STCG for *snap*'s
     tax year. A zero cut, no snapshot, or an unreadable store counts as no,
@@ -1287,27 +1395,61 @@ def _ubs_correction_possible(snap: YTDSnapshot | None, ledger: object) -> bool:
     if snap is None:
         return False
     totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
-    corrected, _ = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    corrected, _ = _correct_ubs_basis(totals, ledger, snap.tax_year, orders)
     return corrected["stcg_ytd"] != totals["stcg_ytd"]
 
 
 def _correct_ubs_basis(
-    totals: dict[str, float], ledger: object, tax_year: int
+    totals: dict[str, float],
+    ledger: object,
+    tax_year: int,
+    orders: list[Any] | None = None,
 ) -> tuple[dict[str, float], list[str]]:
-    """*totals* with the UBS option-basis correction applied from the stored
-    exercise orders, as every YTD-page apply does, so an import landing
-    brokerage totals neither restores nor doubles the correction. An unreadable
-    order store leaves *totals* uncorrected and says so."""
-    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+    """*totals* with the UBS option-basis correction applied from the exercise
+    orders, as every YTD-page apply does, so an import landing brokerage totals
+    neither restores nor doubles the correction.
+
+    With *orders* (an import that just saved them) the store is not re-read and
+    a correction that cannot be computed raises :class:`_UbsOrdersError`, which
+    aborts the import rather than commit an uncorrected STCG. Without them an
+    unreadable order store leaves *totals* uncorrected and says so.
+    """
+    from engine.ubs_activity_store import load_ubs_orders
     from engine.ubs_exercise_ytd import correct_ubs_option_basis
 
+    if orders is None:
+        try:
+            orders = load_ubs_orders()
+        except Exception as exc:  # noqa: BLE001 - a READ failure must not abort the page
+            _LOG.warning("UBS exercise orders could not be loaded: %s", exc)
+            return totals, ["UBS exercise data could not be loaded, so the STCG is not corrected."]
+        strict = False
+    else:
+        strict = True
     try:
-        orders = load_ubs_orders()
-    except UbsActivityStoreError as exc:
-        return totals, [f"UBS exercise data could not be loaded, STCG not corrected: {exc}"]
-    return correct_ubs_option_basis(  # type: ignore[arg-type]
-        totals, ledger, orders, tax_year=tax_year, owner=operator_slot()
-    )
+        return correct_ubs_option_basis(  # type: ignore[arg-type]
+            totals, ledger, orders, tax_year=tax_year, owner=operator_slot()
+        )
+    except Exception as exc:  # noqa: BLE001 - strict mode aborts the import, else re-raised
+        if not strict:
+            raise
+        raise _UbsOrdersError("the UBS STCG correction could not be computed") from exc
+
+
+def _held_ubs_orders() -> list[Any]:
+    """The saved UBS exercise orders to export (``[]`` in demo mode, via the store).
+
+    An unreadable store exports none and says so: a file without them leaves
+    the receiver's UBS STCG uncorrected.
+    """
+    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+
+    try:
+        return load_ubs_orders()
+    except (UbsActivityStoreError, StoreUnavailableError) as exc:
+        _LOG.warning("UBS exercise orders left out of the export: %s", exc)
+        st.warning("UBS exercise orders are not in this export (they could not be read).")
+        return []
 
 
 def _handle_personal_exports() -> None:
@@ -1444,6 +1586,7 @@ def _handle_personal_exports() -> None:
                     slot_captured_at=_slot_captured_at(),
                     now=export_now,
                     instance_id=_export_instance_id(),
+                    orders=_held_ubs_orders(),
                 )
                 payload = json.dumps(bundle).encode("utf-8")
                 export_data: bytes = seal(payload, pubkey)

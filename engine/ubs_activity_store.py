@@ -23,7 +23,7 @@ from typing import Any
 
 from engine.store import SINGLE_KEY, CorruptDocumentError, CorruptStoreError, get_store
 from engine.store.namespaces import UBS_ACTIVITY
-from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
+from engine.ubs_activity_csv import KNOWN_TRANSACTION_TYPES, UbsActivityOrder, UbsExerciseLot
 
 
 class UbsActivityStoreError(CorruptDocumentError):
@@ -130,6 +130,65 @@ def order_from_dict(data: dict[str, Any]) -> UbsActivityOrder:
         total_shares_delivered=data["total_shares_delivered"],
         lots=tuple(_lot_from_dict(lot) for lot in data["lots"]),
     )
+
+
+_MAX_MAGNITUDE = 1e12
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def validate_order(order: UbsActivityOrder) -> None:
+    """Raise ``ValueError`` unless every field of *order* has the type the
+    STCG correction does arithmetic on (``order_from_dict`` copies values as-is,
+    so a string amount would otherwise surface later as a ``TypeError``)."""
+    texts: list[Any] = [
+        order.reference_number,
+        order.source,
+        order.order_type,
+        order.transaction_type,
+        order.entered_through,
+        order.proceeds_method,
+    ]
+    # Quantities, prices, fees and taxes cannot be negative; proceeds can be.
+    unsigned = [order.quantity, order.execution_price, order.total_shares_delivered]
+    signed: list[Any] = []
+    if order.limit_price is not None:
+        unsigned.append(order.limit_price)
+    dates = [order.entry_date, order.execution_date]
+    if order.funds_available_date is not None:
+        dates.append(order.funds_available_date)
+    for lot in order.lots:
+        texts.append(lot.grant_number)
+        unsigned += [
+            lot.grant_price,
+            lot.grant_quantity,
+            lot.execution_quantity,
+            lot.open_quantity,
+            lot.cancel_quantity,
+            lot.total_fees,
+            lot.total_taxes,
+        ]
+        signed += [lot.gross_proceeds, lot.net_proceeds]
+        dates.append(lot.grant_date)
+        if lot.funds_available_date is not None:
+            dates.append(lot.funds_available_date)
+    if not (
+        all(isinstance(t, str) for t in texts)
+        and all(_is_number(n) for n in unsigned + signed)
+        and all(isinstance(d, date) for d in dates)
+    ):
+        raise ValueError("UBS order has a field of the wrong type")
+    if order.transaction_type not in KNOWN_TRANSACTION_TYPES:
+        raise ValueError(
+            f"UBS order has an unsupported transaction type {order.transaction_type!r}"
+        )
+    # NaN and inf fail the bound comparison; the bound also rejects absurd ints.
+    if not all(0 <= n <= _MAX_MAGNITUDE for n in unsigned) or not all(
+        abs(n) <= _MAX_MAGNITUDE for n in signed
+    ):
+        raise ValueError("UBS order has a non-finite, negative or oversized number")
 
 
 def save_ubs_orders(orders: Sequence[UbsActivityOrder]) -> None:
