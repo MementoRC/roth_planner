@@ -152,6 +152,31 @@ def test_regret_caption_says_both_plans_tie_within_a_dollar() -> None:
     assert "smaller" not in caption
 
 
+def test_regret_caption_agrees_with_displayed_dollars() -> None:
+    # $500.60 and $501.40 are within $1 yet display as $501 / $501: tie.
+    tie = regret_caption({"low": 500.6, "high": 501.4}, "low")
+    assert tie.startswith("Both plans have the same worst-case regret")
+    # $500.40 vs $500.60 display as $500 / $501: not a tie, though < $1 apart.
+    split = regret_caption({"low": 500.4, "high": 500.6}, "low")
+    assert split.startswith("The low plan has the smaller worst-case regret")
+
+
+def test_invalidate_comparison_drops_only_the_comparison_key() -> None:
+    import streamlit as st
+
+    from views.optimizer_panel import RESULT_KEY, SCENARIO_KEY, invalidate_comparison
+
+    st.session_state[SCENARIO_KEY] = "stale"
+    st.session_state[RESULT_KEY] = "keep"
+    try:
+        invalidate_comparison()
+        assert SCENARIO_KEY not in st.session_state
+        assert st.session_state[RESULT_KEY] == "keep"
+        invalidate_comparison()  # idempotent
+    finally:
+        st.session_state.pop(RESULT_KEY, None)
+
+
 def test_regret_caption_names_the_smaller_regret_plan() -> None:
     caption = regret_caption({"low": 500.0, "high": 900.0}, "low")
     assert caption.startswith("The low plan has the smaller worst-case regret")

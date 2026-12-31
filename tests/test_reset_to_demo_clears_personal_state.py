@@ -81,6 +81,7 @@ STATIC_PERSONAL_KEYS = [
     ("_auto_opt_result", "views/optimizer_panel.py RESULT_KEY (the user's grants and plan)"),
     ("_auto_opt_sig", "views/optimizer_panel.py SIG_KEY (grant fingerprint)"),
     ("_auto_opt_flash", "views/optimizer_panel.py FLASH_KEY"),
+    ("_auto_opt_scenarios", "views/optimizer_panel.py SCENARIO_KEY (heir-rate comparison plans)"),
     ("conv_grid_editor", "views/conversion_state.py GRID_KEY (per-year conversion edits)"),
     ("oe_grid_editor", "views/option_exercise/_partials/_helpers.py _GRID_EDITOR_KEY"),
     ("_oe_shares_state", "views/option_exercise/_partials/_helpers.py _SHARES_STATE_KEY"),

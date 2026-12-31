@@ -279,11 +279,17 @@ def _run_optimizer(hh: Household, sig: tuple) -> None:
 
 
 def regret_caption(worst_regret: dict[str, float], pick: str) -> str:
-    """Caption naming the min-regret plan; both plans when they tie within $1."""
+    """Caption naming the min-regret plan; both plans when they display the same."""
     best = worst_regret[pick]
-    if all(abs(regret - best) <= 1.0 for regret in worst_regret.values()):
+    shown = fmt_dollars(best)
+    if all(fmt_dollars(regret) == shown for regret in worst_regret.values()):
         return f"Both plans have the same worst-case regret ({fmt_dollars(best)})."
     return f"The {pick} plan has the smaller worst-case regret ({fmt_dollars(best)})."
+
+
+def invalidate_comparison() -> None:
+    """Drop the heir-rate comparison; Apply changed the baseline it scored."""
+    st.session_state.pop(SCENARIO_KEY, None)
 
 
 def _render_scenarios(comparison: ScenarioComparison) -> None:
@@ -446,6 +452,7 @@ def render_conversion_half(hh: Household) -> None:
             # The plan is now this result's own winner, not a stale baseline:
             # re-stamp so the same run still feeds the exercise half.
             st.session_state[SIG_KEY] = _render_signature(hh)
+            invalidate_comparison()
             clear_conversion_widgets()
             st.session_state[FLASH_KEY] = {
                 "half": "conversions",
@@ -496,6 +503,7 @@ def render_exercise_half(hh: Household) -> None:
             # The schedule is now this result's own winner (the base projection
             # ignores the stored schedule, #546): re-stamp so it stays current.
             st.session_state[SIG_KEY] = _render_signature(hh)
+            invalidate_comparison()
             st.session_state.pop(_SHARES_STATE_KEY, None)
             st.session_state.pop(_GRID_EDITOR_KEY, None)
             st.session_state[FLASH_KEY] = {

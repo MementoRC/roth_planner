@@ -376,6 +376,7 @@ def _clear_session_for_reseed() -> None:
         "_auto_opt_result",
         "_auto_opt_sig",
         "_auto_opt_flash",
+        "_auto_opt_scenarios",
         "conv_grid_editor",
         "oe_grid_editor",
         "_oe_shares_state",
