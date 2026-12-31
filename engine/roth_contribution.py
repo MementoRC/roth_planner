@@ -394,20 +394,23 @@ class _Inputs:
     joint: bool
 
 
-def _reason(x: _Inputs, phased: float, comp: float, allowed: float) -> str | None:
+def _reason(x: _Inputs, phased: float, comp: float, allowed: float, capped: bool) -> str | None:
     if allowed > 0.0:
         return None
     if phased <= 0.0:
         return REASON_PHASEOUT
     if comp > 0.0:
-        return REASON_TRADITIONAL
+        # The worksheet left room, but the other spouse's contributions used the pool.
+        return REASON_JOINT_USED if capped else REASON_TRADITIONAL
     # Nothing left: on a joint return that has compensation, the other spouse used it.
     return REASON_JOINT_USED if x.joint and sum(x.comp.values()) > 0.0 else REASON_NO_EARNED_INCOME
 
 
-def _person(p: str, x: _Inputs, comp: float) -> PersonRothContribution:
-    """Worksheet 2-2 for *p* with compensation *comp* (own, or the spousal figure)."""
-    allowed = reduced_roth_limit(x.magi, x.lower, x.upper, x.limits[p], comp, x.traditional[p])
+def _person(p: str, x: _Inputs, comp: float, cap: float = math.inf) -> PersonRothContribution:
+    """Worksheet 2-2 for *p* with compensation *comp* (own, or the spousal figure),
+    then capped AFTER the phase-out at *cap*, the combined compensation left."""
+    worksheet = reduced_roth_limit(x.magi, x.lower, x.upper, x.limits[p], comp, x.traditional[p])
+    allowed = min(worksheet, max(cap, 0.0))
     own = reduced_roth_limit(x.magi, x.lower, x.upper, x.limits[p], x.comp[p], x.traditional[p])
     phased = phase_out(x.magi, x.lower, x.upper, x.limits[p])
     return PersonRothContribution(
@@ -415,7 +418,7 @@ def _person(p: str, x: _Inputs, comp: float) -> PersonRothContribution:
         x.limits[p],
         comp,
         allowed,
-        _reason(x, phased, comp, allowed),
+        _reason(x, phased, comp, allowed, capped=allowed < worksheet),
         x.traditional[p],
         allowed > own,
     )
@@ -430,36 +433,51 @@ def _persons(x: _Inputs) -> dict[str, PersonRothContribution]:
     less than that of your spouse"): line 6 is then the lesser of the limit or
     the couple's combined compensation less the OTHER spouse's traditional and
     Roth contributions (recorded + allocated here). The higher (or equal) earner
-    uses their own compensation, conservatively less the other spouse's recorded
-    traditional contributions, so the couple never exceeds combined compensation.
+    uses their own compensation on line 6. AFTER each spouse's phase-out, the
+    allowance is capped so the couple's contributions never exceed the combined
+    compensation (combined less both spouses' recorded traditional contributions
+    and the Roth already allocated to the other).
 
-    Worked example, 2026 MFJ, both 50+ (limit $8,600), $5,000 each, MAGI $247,000:
-    equal compensation, so neither is "less than" the other and each uses own.
+    Worked example 1, 2026 MFJ, both 50+ (limit $8,600), $5,000 each, Roth MAGI
+    $247,000: equal compensation, so neither is "less than" the other.
       line 1 = 247,000; line 2 = 242,000; line 3 = 5,000; line 4 = 10,000;
       line 5 = 0.500; line 6 = lesser of 8,600 or 5,000 = 5,000;
       line 7 = 5,000 x 0.500 = 2,500; line 8 = 5,000 - 2,500 = 2,500 (already a
       multiple of $10, not under $200); line 9 = 0; line 10 = 5,000;
-      line 11 = lesser of 2,500 and 5,000 = $2,500 for EACH spouse.
+      line 11 = lesser of 2,500 and 5,000 = 2,500. Cap: first 10,000 - 0 = 10,000,
+      second 10,000 - 2,500 = 7,500, neither binds -> $2,500 for EACH spouse.
+
+    Worked example 2, same year/limit, the earner has $5,000, the non-earner has
+    already contributed $3,000 to a traditional IRA, Roth MAGI $247,000:
+      earner: line 6 = lesser of 8,600 or 5,000 = 5,000; line 5 = 0.500;
+        line 7 = 2,500; line 8 = 2,500; line 10 = 5,000; line 11 = 2,500;
+        cap after the phase-out = 5,000 - 3,000 = 2,000 -> $2,000.
+      non-earner (less compensation, spousal line 6): lesser of 8,600 or
+        0 + 5,000 - 2,000 = 3,000; line 8 = 1,500; line 9 = 3,000;
+        line 10 = 0; line 11 = $0. Total 2,000 + 3,000 = 5,000 = combined.
     """
     if not x.joint:
         return {p: _person(p, x, x.comp[p]) for p in x.comp}
-    first, second = sorted(x.comp, key=lambda p: -x.comp[p])  # "you" first on a tie
+    first = unowned_contribution_owner(x.comp)
+    second = next(p for p in x.comp if p != first)
     total = sum(x.comp.values())
-    comp_first = max(min(x.comp[first], total - x.traditional[second]), 0.0)
-    out = {first: _person(first, x, comp_first)}
+    recorded = x.traditional[first] + x.traditional[second]
+    out = {first: _person(first, x, x.comp[first], cap=total - recorded)}
+    other_used = x.traditional[first] + out[first].allowed
     comp_second = x.comp[second]
     if comp_second < x.comp[first]:
-        other_used = x.traditional[first] + out[first].allowed
         comp_second = max(total - other_used, 0.0)
-    out[second] = _person(second, x, comp_second)
+    cap_second = total - other_used - x.traditional[second]
+    out[second] = _person(second, x, comp_second, cap=cap_second)
     return out
 
 
 def unowned_contribution_owner(comp: dict[str, float]) -> str:
     """Who carries an IRA contribution of unknown owner: the higher earner by the
     year's compensation, "you" on a tie. The ONE attribution rule for both the
-    household bucket and a legacy (unattributed) snapshot."""
-    return sorted(comp, key=lambda p: -comp[p])[0]  # stable: "you" first on a tie
+    household bucket and a legacy (unattributed) snapshot; also the order in
+    which the spousal rule processes the couple. Independent of mapping order."""
+    return max(comp, key=lambda p: (comp[p], p == "you"))
 
 
 def _traditional(ytd: YTDSnapshot | None, comp: dict[str, float]) -> dict[str, float]:
@@ -513,7 +531,9 @@ def roth_contribution_for_year(
     )
     by_person = _persons(inputs)
     persons = tuple(by_person[p] for p in living)
-    has_nec = any(nec > 0.0 for _w2, nec in _earned(yr, ytd).values())
+    # Flag only an SE deduction that exists (net SE earnings >= $400) in a year
+    # whose wage base is an estimate.
+    uses_estimate = ss_wage_base_is_estimated(yr.year) and _se_deduction_total(yr, ytd, cpi) > 0.0
     return RothContributionYear(
         yr.year,
         status,
@@ -522,5 +542,5 @@ def roth_contribution_for_year(
         upper,
         persons,
         is_estimated_year(yr.year),
-        has_nec and ss_wage_base_is_estimated(yr.year),
+        uses_estimate,
     )

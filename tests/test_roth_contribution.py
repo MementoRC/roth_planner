@@ -389,6 +389,46 @@ class TestCodexR3:
         )
 
 
+class TestCodexR4:
+    def test_combined_cap_applies_after_the_phase_out(self) -> None:
+        # Worked in engine.roth_contribution._persons: earner $5,000, the non-earner
+        # already put $3,000 in a traditional IRA, Roth MAGI $247,000 (halfway):
+        # yr.magi $244,000 + the $3,000 IRA deduction added back (Worksheet 2-1).
+        snap = _joint({"wages_ytd": 5_000.0}, {"deductible_ira_contribution_ytd": 3_000.0})
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=244_000), snap)
+        assert res.roth_magi == 247_000.0
+        p = _by_person(res)
+        assert p["you"].allowed == 2_000.0
+        assert p["spouse"].allowed == 0.0
+
+    def test_equal_earners_still_get_2500_each(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=247_000), _wages(5_000.0, 5_000.0))
+        assert [x.allowed for x in res.persons] == [2_500.0, 2_500.0]
+
+    def test_tie_goes_to_you_whatever_the_mapping_order(self) -> None:
+        assert rc.unowned_contribution_owner({"spouse": 5.0, "you": 5.0}) == "you"
+        assert rc.unowned_contribution_owner({"you": 5.0, "spouse": 5.0}) == "you"
+        assert rc.unowned_contribution_owner({"spouse": 6.0, "you": 5.0}) == "spouse"
+
+    def _yr2027(self) -> YearResult:
+        return YearResult(
+            year=2027, your_age=40, spouse_age=0, phase="clean", filing_status="Single", magi=1.0
+        )
+
+    def test_nec_under_the_se_threshold_is_not_flagged(self) -> None:
+        snap = YTDSnapshot(tax_year=2027, nec_income_ytd=400.0)  # 369.40 net < $400
+        res = rc.roth_contribution_for_year(_hh("Single"), self._yr2027(), snap)
+        assert res.se_wage_base_estimated is False
+
+    def test_all_years_table_flags_the_estimated_se_wage_base(self) -> None:
+        from views import income_control as view
+
+        snap = YTDSnapshot(tax_year=2027, nec_income_ytd=10_000.0)
+        res = rc.roth_contribution_for_year(_hh("Single"), self._yr2027(), snap)
+        assert res.se_wage_base_estimated is True
+        assert view.roth_cell(res).endswith("(SE wage base estimated)")
+
+
 class TestPublished2027:
     def test_notice_2026_66_figures(self) -> None:
         assert rc.contrib_limit_for_year(2027, 0.05) == 7_500.0

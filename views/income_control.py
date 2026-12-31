@@ -211,7 +211,11 @@ def roth_cell(roth: RothContributionYear | None) -> str:
     if roth is None:
         return "-"
     cell = " / ".join(roth_person_text(p) for p in roth.persons)
-    return f"{cell} (estimated)" if roth.estimated else cell
+    if roth.estimated:
+        cell += " (estimated)"
+    if roth.se_wage_base_estimated:
+        cell += " (SE wage base estimated)"
+    return cell
 
 
 def table_rows(result: IncomeControlResult) -> list[dict[str, object]]:
