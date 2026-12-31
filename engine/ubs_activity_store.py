@@ -45,11 +45,41 @@ def merge_ubs_orders(
     browser's repeated downloads (``name.csv``, ``name (1).csv``, ...) parse to
     DISTINCT orders, so dropping earlier ones would understate the STCG
     correction. A *new* order sharing an *existing* order's reference number
-    wins, as a corrected re-upload of the same order.
+    wins, as a corrected re-upload of the same order. Duplicates inside *new*
+    are resolved first (:func:`_resolve_batch`): a settled order beats a
+    provisional one whatever the upload order, and between two of the same
+    kind the later one wins.
     """
     merged = {o.reference_number: o for o in existing}
-    merged.update({o.reference_number: o for o in new})
+    settled = {o.reference_number for o in existing if not o.taxes_provisional}
+    for order in _resolve_batch(new).values():
+        # A provisional-tax order never displaces a settled one.
+        if order.taxes_provisional and order.reference_number in settled:
+            continue
+        merged[order.reference_number] = order
     return list(merged.values())
+
+
+def _resolve_batch(new: Sequence[UbsActivityOrder]) -> dict[str, UbsActivityOrder]:
+    """One order per reference number from an upload batch."""
+    best: dict[str, UbsActivityOrder] = {}
+    for order in new:
+        prior = best.get(order.reference_number)
+        if prior is not None and order.taxes_provisional and not prior.taxes_provisional:
+            continue
+        best[order.reference_number] = order
+    return best
+
+
+def ignored_provisional_orders(
+    existing: Sequence[UbsActivityOrder], new: Sequence[UbsActivityOrder]
+) -> list[UbsActivityOrder]:
+    """The *new* provisional-tax orders that :func:`merge_ubs_orders` ignores
+    because a settled order with the same reference number is already stored
+    or sits in the same batch."""
+    settled = {o.reference_number for o in existing if not o.taxes_provisional}
+    settled |= {o.reference_number for o in new if not o.taxes_provisional}
+    return [o for o in new if o.taxes_provisional and o.reference_number in settled]
 
 
 def _lot_to_dict(lot: UbsExerciseLot) -> dict[str, Any]:
@@ -105,6 +135,7 @@ def order_to_dict(order: UbsActivityOrder) -> dict[str, Any]:
         ),
         "total_shares_delivered": order.total_shares_delivered,
         "lots": [_lot_to_dict(lot) for lot in order.lots],
+        "taxes_provisional": order.taxes_provisional,
     }
 
 
@@ -129,6 +160,7 @@ def order_from_dict(data: dict[str, Any]) -> UbsActivityOrder:
         ),
         total_shares_delivered=data["total_shares_delivered"],
         lots=tuple(_lot_from_dict(lot) for lot in data["lots"]),
+        taxes_provisional=bool(data.get("taxes_provisional", False)),
     )
 
 

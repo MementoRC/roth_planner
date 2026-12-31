@@ -57,7 +57,9 @@ def test_ubs_import_message_escapes_dollars():
         SimpleNamespace(name="order.csv", getvalue=lambda: b"ACTIVITY\n")
     ]
     st.button.return_value = True
-    order = SimpleNamespace(reference_number="R-1", bargain_element=3_600.0)
+    order = SimpleNamespace(
+        reference_number="R-1", bargain_element=3_600.0, warnings=(), taxes_provisional=False
+    )
     with (
         patch.object(_sync_scan, "st", st),
         patch.object(ubs_import, "st", st),
