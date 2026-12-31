@@ -48,7 +48,12 @@ def merge_ubs_orders(
     wins, as a corrected re-upload of the same order.
     """
     merged = {o.reference_number: o for o in existing}
-    merged.update({o.reference_number: o for o in new})
+    for order in new:
+        stored = merged.get(order.reference_number)
+        # A provisional-tax order never displaces a settled one.
+        if stored is not None and order.taxes_provisional and not stored.taxes_provisional:
+            continue
+        merged[order.reference_number] = order
     return list(merged.values())
 
 
@@ -105,6 +110,7 @@ def order_to_dict(order: UbsActivityOrder) -> dict[str, Any]:
         ),
         "total_shares_delivered": order.total_shares_delivered,
         "lots": [_lot_to_dict(lot) for lot in order.lots],
+        "taxes_provisional": order.taxes_provisional,
     }
 
 
@@ -129,6 +135,7 @@ def order_from_dict(data: dict[str, Any]) -> UbsActivityOrder:
         ),
         total_shares_delivered=data["total_shares_delivered"],
         lots=tuple(_lot_from_dict(lot) for lot in data["lots"]),
+        taxes_provisional=bool(data.get("taxes_provisional", False)),
     )
 
 

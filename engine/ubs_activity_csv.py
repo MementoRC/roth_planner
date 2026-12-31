@@ -193,6 +193,8 @@ class UbsActivityOrder:
     funds_available_date: date | None
     total_shares_delivered: int
     lots: tuple[UbsExerciseLot, ...]
+    warnings: tuple[str, ...] = ()
+    taxes_provisional: bool = False
 
     @property
     def bargain_element(self) -> float:
@@ -205,30 +207,66 @@ class UbsActivityOrder:
 # ---------------------------------------------------------------------------
 
 
+_MISSING_CELLS = frozenset({"", "N/A", "NA", "-", "--"})
+
+
+class _MissingFieldError(ValueError):
+    """A required cell is blank or "N/A"; carries the column name."""
+
+    def __init__(self, column: str) -> None:
+        super().__init__(f"missing value in column {column!r}")
+        self.column = column
+
+
+def _is_missing(raw: str) -> bool:
+    return raw.strip().upper() in _MISSING_CELLS
+
+
 def _parse_date(raw: str) -> date:
     return datetime.strptime(raw.strip(), "%m/%d/%Y").date()
 
 
 def _parse_optional_date(raw: str) -> date | None:
-    stripped = raw.strip()
-    if not stripped:
+    if _is_missing(raw):
         return None
-    return _parse_date(stripped)
+    return _parse_date(raw)
 
 
-def _parse_money(raw: str) -> float:
-    """Strip quoted thousands-comma formatting (csv already removed the
-    quotes; only the comma remains) and convert to float."""
-    return float(raw.strip().replace(",", ""))
+def _parse_number(raw: str) -> float | None:
+    """Convert a numeric cell to float; ``None`` when the cell is missing
+    ("N/A", "NA", "-", "--", blank). Strips "$" and thousands commas (csv
+    already removed the quotes) and reads "(1,234.50)" as negative."""
+    if _is_missing(raw):
+        return None
+    text = raw.strip().replace("$", "").replace(",", "")
+    negative = text.startswith("(") and text.endswith(")")
+    value = float(text[1:-1] if negative else text)
+    return -value if negative else value
 
 
 def _parse_optional_money(raw: str) -> float | None:
     """UBS renders a market order's Limit Price as the literal string "N/A"
     rather than leaving it blank -- both are treated as "no limit price"."""
-    stripped = raw.strip()
-    if not stripped or stripped.upper() == "N/A":
-        return None
-    return _parse_money(stripped)
+    return _parse_number(raw)
+
+
+def _required_number(row: list[str], index: int, header: list[str]) -> float:
+    value = _parse_number(row[index])
+    if value is None:
+        raise _MissingFieldError(header[index])
+    return value
+
+
+def _required_date(row: list[str], index: int, header: list[str]) -> date:
+    if _is_missing(row[index]):
+        raise _MissingFieldError(header[index])
+    return _parse_date(row[index])
+
+
+def _optional_int(raw: str) -> int:
+    """Quantity fields the math never reads: missing counts as 0."""
+    value = _parse_number(raw)
+    return 0 if value is None else int(value)
 
 
 # ---------------------------------------------------------------------------
@@ -275,21 +313,82 @@ def _data_rows(block: list[list[str]]) -> list[list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def _build_lot(row: list[str]) -> UbsExerciseLot:
-    return UbsExerciseLot(
+def _build_lot(row: list[str], header: list[str]) -> tuple[UbsExerciseLot, bool]:
+    """Price, execution quantity, fees, taxes, gross and net proceeds are all
+    required: the reconciliation invariant reads every one of them, and an
+    absent fee is not known to be zero. grant/open/cancel quantity are not
+    read by any math, so a missing one counts as 0.
+
+    Exception: Total Taxes "N/A" means UBS has not settled the order yet. The
+    lot is kept and its taxes are PROVISIONAL (second return value True):
+    ``max(0, gross - strike - fees - net)`` rounded to cents, i.e. the
+    reconciliation invariant solved for taxes. When gross or net is also
+    missing that cannot be computed: taxes are 0, and the missing one of
+    gross/net is back-filled from the invariant (both missing drops the lot).
+    """
+    pending = _is_missing(row[8])
+    price = _required_number(row, 2, header)
+    quantity = int(_required_number(row, 4, header))
+    fees = _required_number(row, 7, header)
+    strike = price * quantity
+    gross_raw, net_raw = _parse_number(row[9]), _parse_number(row[10])
+    taxes = 0.0
+    if pending:
+        if gross_raw is None and net_raw is None:
+            raise _MissingFieldError(header[9])
+        if gross_raw is None:
+            gross_raw = (net_raw or 0.0) + strike + fees
+        elif net_raw is None:
+            net_raw = gross_raw - strike - fees
+        else:
+            taxes = max(0.0, round(gross_raw - strike - fees - net_raw, 2))
+    else:
+        taxes = _required_number(row, 8, header)
+    gross = _required_number(row, 9, header) if gross_raw is None else gross_raw
+    net = _required_number(row, 10, header) if net_raw is None else net_raw
+    lot = UbsExerciseLot(
         grant_number=row[0].strip(),
-        grant_date=_parse_date(row[1]),
-        grant_price=_parse_money(row[2]),
-        grant_quantity=int(row[3]),
-        execution_quantity=int(row[4]),
-        open_quantity=int(row[5]),
-        cancel_quantity=int(row[6]),
-        total_fees=_parse_money(row[7]),
-        total_taxes=_parse_money(row[8]),
-        gross_proceeds=_parse_money(row[9]),
-        net_proceeds=_parse_money(row[10]),
+        grant_date=_required_date(row, 1, header),
+        grant_price=price,
+        grant_quantity=_optional_int(row[3]),
+        execution_quantity=quantity,
+        open_quantity=_optional_int(row[5]),
+        cancel_quantity=_optional_int(row[6]),
+        total_fees=fees,
+        total_taxes=taxes,
+        gross_proceeds=gross,
+        net_proceeds=net,
         funds_available_date=_parse_optional_date(row[11]),
     )
+    return lot, pending
+
+
+_PROVISIONAL_WARNING = (
+    "UBS has not reported taxes for this order yet; using a provisional estimate "
+    "(gross - net - fees). Re-import the settled report to replace it."
+)
+
+
+def _build_lots(
+    lot_rows: list[list[str]], header: list[str]
+) -> tuple[tuple[UbsExerciseLot, ...], tuple[str, ...], bool]:
+    """Build each lot; a lot missing a required cell is dropped with a
+    warning naming its row (1-based within the Order Summary) and column.
+    The last value is True when any lot's taxes are provisional."""
+    lots: list[UbsExerciseLot] = []
+    warnings: list[str] = []
+    provisional = False
+    for number, row in enumerate(lot_rows, start=1):
+        try:
+            lot, pending = _build_lot(row, header)
+        except _MissingFieldError as exc:
+            warnings.append(f"Order Summary row {number} skipped: {exc}.")
+            continue
+        lots.append(lot)
+        if pending:
+            provisional = True
+            warnings.append(f"Order Summary row {number}: {_PROVISIONAL_WARNING}")
+    return tuple(lots), tuple(warnings), provisional
 
 
 def _validate_lots(order: UbsActivityOrder) -> None:
@@ -307,7 +406,12 @@ def _validate_lots(order: UbsActivityOrder) -> None:
             )
 
 
-def _build_order(order_row: list[str], lot_rows: list[list[str]]) -> UbsActivityOrder:
+def _build_order(
+    order_row: list[str],
+    order_header: list[str],
+    lot_rows: list[list[str]],
+    lot_header: list[str],
+) -> UbsActivityOrder:
     transaction_type = order_row[6].strip()
     if transaction_type not in _KNOWN_TRANSACTION_TYPES:
         raise UbsActivityParseError(
@@ -318,23 +422,31 @@ def _build_order(order_row: list[str], lot_rows: list[list[str]]) -> UbsActivity
             "real export of the new type."
         )
 
+    lots, warnings, provisional = _build_lots(lot_rows, lot_header)
+    if not lots:
+        raise UbsActivityParseError(
+            "Every Order Summary row was skipped for missing values: " + " ".join(warnings)
+        )
     order = UbsActivityOrder(
         reference_number=order_row[0].strip(),
         source=order_row[1].strip(),
-        entry_date=_parse_date(order_row[2]),
-        execution_date=_parse_date(order_row[3]),
-        quantity=int(order_row[4]),
+        entry_date=_required_date(order_row, 2, order_header),
+        execution_date=_required_date(order_row, 3, order_header),
+        quantity=int(_required_number(order_row, 4, order_header)),
         order_type=order_row[5].strip(),
         transaction_type=transaction_type,
         limit_price=_parse_optional_money(order_row[7]),
-        execution_price=_parse_money(order_row[8]),
+        execution_price=_required_number(order_row, 8, order_header),
         entered_through=order_row[9].strip(),
         proceeds_method=order_row[10].strip(),
         funds_available_date=_parse_optional_date(order_row[11]),
-        total_shares_delivered=int(order_row[12]),
-        lots=tuple(_build_lot(row) for row in lot_rows),
+        total_shares_delivered=_optional_int(order_row[12]),
+        lots=lots,
+        warnings=warnings,
+        taxes_provisional=provisional,
     )
-    _validate_lots(order)
+    if not provisional:  # a provisional tax is derived from net, so it cannot cross-check it
+        _validate_lots(order)
     return order
 
 
@@ -392,7 +504,7 @@ def parse_ubs_activity_text(text: str) -> UbsActivityOrder:
         raise UbsActivityParseError("Order Summary section has no grant-lot data rows.")
 
     try:
-        return _build_order(order_rows[0], lot_rows)
+        return _build_order(order_rows[0], order_block[0], lot_rows, lot_block[0])
     except (ValueError, IndexError) as exc:
         raise UbsActivityParseError(f"Malformed data row in UBS ACTIVITY export: {exc}") from exc
 
