@@ -282,17 +282,28 @@ def test_a_correction_that_cannot_be_computed_aborts_the_import(store, monkeypat
 def test_the_order_merge_happens_inside_the_transaction(store, monkeypatch):
     """A local order saved after the plan but before the write must survive."""
     concurrent = _make_order("CONCURRENT", date(2026, 5, 5), bargain_element=7.0, fees=1.0)
-    real_plan = db._plan_ubs_orders
+    real_write = db._write_ubs_orders
 
-    def plan_then_concurrent_save(incoming, ready):
-        planned = real_plan(incoming, ready)
+    def concurrent_save_inside_the_transaction(incoming, notes):
+        # _write_ubs_orders runs inside the import transaction, before its own load.
         ubs.save_ubs_orders([concurrent])
-        return planned
+        return real_write(incoming, notes)
 
-    monkeypatch.setattr(db, "_plan_ubs_orders", plan_then_concurrent_save)
+    monkeypatch.setattr(db, "_write_ubs_orders", concurrent_save_inside_the_transaction)
     _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
     refs = {o.reference_number for o in ubs.load_ubs_orders()}
     assert refs == {"CONCURRENT", "REF1", "REF2"}
+
+
+def test_an_unsupported_transaction_type_is_dropped_reported_and_leaves_stcg(store, monkeypatch):
+    data = _through_the_wire(_bundle(_orders()[:1]))
+    data["records"]["ubs_orders"]["you"][0]["transaction_type"] = "XYZ"
+    parsed = parse_v5(data)
+    assert parsed.records.ubs_orders == {}
+    assert any("malformed order" in w for w in parsed.warnings)
+    session = _run_import(monkeypatch, data)
+    assert ubs.load_ubs_orders() == []
+    assert _stcg(session) == pytest.approx(BARGAIN - FEES)  # no same-day-sale cut
 
 
 def test_an_order_with_a_wrong_typed_field_is_dropped_and_reported(store):

@@ -23,7 +23,7 @@ from typing import Any
 
 from engine.store import SINGLE_KEY, CorruptDocumentError, CorruptStoreError, get_store
 from engine.store.namespaces import UBS_ACTIVITY
-from engine.ubs_activity_csv import UbsActivityOrder, UbsExerciseLot
+from engine.ubs_activity_csv import KNOWN_TRANSACTION_TYPES, UbsActivityOrder, UbsExerciseLot
 
 
 class UbsActivityStoreError(CorruptDocumentError):
@@ -180,6 +180,10 @@ def validate_order(order: UbsActivityOrder) -> None:
         and all(isinstance(d, date) for d in dates)
     ):
         raise ValueError("UBS order has a field of the wrong type")
+    if order.transaction_type not in KNOWN_TRANSACTION_TYPES:
+        raise ValueError(
+            f"UBS order has an unsupported transaction type {order.transaction_type!r}"
+        )
     # NaN and inf fail the bound comparison; the bound also rejects absurd ints.
     if not all(0 <= n <= _MAX_MAGNITUDE for n in unsigned) or not all(
         abs(n) <= _MAX_MAGNITUDE for n in signed
