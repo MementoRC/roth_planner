@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -821,11 +822,11 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         incoming_ytd = read_bundle_ytd(ready.data)
         ledger_slice = ready.data["sections"].get("ledger") or {}
         ledger_has_data = bool(ledger_slice.get("koinly") or ledger_slice.get("brokerage"))
-    if "ytd_snapshot" not in st.session_state and (ledger_has_data or incoming_ytd is not None):
+    if snapshot_for_rederive() is None and (ledger_has_data or incoming_ytd is not None):
         # Satisfy _rederive_ytd_from_ledger's precondition: in Pyodide there is
         # no saved YTD snapshot to load, so without this seed the re-derive was
         # a permanent no-op in the browser.
-        st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
+        st.session_state["ytd_snapshot"] = YTDSnapshot()
     # The ONE gate for every ledger re-derive of an import (v5 and legacy):
     # re-derive only a section whose ACTIVE rows counting toward the
     # snapshot's tax year changed, so a prior-year row (or an ignore flag on
@@ -858,6 +859,20 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         return ubs_notes
     derived = _rederive_ytd_from_ledger(result.ledger, sections=sections)
     return derived if ubs_notes is None else ubs_notes + (derived or [])
+
+
+def snapshot_for_rederive() -> YTDSnapshot | None:
+    """The YTD snapshot a ledger re-derive must write to: the session's, else
+    the persisted one, installed into the session so the re-derive lands on
+    it (a disk-only snapshot would otherwise keep figures for rows the ledger
+    no longer holds). None when there is neither. Every re-derive path (bundle
+    import, Import Statements toggle) uses this one helper."""
+    snap = st.session_state.get("ytd_snapshot")
+    if snap is None:
+        snap = load_ytd_snapshot()
+        if snap is not None:
+            st.session_state["ytd_snapshot"] = snap
+    return snap
 
 
 def _qualified_by_owner(ytd: Any) -> dict[str, float]:
@@ -909,15 +924,19 @@ def _land_corrected_stcg(ledger: object) -> list[str] | None:
     if abs(corrected["stcg_ytd"] - snap.household_value("stcg_ytd")) < 0.005:
         # Already corrected: a strict no-op (no write, no mark settled, no notice).
         return None
+    before = copy.deepcopy(snap)
     snap.set_household("stcg_ytd", corrected["stcg_ytd"])
     kept = snap.settle_manual_marks(
         as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
         owner=HOUSEHOLD,
         fields=("stcg_ytd",),
     )
-    snap.with_snapshot_date()
-    st.session_state["ytd_snapshot"] = snap
-    save_ytd_snapshot(snap)
+    if snap != before:
+        # A surviving manual STCG override leaves the snapshot as it was: then
+        # nothing is saved and its date is not refreshed.
+        snap.with_snapshot_date()
+        st.session_state["ytd_snapshot"] = snap
+        save_ytd_snapshot(snap)
     return warnings + describe_kept_manual(snap, kept)
 
 

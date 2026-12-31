@@ -38,7 +38,7 @@ from engine.ubs_activity_csv import (
     federal_withholding,
     withholding_matches_expected_blend,
 )
-from models.ytd_income import YTDSnapshot, manual_key
+from models.ytd_income import YTDSnapshot, iso_day, manual_key
 
 
 def apply_ubs_exercise_income(
@@ -451,9 +451,10 @@ def _latest_by_account(
                 continue
             period_end_raw = record.get("statement_period_end")
             account_number = str(record.get("account_number") or key)
-            try:
-                period_end = date.fromisoformat(str(period_end_raw))
-            except ValueError:
+            # The date part of an ISO date or datetime ("2025-12-31T00:00:00");
+            # only a truly unparsable value is undated.
+            day = iso_day(period_end_raw)
+            if day is None:
                 # Counted in the brokerage totals (no readable year), so its
                 # STCG still bounds the cut; it can fund or cover nothing.
                 undated += _num(record.get("stcg_net_ytd"))
@@ -464,6 +465,7 @@ def _latest_by_account(
                         "or cover the option-basis correction."
                     )
                 continue
+            period_end = date.fromisoformat(day)
             if tax_year is not None and period_end.year != tax_year:
                 continue
             account = (str(owner), account_number)

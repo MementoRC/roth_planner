@@ -15,10 +15,9 @@ import streamlit as st
 from engine.ledger_ignore import LedgerRow, active_duplicate, ledger_rows, set_ignored
 from engine.ledger_overlap import possible_double_counts
 from engine.pdf_ledger import PdfLedger, needs_rederive, save_ledger
-from engine.portfolio_sync.ytd import load_ytd_snapshot
 from views._format import fmt_dollars, md_dollars
 from views._store_transaction import store_transaction
-from views.setup.data_bridge import _rederive_ytd_from_ledger
+from views.setup.data_bridge import _rederive_ytd_from_ledger, snapshot_for_rederive
 
 _FLASH_KEY = "_stmt_ignore_flash"
 
@@ -39,16 +38,13 @@ def _rederive(before: PdfLedger, ledger: PdfLedger, section: str) -> list[str]:
     left exactly as they are (re-running the exercise apply would zero an
     imported withholding when the local store holds only prior-year orders).
     """
-    snap = st.session_state.get("ytd_snapshot")
+    snap = snapshot_for_rederive()
     if snap is None:
-        snap = load_ytd_snapshot()
-        if snap is None:
-            return []
+        return []
     if not needs_rederive(before, ledger, section, snap.tax_year):
         # The counted rows of the snapshot's year did not change (e.g. a
         # prior-year row): leave the current-year figures untouched.
         return []
-    st.session_state["ytd_snapshot"] = snap
     return _rederive_ytd_from_ledger(ledger, sections=(section,)) or []
 
 
