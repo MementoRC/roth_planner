@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import hashlib
 import json
 import logging
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Any
 
 import streamlit as st
 
@@ -79,7 +81,7 @@ from engine.store.errors import StoreUnavailableError
 from engine.upload_merge import extract_bundle_magi
 from models.household import Household
 from models.sourced import Source
-from models.ytd_income import YTDSnapshot
+from models.ytd_income import YTD_OWNERS, YTDSnapshot
 from views._shared import auto_deselect_manual_entry, operator_slot
 from views._store_transaction import store_transaction
 
@@ -808,23 +810,11 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
 
     Either way the ledger-derived fields still combine both people.
     """
-    sections = ("brokerage", "koinly")
-    stcg_only = False
+    from engine.pdf_ledger import needs_rederive
+
     if ready.version == "v5":
         if result.ytd is not None:
             st.session_state["ytd_snapshot"] = result.ytd
-        # A slot-only import leaves the local household amounts in place:
-        # re-derive only a ledger section that the import changed.
-        sections = tuple(
-            name
-            for name in sections
-            if result.ledger.get(name, {}) != ready.local.ledger.get(name, {})
-        )
-        # Brokerage unchanged, but the adopted snapshot's STCG may predate the
-        # UBS option-basis correction: land the corrected STCG and nothing else.
-        stcg_only = "brokerage" not in sections and _ubs_correction_possible(
-            st.session_state.get("ytd_snapshot"), result.ledger
-        )
         ledger = ready.bundle.records.ledger if isinstance(ready.bundle, BundleV5) else {}
         ledger_has_data = any(ledger.get(section) for section in ("koinly", "brokerage"))
         incoming_ytd = result.ytd
@@ -832,19 +822,95 @@ def _settle_ytd(result: ImportResult, ready: _ReadyImport) -> list[str] | None:
         incoming_ytd = read_bundle_ytd(ready.data)
         ledger_slice = ready.data["sections"].get("ledger") or {}
         ledger_has_data = bool(ledger_slice.get("koinly") or ledger_slice.get("brokerage"))
-    if "ytd_snapshot" not in st.session_state and (ledger_has_data or incoming_ytd is not None):
+    if snapshot_for_rederive() is None and (ledger_has_data or incoming_ytd is not None):
         # Satisfy _rederive_ytd_from_ledger's precondition: in Pyodide there is
         # no saved YTD snapshot to load, so without this seed the re-derive was
         # a permanent no-op in the browser.
-        st.session_state["ytd_snapshot"] = load_ytd_snapshot() or YTDSnapshot()
+        st.session_state["ytd_snapshot"] = YTDSnapshot()
+    # The ONE gate for every ledger re-derive of an import (v5 and legacy):
+    # re-derive only a section whose ACTIVE rows counting toward the
+    # snapshot's tax year changed, so a prior-year row (or an ignore flag on
+    # one) never re-derives -- and so zeroes -- this year's figures.
+    snap_year = getattr(st.session_state.get("ytd_snapshot"), "tax_year", None)
+    local_ledger = getattr(ready.local, "ledger", None) or {}
+    sections = tuple(
+        name
+        for name in ("brokerage", "koinly")
+        if needs_rederive(local_ledger, result.ledger, name, snap_year)
+    )
+    # Brokerage unchanged, but the adopted snapshot's STCG may predate the
+    # UBS option-basis correction: land the corrected STCG and nothing else
+    # (#165). Deliberately NOT behind needs_rederive: #165 requires an
+    # unchanged-ledger import of an UNCORRECTED snapshot to still be
+    # corrected. It writes only when current-year in-scope orders cut STCG
+    # (_ubs_correction_possible) AND the corrected value differs from the
+    # snapshot's, so an already-corrected snapshot is never touched. A
+    # flags-only import whose counted rows did not change skips it too.
+    stcg_only = (
+        ready.version == "v5"
+        and "brokerage" not in sections
+        and not (not sections and _flags_only_import(ready))
+        and _ubs_correction_possible(st.session_state.get("ytd_snapshot"), result.ledger)
+    )
     ubs_notes = _land_corrected_stcg(result.ledger) if stcg_only else None
+    if ready.version == "v5" and "brokerage" not in sections:
+        _resplit_dividends_if_qualified_changed(result, ready)
     if not sections:
         return ubs_notes
     derived = _rederive_ytd_from_ledger(result.ledger, sections=sections)
     return derived if ubs_notes is None else ubs_notes + (derived or [])
 
 
-def _land_corrected_stcg(ledger: object) -> list[str]:
+def snapshot_for_rederive() -> YTDSnapshot | None:
+    """The YTD snapshot a ledger re-derive must write to: the session's, else
+    the persisted one, installed into the session so the re-derive lands on
+    it (a disk-only snapshot would otherwise keep figures for rows the ledger
+    no longer holds). None when there is neither. Every re-derive path (bundle
+    import, Import Statements toggle) uses this one helper."""
+    snap = st.session_state.get("ytd_snapshot")
+    if snap is None:
+        snap = load_ytd_snapshot()
+        if snap is not None:
+            st.session_state["ytd_snapshot"] = snap
+    return snap
+
+
+def _qualified_by_owner(ytd: Any) -> dict[str, float]:
+    if not isinstance(ytd, YTDSnapshot):
+        return dict.fromkeys(YTD_OWNERS, 0.0)  # no snapshot = nothing qualified
+    return {o: ytd.owner_value(o, "qualified_dividends_ytd") for o in YTD_OWNERS}
+
+
+def _resplit_dividends_if_qualified_changed(result: Any, ready: Any) -> None:
+    """Re-split ordinary dividends when the imported YTD changed qualified dividends.
+
+    With no brokerage change the statement landing does not run, so without
+    this the ordinary dividends stay split against the OLD qualified figures.
+    Uses the same per-owner re-split as a qualified-dividend save
+    (pdf_ledger.rederive_ordinary_dividends) and saves the snapshot.
+    """
+    from engine.pdf_ledger import rederive_ordinary_dividends
+
+    snap = st.session_state.get("ytd_snapshot")
+    local_ytd = getattr(ready.local, "ytd", None)
+    if snap is None or result.ytd is None:
+        return
+    if _qualified_by_owner(result.ytd) == _qualified_by_owner(local_ytd):
+        return
+    rederive_ordinary_dividends(snap, result.ledger)
+    st.session_state["ytd_snapshot"] = snap
+    save_ytd_snapshot(snap)
+
+
+def _flags_only_import(ready: Any) -> bool:
+    """True when every selected slot of *ready*'s plan imports only ignore decisions."""
+    plan = getattr(ready, "plan", None)
+    selected = getattr(ready, "selected", None) or ()
+    slots = getattr(plan, "slots", None) or {}
+    return bool(selected) and all(getattr(slots.get(s), "flags_only", False) for s in selected)
+
+
+def _land_corrected_stcg(ledger: object) -> list[str] | None:
     """Write ONLY the UBS-corrected household STCG onto the session snapshot;
     every other brokerage field keeps its imported value. A household STCG
     hand entry is settled as the full brokerage landing settles it. Returns
@@ -855,15 +921,22 @@ def _land_corrected_stcg(ledger: object) -> list[str]:
     snap = st.session_state["ytd_snapshot"]
     totals = derive_brokerage_totals(ledger, tax_year=snap.tax_year)  # type: ignore[arg-type]
     corrected, warnings = _correct_ubs_basis(totals, ledger, snap.tax_year)
+    if abs(corrected["stcg_ytd"] - snap.household_value("stcg_ytd")) < 0.005:
+        # Already corrected: a strict no-op (no write, no mark settled, no notice).
+        return None
+    before = copy.deepcopy(snap)
     snap.set_household("stcg_ytd", corrected["stcg_ytd"])
     kept = snap.settle_manual_marks(
         as_of=latest_brokerage_period_end(ledger, tax_year=snap.tax_year),  # type: ignore[arg-type]
         owner=HOUSEHOLD,
         fields=("stcg_ytd",),
     )
-    snap.with_snapshot_date()
-    st.session_state["ytd_snapshot"] = snap
-    save_ytd_snapshot(snap)
+    if snap != before:
+        # A surviving manual STCG override leaves the snapshot as it was: then
+        # nothing is saved and its date is not refreshed.
+        snap.with_snapshot_date()
+        st.session_state["ytd_snapshot"] = snap
+        save_ytd_snapshot(snap)
     return warnings + describe_kept_manual(snap, kept)
 
 

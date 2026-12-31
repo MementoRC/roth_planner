@@ -32,13 +32,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from engine.pdf_ledger import PdfLedger, _num
+from engine.pdf_ledger import PdfLedger, _num, active_records
 from engine.ubs_activity_csv import (
     UbsActivityOrder,
     federal_withholding,
     withholding_matches_expected_blend,
 )
-from models.ytd_income import YTDSnapshot, manual_key
+from models.ytd_income import YTDSnapshot, iso_day, manual_key
 
 
 def apply_ubs_exercise_income(
@@ -292,20 +292,33 @@ def correct_ubs_option_basis(
     treated as exercise-and-hold. Every accepted order is a same-day sale
     (engine.ubs_activity_csv refuses other types), so funding, not the
     transaction type, is what tells a held exercise apart.
+
+    Ignored statements (engine.ledger_ignore)
+    -----------------------------------------
+    An ignored UBS statement does not exist here, as for every other total
+    (active_records): it neither funds nor covers an order nor counts in the
+    net cap, exactly as if it had never been imported.
     """
     corrected = dict(totals)
     if tax_year is not None:
         orders = [order for order in orders if order.execution_date.year == tax_year]
 
-    statements = _ubs_taxable_statements(ledger, tax_year)
+    latest, skipped, undated = _latest_by_account(active_records(ledger), tax_year)
+    statements = list(latest.values())
     if not statements:
-        return corrected, [_no_statement_warning(order, tax_year) for order in orders]
+        return corrected, skipped + [_no_statement_warning(order, tax_year) for order in orders]
 
     pool, warnings = _funding_pool(statements, owner, has_orders=bool(orders))
+    warnings = skipped + warnings
     # Global bound: never cut more than the NET UBS STCG reported (in the
     # funding scope or overall, whatever any one order was eligible for),
-    # plus the fees of fully reported sales (below).
-    limit = max(0.0, min(sum(s.remaining for s in pool), sum(s.remaining for s in statements)))
+    # plus the fees of fully reported sales (below). Undated UBS records fund
+    # nothing but are in the totals, so their STCG (a loss above all) bounds
+    # the cut too.
+    limit = max(
+        0.0,
+        min(sum(s.remaining for s in pool), sum(s.remaining for s in statements) + undated),
+    )
     latest_period_end = max(statement.period_end for statement in pool)
     cuts: list[list] = []  # [order, cut, full cut?], latest order first
     held: list[str] = []
@@ -413,11 +426,19 @@ def _fund_order(order: UbsActivityOrder, eligible: list[_UbsStatement]) -> tuple
     return (bargain if full else draw), full
 
 
-def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[_UbsStatement]:
-    """The LATEST UBS taxable record per account (in *tax_year* when given).
+def _latest_by_account(
+    ledger: PdfLedger, tax_year: int | None
+) -> tuple[dict[tuple[str, str], _UbsStatement], list[str], float]:
+    """The LATEST UBS taxable record per (owner, account) (in *tax_year* when
+    given), plus a warning per record skipped for an unreadable period end
+    (it can fund or cover nothing; raising would abort the whole apply) and
+    the summed STCG of records with a missing or unreadable period end (the
+    totals count them, so the net cap must too).
     stcg_net_ytd is year-to-date, so two statements of one account are never
     summed. Broker matched case-insensitively."""
     latest: dict[tuple[str, str], _UbsStatement] = {}
+    skipped: list[str] = []
+    undated = 0.0
     for owner, owner_accounts in ledger.get("brokerage", {}).items():
         if not isinstance(owner_accounts, dict):
             continue
@@ -429,16 +450,29 @@ def _ubs_taxable_statements(ledger: PdfLedger, tax_year: int | None) -> list[_Ub
             if record.get("account_type") != "taxable":
                 continue
             period_end_raw = record.get("statement_period_end")
-            if not period_end_raw:
+            account_number = str(record.get("account_number") or key)
+            # The date part of an ISO date or datetime ("2025-12-31T00:00:00");
+            # only a truly unparsable value is undated.
+            day = iso_day(period_end_raw)
+            if day is None:
+                # Counted in the brokerage totals (no readable year), so its
+                # STCG still bounds the cut; it can fund or cover nothing.
+                undated += _num(record.get("stcg_net_ytd"))
+                if period_end_raw:
+                    skipped.append(
+                        f"UBS statement for account {account_number} ({owner}) has an "
+                        f"unreadable period end {period_end_raw!r}; it was not used to fund "
+                        "or cover the option-basis correction."
+                    )
                 continue
-            period_end = date.fromisoformat(str(period_end_raw))
+            period_end = date.fromisoformat(day)
             if tax_year is not None and period_end.year != tax_year:
                 continue
-            account = (str(owner), str(record.get("account_number") or key))
+            account = (str(owner), account_number)
             if account not in latest or period_end > latest[account].period_end:
                 stcg = _num(record.get("stcg_net_ytd"))
                 latest[account] = _UbsStatement(str(owner), period_end, stcg)
-    return list(latest.values())
+    return latest, skipped, undated
 
 
 def _no_statement_warning(order: UbsActivityOrder, tax_year: int | None) -> str:

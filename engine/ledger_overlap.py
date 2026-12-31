@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from engine.brokerage_statement_pdf import statement_year
+from engine.pdf_ledger import is_ignored
 
 _OWNERS: tuple[str, ...] = ("you", "spouse", "household")
 _MASK_CHARS = "*•●#.…"
@@ -60,8 +61,8 @@ def _identities(records: Any) -> dict[tuple[str, str, int], str]:
     if not isinstance(records, Mapping):
         return found
     for rec in records.values():
-        if not isinstance(rec, Mapping):
-            continue
+        if not isinstance(rec, Mapping) or is_ignored(rec):
+            continue  # an ignored row is counted nowhere, so it cannot be counted twice
         broker = str(rec.get("broker") or "").strip()
         account = _full_account_id(rec.get("account_number"))
         year = statement_year(rec.get("statement_period_end"))
