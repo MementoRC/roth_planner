@@ -24,6 +24,7 @@ from engine.irmaa import (
     irmaa_payment_year,
 )
 from engine.niit import niit
+from engine.roth_five_year import RothConversionLedger
 from engine.scenario import run_scenario
 from engine.scenario_autofill import _allocate_room, _write_cells, base_year_bracket_fills
 from engine.scenario_compute import QCD_MIN_AGE
@@ -837,6 +838,9 @@ def forced_draw_fills(
     gated |= {y for y, g in gains.items() if g > 0.0}
     if zero_years is None and ira_draws:
         zero_years = zero_conversion_years(hh, ytd=ytd, net_inv_income=net_inv_income)
+    # PR #174: a year the waterfall funds from Roth may owe the 5-year additional
+    # tax and income on earnings, which the draw solver prices.
+    gated |= {y for y, yr in (zero_years or {}).items() if _draws_roth(yr)}
     gated |= _fill_provoked_draw_years(
         hh, ytd, net_inv_income, ira_draws, gains, zero_years=zero_years
     )
@@ -862,6 +866,18 @@ def forced_draw_fills(
         )
         for y in sorted(gated)
     }
+
+
+def _draws_roth(yr: YearResult) -> bool:
+    """Whether the year's waterfall draws on either owner's Roth."""
+    return yr.forced_your_roth_draw + yr.forced_spouse_roth_draw > 0.0
+
+
+def zero_year_ordinary_draw(yr: YearResult) -> float:
+    """Ordinary income the zero-conversion waterfall adds to ``yr``: the
+    traditional-IRA draws plus the taxable earnings in a Roth draw
+    (``roth_earnings_income``, as run_scenario counts it in MAGI and AGI)."""
+    return yr.forced_your_ira_draw + yr.forced_spouse_ira_draw + yr.roth_earnings_income
 
 
 def _own_history_fills(
@@ -902,6 +918,7 @@ def _own_history_fills(
     brackets = BRACKETS_SINGLE if hh.filing_status == "Single" else BRACKETS_MFJ
     # (0, 0) only marks the year as gated so the draw solver is built.
     gated = {year: (0.0, 0.0)}
+    ledgers = zero_conversion_roth_ledgers(hh, zero_years, year)
 
     def _fill(bracket: int, blind: float) -> float:
         return draw_aware_boundary(
@@ -914,6 +931,7 @@ def _own_history_fills(
             ltcg_eligible=ltcg,
             zero_year=zero_year,
             fills=gated,
+            roth_ledgers=ledgers,
         )
 
     return _fill(1, blind_12), _fill(2, blind_22)
@@ -997,6 +1015,7 @@ def _fill_provoked_draw_years(
         fraction = zero_conversion_gain_fractions(hh, projected).get(year, 0.0)
         if (
             yr.forced_your_ira_draw + yr.forced_spouse_ira_draw > 0.0
+            or _draws_roth(yr)
             or yr.forced_brokerage_draw * fraction > 0.0
         ):
             flagged.add(year)
@@ -1436,6 +1455,26 @@ def zero_conversion_years(
     return {yr.year: yr for yr in result.years}
 
 
+def zero_conversion_roth_ledgers(
+    hh: Household, zero_years: Mapping[int, YearResult], year: int
+) -> tuple[RothConversionLedger, RothConversionLedger]:
+    """Issue #118: each owner's Roth principal ledger at the START of ``year`` on
+    the zero-conversion projection ``zero_years`` -- the ledgers run_scenario
+    hands the waterfall (``ProjectionState.advance``: a year's draws consume the
+    ledger before that year's conversion joins it)."""
+    yours = RothConversionLedger(hh.your_roth, hh.your_first_roth_year)
+    spouse = RothConversionLedger(hh.spouse_roth, hh.spouse_first_roth_year)
+    for y in sorted(zero_years):
+        if y >= year:
+            break
+        yr = zero_years[y]
+        yours.record_draw(yr.forced_your_roth_draw)
+        spouse.record_draw(yr.forced_spouse_roth_draw)
+        yours.record_conversion(y, yr.your_conversion)
+        spouse.record_conversion(y, yr.spouse_conversion)
+    return yours, spouse
+
+
 def zero_conversion_ira_draws(
     hh: Household,
     *,
@@ -1453,9 +1492,10 @@ def zero_conversion_ira_draws(
     happened last time this codebase kept two copies of one rule: "a second
     implementation is free to drift from this one, and did."
 
-    Only the two traditional-IRA legs are returned. The Roth leg is excluded
-    because a qualified Roth distribution is not includible in gross income and
-    so never reaches MAGI. The brokerage leg is excluded because it is largely a
+    The two traditional-IRA legs are returned, plus the taxable EARNINGS in a
+    Roth draw (PR #174, ``roth_earnings_income``): converted principal is not
+    includible in gross income, but earnings drawn before the distribution is
+    qualified are. The brokerage leg is excluded because it is largely a
     return of capital, not ordinary income. Its realized GAIN is NOT covered by
     forecast_realized_gains (that is turnover on the whole balance and is
     computed independently of any sale): it is returned separately by
@@ -1470,7 +1510,7 @@ def zero_conversion_ira_draws(
     same reason, as the engine's own first-pass conversion_cap.
     """
     years = zero_conversion_years(hh, ytd=ytd, net_inv_income=net_inv_income)
-    return {y: yr.forced_your_ira_draw + yr.forced_spouse_ira_draw for y, yr in years.items()}
+    return {y: zero_year_ordinary_draw(yr) for y, yr in years.items()}
 
 
 def zero_conversion_sale_gains(hh: Household, years: Mapping[int, YearResult]) -> dict[int, float]:
@@ -1556,9 +1596,7 @@ def compute_multi_year_summary(
     conv_years = list(range(hh.base_year, hh.base_year + conv_window))
     if ira_draws is None:
         zero_years = zero_conversion_years(hh, ytd=ytd, net_inv_income=net_inv_income)
-        ira_draws = {
-            y: yr.forced_your_ira_draw + yr.forced_spouse_ira_draw for y, yr in zero_years.items()
-        }
+        ira_draws = {y: zero_year_ordinary_draw(yr) for y, yr in zero_years.items()}
     if sale_gains is None:
         sale_gains = zero_conversion_sale_gains(hh, zero_years) if zero_years else {}
     gain_fractions = zero_conversion_gain_fractions(hh, zero_years) if zero_years else {}
@@ -1631,6 +1669,7 @@ def compute_multi_year_summary(
                 else None
             )
         else:
+            _ledgers = zero_conversion_roth_ledgers(hh, zero_years or {}, yr)
             safe_conv = draw_aware_irmaa_safe_max(
                 hh,
                 b,
@@ -1639,6 +1678,7 @@ def compute_multi_year_summary(
                 _le,
                 zero_year=zero_year,
                 fills=fills,
+                roth_ledgers=_ledgers,
             )
             priced = sweep_all_in(
                 hh,
@@ -1648,6 +1688,7 @@ def compute_multi_year_summary(
                 ltcg_eligible=_le,
                 zero_year=zero_year,
                 fills=fills,
+                roth_ledgers=_ledgers,
             )
             r12_res = priced[0] if r12 > 0 else None
             r22_res = priced[1] if r22 > 0 else None
