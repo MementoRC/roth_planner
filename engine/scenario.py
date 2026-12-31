@@ -1494,6 +1494,21 @@ def _roth_earnings_draws(
     return earned[0], earned[1], income
 
 
+def roth_draw_earnings_income(
+    year: int,
+    ya: float,
+    sa: float,
+    ledgers: tuple[RothConversionLedger, RothConversionLedger] | None,
+    roth_draw: float,
+    your_roth_begin: float,
+) -> float:
+    """Gross income in a combined Roth draw of ``roth_draw``: the earnings that
+    are not qualified, with the draw split between the owners as run_scenario
+    splits it (yours first, up to your begin-of-year Roth balance)."""
+    your_draw = min(roth_draw, your_roth_begin)
+    return _roth_earnings_draws(year, ya, sa, ledgers, your_draw, roth_draw - your_draw)[2]
+
+
 def waterfall_accounts(
     nd_yr: YearResult,
     brokerage_basis: float,

@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from engine.roth_five_year import RothConversionLedger
-from engine.scenario import waterfall_accounts
+from engine.scenario import roth_draw_earnings_income, waterfall_accounts
 from engine.scenario_types import YearResult
 from engine.sweet_spot_compute import (
     STEP,
@@ -43,11 +43,19 @@ _TOLERANCE = 0.5
 @dataclass(frozen=True)
 class _Legs:
     """Waterfall legs that are income or cost: the IRA draw, the gain realized
-    by the brokerage sale and the early-withdrawal penalty on the IRA draw."""
+    by the brokerage sale, the early-withdrawal penalty and the taxable
+    earnings in a Roth draw (``roth_income``, ordinary income like the IRA
+    draw)."""
 
     draw: float = 0.0
     gain: float = 0.0
     penalty: float = 0.0
+    roth_income: float = 0.0
+
+    @property
+    def ordinary(self) -> float:
+        """Ordinary income the legs add, priced like a conversion."""
+        return self.draw + self.roth_income
 
 
 _NO_EXTRA = _Legs()
@@ -57,16 +65,30 @@ def _no_marginal_tax(_extra_ordinary: float) -> float:
     return 0.0
 
 
-def _waterfall_legs(need: float, accounts: Accounts, zero_year: YearResult) -> _Legs:
+def _waterfall_legs(
+    need: float,
+    accounts: Accounts,
+    zero_year: YearResult,
+    roth_ledgers: RothLedgers | None = None,
+) -> _Legs:
     """Legs the waterfall takes to fund ``need`` (slack and penalty gross-up
     handled by the solver; its marginal tax is zero as in the auto-fill)."""
     draw = solve_waterfall(
         need, accounts, _no_marginal_tax, zero_year.your_age, zero_year.spouse_age
     )
+    roth_income = roth_draw_earnings_income(
+        zero_year.year,
+        zero_year.your_age,
+        zero_year.spouse_age,
+        roth_ledgers,
+        draw.roth_draw,
+        zero_year.your_roth_begin,
+    )
     return _Legs(
         draw.your_ira_draw + draw.spouse_ira_draw,
         draw.realized_gain,
         draw.early_withdrawal_penalty,
+        roth_income,
     )
 
 
@@ -164,8 +186,12 @@ def _draw_solver(
 
     Issue #118: ``roth_ledgers`` (your, spouse) are the owners' Roth principal
     at the start of the year, as run_scenario hands the waterfall, so a draw of
-    a conversion under five years old carries the 10% additional tax."""
+    a conversion under five years old carries the 10% additional tax. PR #174:
+    a year funded from Roth with ledgers supplied is solved too, and the taxable
+    earnings in a Roth draw are income priced like the IRA draw."""
     zero_draw = zero_year.forced_your_ira_draw + zero_year.forced_spouse_ira_draw
+    if roth_ledgers is not None:
+        zero_draw += zero_year.forced_your_roth_draw + zero_year.forced_spouse_roth_draw
     sells_at_gain = zero_year.forced_brokerage_draw > 0.0 and base.sale_gain_fraction > 0.0
     if zero_draw <= 0.0 and not sells_at_gain and base.year not in fills:
         return None
@@ -177,7 +203,7 @@ def _draw_solver(
     need0 = (
         zero_year.income_needed - zero_year.excess_rmd - zero_year.forced_early_withdrawal_penalty
     )
-    legs0 = _waterfall_legs(need0, accounts, zero_year)
+    legs0 = _waterfall_legs(need0, accounts, zero_year, roth_ledgers)
 
     def _price(amount: float, gain: float) -> ConversionResult:
         return all_in_at_conversion(
@@ -194,22 +220,24 @@ def _draw_solver(
         ).ltcg_delta
 
     def _extra(need: float) -> _Legs:
-        legs = _waterfall_legs(need, accounts, zero_year)
+        legs = _waterfall_legs(need, accounts, zero_year, roth_ledgers)
         return _Legs(
             max(legs.draw - legs0.draw, 0.0),
             max(legs.gain - legs0.gain, 0.0),
             max(legs.penalty - legs0.penalty, 0.0),
+            max(legs.roth_income - legs0.roth_income, 0.0),
         )
 
     def solve(conv: float, extra: _Legs) -> tuple[ConversionResult, _Legs]:
-        priced = _price(conv + extra.draw, extra.gain)
+        priced = _price(conv + extra.ordinary, extra.gain)
         for _ in range(_MAX_PASSES):
-            new = _extra(need0 + _extra_need(priced, _ytd_delta(conv + extra.draw)))
+            new = _extra(need0 + _extra_need(priced, _ytd_delta(conv + extra.ordinary)))
             settled = (
-                abs(new.draw - extra.draw) < _TOLERANCE and abs(new.gain - extra.gain) < _TOLERANCE
+                abs(new.ordinary - extra.ordinary) < _TOLERANCE
+                and abs(new.gain - extra.gain) < _TOLERANCE
             )
             extra = new
-            priced = _price(conv + extra.draw, extra.gain)
+            priced = _price(conv + extra.ordinary, extra.gain)
             if settled:
                 break
         return _with_penalty(priced, extra), extra

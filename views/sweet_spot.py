@@ -28,6 +28,7 @@ from engine.sweet_spot_compute import (
     zero_conversion_roth_ledgers,
     zero_conversion_sale_gains,
     zero_conversion_years,
+    zero_year_ordinary_draw,
 )
 from engine.sweet_spot_draw_curve import (
     draw_aware_boundary,
@@ -119,9 +120,7 @@ def render(hh: Household) -> None:
     # compute_multi_year_summary below, which would otherwise run a second
     # identical projection of its own.
     _zero_years = zero_conversion_years(hh, ytd=_ytd, net_inv_income=net_inv_income)
-    _ira_draws = {
-        y: yr.forced_your_ira_draw + yr.forced_spouse_ira_draw for y, yr in _zero_years.items()
-    }
+    _ira_draws = {y: zero_year_ordinary_draw(yr) for y, yr in _zero_years.items()}
     _selected_draw = _ira_draws.get(selected_year, 0.0)
     # audit-1018 F-04: the gain the same waterfall realizes by selling brokerage
     # is MAGI too, so it belongs in the base next to the IRA draw.
