@@ -280,6 +280,9 @@ class ScenarioResult:
     total_niit: float = 0.0
     total_rmd_tax: float = 0.0  # cumulative tax during RMD years
     total_brok_tax: float = 0.0  # cumulative brokerage capital gains tax
+    # Tax year of a YTD snapshot that was passed but NOT applied because it is not
+    # the base year (#129); None when no snapshot was passed or it was applied.
+    ytd_ignored_tax_year: int | None = None
 
     def years_as_dicts(self) -> list[dict]:
         """Convert to list of dicts for DataFrame creation."""

@@ -330,6 +330,11 @@ def render(hh: Household) -> None:
     # --- Build and run scenario ---
     plan = conversion_plan_from_state()
     result = run_scenario(hh, plan, "Custom", end_age=95, ytd=_ytd, net_inv_income=net_inv_income)
+    if result.ytd_ignored_tax_year is not None:
+        st.warning(
+            f"The saved year-to-date figures are for {result.ytd_ignored_tax_year}, "
+            f"not {hh.base_year}, so they are not applied to this projection."
+        )
 
     # Filter to the conversion window (WINDOW_YEARS years from the starting age)
     conv_window = _conversion_window(hh, result.years)

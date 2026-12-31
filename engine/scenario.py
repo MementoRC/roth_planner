@@ -2226,6 +2226,8 @@ def run_scenario(
     Phase 2 (your_age >= hh.your_rmd_start_age): RMD years — forced distributions, spouse may still convert
     """
     results = []
+    ignored_year = ytd.tax_year if ytd is not None and applicable_ytd(hh, ytd) is None else None
+    ytd = applicable_ytd(hh, ytd)
     state = ProjectionState.initial(hh)
     cum_conv_tax = 0.0
     cum_irmaa = 0.0
@@ -2287,7 +2289,19 @@ def run_scenario(
         total_niit=cum_niit,
         total_rmd_tax=cum_rmd_tax,
         total_brok_tax=cum_brok_tax,
+        ytd_ignored_tax_year=ignored_year,
     )
+
+
+def applicable_ytd(hh: Household, ytd: YTDSnapshot | None) -> YTDSnapshot | None:
+    """``ytd`` if it is for the base year, else None (#129).
+
+    A snapshot left over from another tax year must not be merged into the base
+    year. A legacy snapshot with no tax year (None) is applied as before.
+    """
+    if ytd is None or ytd.tax_year in (None, hh.base_year):
+        return ytd
+    return None
 
 
 @dataclass
@@ -2395,6 +2409,7 @@ def project_year_step(
     ``state.advance(outcome)`` to carry them forward. Pass ``state.copy()``
     for a speculative probe.
     """
+    ytd = applicable_ytd(hh, ytd)
     cpi = hh.cpi_assumption
     surv: SurvivorScenario | None = hh.survivor
     irmaa_fallback = _irmaa_fallback_magi(yr_idx, hh, plan, ytd, net_inv_income, state)
