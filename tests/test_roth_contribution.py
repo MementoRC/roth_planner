@@ -126,7 +126,7 @@ class TestCatchupAndCompensation:
         p = _by_person(res)
         assert p["you"].allowed == 5_000.0
         assert p["spouse"].allowed == 0.0
-        assert p["spouse"].reason == REASON_NO_EARNED
+        assert p["spouse"].reason == rc.REASON_JOINT_USED  # the earner used it all
         assert sum(x.allowed for x in res.persons) == 5_000.0
 
     def test_self_employment_income_counts(self) -> None:
@@ -266,6 +266,72 @@ class TestSpousalCompensation:
         assert view.roth_person_text(_by_person(res)["spouse"]) == (
             "Spouse $1,400 (spousal IRA, joint compensation)"
         )
+
+
+def _joint(you: dict[str, float], spouse: dict[str, float], **bucket: float) -> YTDSnapshot:
+    snap = YTDSnapshot(by_owner={"you": you, "spouse": spouse})
+    for name, value in bucket.items():
+        snap.set_household(name, value)
+    return snap
+
+
+class TestCodexR2:
+    def test_earner_contribution_leaves_at_most_the_rest_of_joint_compensation(self) -> None:
+        snap = _joint({"wages_ytd": 5_000.0, "deductible_ira_contribution_ytd": 3_000.0}, {})
+        p = _by_person(rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), snap))
+        assert p["you"].allowed == 2_000.0
+        assert p["spouse"].allowed == 0.0
+        assert p["you"].allowed + p["spouse"].allowed + 3_000.0 <= 5_000.0
+
+    def test_non_earner_contribution_shrinks_the_earners_room(self) -> None:
+        # Spouse A (no wages) already put $3,000 in a traditional IRA; B earns $5,000.
+        snap = _joint({"wages_ytd": 5_000.0}, {"deductible_ira_contribution_ytd": 3_000.0})
+        p = _by_person(rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), snap))
+        assert p["you"].allowed <= 2_000.0
+        assert p["you"].allowed + p["spouse"].allowed + 3_000.0 <= 5_000.0
+
+    def test_household_bucket_traditional_contributions_are_never_dropped(self) -> None:
+        snap = _joint(
+            {"wages_ytd": 100_000.0},
+            {"wages_ytd": 50_000.0},
+            deductible_ira_contribution_ytd=2_000.0,
+        )
+        p = _by_person(rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), snap))
+        assert p["you"].allowed == 8_600.0 - 2_000.0  # the higher earner carries it
+        assert p["you"].traditional == 2_000.0
+        assert p["spouse"].allowed == 8_600.0
+
+    def test_used_up_joint_compensation_is_not_called_no_earned_income(self) -> None:
+        p = _by_person(rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), _wages(5_000)))
+        assert p["spouse"].allowed == 0.0
+        assert p["spouse"].reason == rc.REASON_JOINT_USED
+
+    def test_roth_magi_subtracts_the_deductible_half_of_se_tax(self) -> None:
+        # NEC 100,000: 92,350 net SE x 15.3% = 14,129.55; half 7,064.775 comes off AGI.
+        snap = YTDSnapshot(nec_income_ytd=100_000.0)
+        yr = _yr(status="Single", your_age=40, magi=160_000)
+        res = rc.roth_contribution_for_year(_hh("Single"), yr, snap)
+        assert res.roth_magi == pytest.approx(160_000.0 - 7_064.775)
+        assert res.persons[0].allowed == 7_500.0  # below the $153,000 start
+
+    @pytest.mark.parametrize(
+        ("amount", "expected"),
+        [((0.1 + 0.2) * 10_000, 3_000.0), (4_300.001, 4_310.0), (4_300.0, 4_300.0)],
+    )
+    def test_round_up_ignores_only_sub_cent_noise(self, amount: float, expected: float) -> None:
+        assert rc.round_up_to_10(amount) == expected
+
+    def test_all_years_table_marks_estimated_years(self) -> None:
+        from views import income_control as view
+
+        yr28 = YearResult(
+            year=2028, your_age=62, spouse_age=60, phase="clean", filing_status="MFJ", magi=1.0
+        )
+        cell = view.roth_cell(rc.roth_contribution_for_year(_hh(), yr28, _wages(100_000)))
+        assert cell.endswith("(estimated)")
+        assert not view.roth_cell(
+            rc.roth_contribution_for_year(_hh(), _yr(magi=1.0), _wages(100_000))
+        ).endswith("(estimated)")
 
 
 class TestPublished2027:

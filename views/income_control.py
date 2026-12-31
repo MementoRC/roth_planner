@@ -207,7 +207,8 @@ def roth_cell(roth: RothContributionYear | None) -> str:
     """All-years table cell: each person's allowance, or a dash on hand-built rows."""
     if roth is None:
         return "-"
-    return " / ".join(roth_person_text(p) for p in roth.persons)
+    cell = " / ".join(roth_person_text(p) for p in roth.persons)
+    return f"{cell} (estimated)" if roth.estimated else cell
 
 
 def table_rows(result: IncomeControlResult) -> list[dict[str, object]]:

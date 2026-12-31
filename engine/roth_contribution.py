@@ -27,17 +27,23 @@ owner, so forecast option income is attributed to "you" except the realized
 YTD exercises, which follow their owner. Unattributed YTD figures are "you"'s.
 
 Traditional IRA contributions (line 9): only the base year's YTD
-``deductible_ira_contribution_ytd`` per person is recorded; nondeductible
-traditional contributions and future-year traditional contributions are not
-modelled, so later years assume none.
+``deductible_ira_contribution_ytd`` per person is recorded (household-bucket
+contributions of unknown owner are charged to the higher earner); there is no
+recorded Roth contribution field, and nondeductible or future-year traditional
+contributions are not modelled, so later years assume none.
 
-Spousal IRA (Pub 590-A "Kay Bailey Hutchison Spousal IRA Limit"): on a joint
-return the spouse with less compensation may use the couple's combined
-compensation less the other spouse's traditional and Roth contributions.
+Spousal IRA (IRC §219(c); Pub 590-A "Kay Bailey Hutchison Spousal IRA Limit"):
+on a joint return each spouse's compensation is the couple's combined
+compensation less the OTHER spouse's traditional and Roth contributions, so the
+two never contribute more than the combined compensation.
+
+Roth MAGI also subtracts the deductible half of SE tax, which AGI excludes but
+the projection's MAGI does not.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from engine.earnings import owned_ytd
@@ -98,6 +104,7 @@ CATCHUP_AGE = 50
 REASON_PHASEOUT = "income above phase-out"
 REASON_NO_EARNED_INCOME = "no earned income"
 REASON_TRADITIONAL = "traditional IRA contributions use the limit"
+REASON_JOINT_USED = "joint compensation used up"
 
 
 def _indexed_year(year: int, latest: int) -> int:
@@ -161,15 +168,17 @@ def is_estimated_year(tax_year: int) -> bool:
     return tax_year not in ROTH_PHASEOUT_BY_YEAR
 
 
+_ROUND_NOISE = 1e-6  # float noise below a millionth of a dollar is treated as zero
+
+
 def round_up_to_10(amount: float) -> float:
     """Round *amount* UP to the next multiple of $10, float-safe.
 
-    The amount is first rounded to whole cents, so float noise just above an
-    exact multiple of $10 (e.g. 3000.0000000000005) cannot add an extra $10;
-    the ceiling is then taken in integer cents.
+    Sub-cent float noise just above an exact multiple of $10 (e.g.
+    3000.0000000000005) is ignored; any genuine excess, even a tenth of a cent
+    (4300.001), still rounds UP.
     """
-    cents = round(amount * 100)
-    return float(-(-cents // 1_000) * 10)
+    return float(math.ceil((amount - _ROUND_NOISE) / 10) * 10)
 
 
 def phase_out(magi: float, lower: float, upper: float, limit: float) -> float:
@@ -290,18 +299,60 @@ def _ytd_conversions(ytd: YTDSnapshot | None) -> float:
     return 0.0 if ytd is None else ytd.ira_conversions_ytd + ytd.spouse_ira_conversions_ytd
 
 
-def roth_magi_for_year(yr: YearResult, ytd: YTDSnapshot | None = None) -> float:
+def _ytd_owned(ytd: YTDSnapshot | None, owner: str, field_name: str) -> float:
+    return 0.0 if ytd is None else owned_ytd(ytd, owner, field_name)
+
+
+def _ytd_unowned(ytd: YTDSnapshot | None, field_name: str) -> float:
+    """The household-bucket (owner unknown) part of a field on an attributed
+    snapshot; an unattributed snapshot's whole value is already "you"'s."""
+    if ytd is None or not ytd.by_owner:
+        return 0.0
+    return ytd.household_value(field_name)
+
+
+def _earned(yr: YearResult, ytd: YTDSnapshot | None) -> dict[str, tuple[float, float]]:
+    """``{person: (W-2 wages incl. option income, 1099-NEC)}``.
+
+    ``yr.your_wages`` / ``yr.spouse_wages`` are the projected wages beyond the YTD
+    wages (engine/earnings.py), so adding them to the YTD figures counts once.
+    Household-bucket NEC (owner unknown) is attributed to "you"."""
+    spouse_nqo = max(_ytd_owned(ytd, "spouse", "nqo_exercise_ytd"), 0.0)
+    realized = 0.0 if ytd is None else max(ytd.nqo_exercise_ytd, 0.0)
+    # Realized exercises can exceed the schedule; the larger one is the year's income.
+    options = max(yr.option_income, realized)
+    nec_you = _ytd_owned(ytd, "you", "nec_income_ytd") + _ytd_unowned(ytd, "nec_income_ytd")
+    return {
+        "you": (
+            _ytd_owned(ytd, "you", "wages_ytd") + yr.your_wages + options - spouse_nqo,
+            nec_you,
+        ),
+        "spouse": (
+            _ytd_owned(ytd, "spouse", "wages_ytd") + yr.spouse_wages + spouse_nqo,
+            _ytd_owned(ytd, "spouse", "nec_income_ytd"),
+        ),
+    }
+
+
+def _se_deduction_total(yr: YearResult, ytd: YTDSnapshot | None, cpi: float) -> float:
+    return sum(se_tax_deduction(nec, w2, yr.year, cpi) for w2, nec in _earned(yr, ytd).values())
+
+
+def roth_magi_for_year(
+    yr: YearResult, ytd: YTDSnapshot | None = None, cpi: float = DEFAULT_CPI
+) -> float:
     """Pub 590-A Worksheet 2-1 from ``yr.magi``: less the year's conversions
     (line 2: planned remainder + YTD done) and YTD tax-exempt interest, plus the
-    YTD traditional IRA deduction (line 4)."""
+    YTD traditional IRA deduction (line 4).
+
+    Line 1 is AGI, which is net of the deductible half of SE tax (Schedule 1
+    line 15). The projection's MAGI does not subtract it, so it is subtracted here.
+    """
     muni = 0.0 if ytd is None else ytd.tax_exempt_interest_ytd
     ira_deduction = 0.0 if ytd is None else ytd.deductible_ira_contribution_ytd
     conversions = yr.your_conversion + yr.spouse_conversion + _ytd_conversions(ytd)
-    return max(0.0, yr.magi - conversions - muni + ira_deduction)
-
-
-def _ytd_owned(ytd: YTDSnapshot | None, owner: str, field_name: str) -> float:
-    return 0.0 if ytd is None else owned_ytd(ytd, owner, field_name)
+    se_half = _se_deduction_total(yr, ytd, cpi)
+    return max(0.0, yr.magi - se_half - conversions - muni + ira_deduction)
 
 
 def _person_compensation(w2: float, nec: float, year: int, cpi: float) -> float:
@@ -315,30 +366,12 @@ def compensation_for_year(
     yr: YearResult, ytd: YTDSnapshot | None = None, cpi: float = DEFAULT_CPI
 ) -> tuple[float, float]:
     """``(you, spouse)`` compensation: wages + option-exercise income + net SE
-    earnings less the deductible half of SE tax.
-
-    ``yr.your_wages`` / ``yr.spouse_wages`` are the projected wages beyond the YTD
-    wages (engine/earnings.py), so adding them to the YTD figures counts once."""
-    spouse_nqo = max(_ytd_owned(ytd, "spouse", "nqo_exercise_ytd"), 0.0)
-    realized = 0.0 if ytd is None else max(ytd.nqo_exercise_ytd, 0.0)
-    # Realized exercises can exceed the schedule; the larger one is the year's income.
-    options = max(yr.option_income, realized)
-    w2_you = _ytd_owned(ytd, "you", "wages_ytd") + yr.your_wages + options - spouse_nqo
-    w2_spouse = _ytd_owned(ytd, "spouse", "wages_ytd") + yr.spouse_wages + spouse_nqo
-    nec_you = _ytd_owned(ytd, "you", "nec_income_ytd")
-    nec_spouse = _ytd_owned(ytd, "spouse", "nec_income_ytd")
+    earnings less the deductible half of SE tax."""
+    earned = _earned(yr, ytd)
     return (
-        _person_compensation(w2_you, nec_you, yr.year, cpi),
-        _person_compensation(w2_spouse, nec_spouse, yr.year, cpi),
+        _person_compensation(*earned["you"], yr.year, cpi),
+        _person_compensation(*earned["spouse"], yr.year, cpi),
     )
-
-
-def _reason(phased: float, compensation: float, allowed: float) -> str | None:
-    if allowed > 0.0:
-        return None
-    if phased <= 0.0:
-        return REASON_PHASEOUT
-    return REASON_NO_EARNED_INCOME if compensation <= 0.0 else REASON_TRADITIONAL
 
 
 @dataclass(frozen=True)
@@ -349,6 +382,18 @@ class _Inputs:
     limits: dict[str, float]
     comp: dict[str, float]
     traditional: dict[str, float]
+    joint: bool
+
+
+def _reason(x: _Inputs, phased: float, comp: float, allowed: float) -> str | None:
+    if allowed > 0.0:
+        return None
+    if phased <= 0.0:
+        return REASON_PHASEOUT
+    if comp > 0.0:
+        return REASON_TRADITIONAL
+    # Nothing left: on a joint return that has compensation, the other spouse used it.
+    return REASON_JOINT_USED if x.joint and sum(x.comp.values()) > 0.0 else REASON_NO_EARNED_INCOME
 
 
 def _person(p: str, x: _Inputs, comp: float) -> PersonRothContribution:
@@ -361,23 +406,44 @@ def _person(p: str, x: _Inputs, comp: float) -> PersonRothContribution:
         x.limits[p],
         comp,
         allowed,
-        _reason(phased, comp, allowed),
+        _reason(x, phased, comp, allowed),
         x.traditional[p],
         allowed > own,
     )
 
 
-def _persons(x: _Inputs, joint: bool) -> dict[str, PersonRothContribution]:
-    """Worksheet 2-2 per person; on a joint return the lower earner then uses the
-    combined compensation less the higher earner's traditional + Roth amounts."""
+def _persons(x: _Inputs) -> dict[str, PersonRothContribution]:
+    """Worksheet 2-2 per person, with the spousal rule (IRC §219(c); Pub 590-A
+    "Kay Bailey Hutchison Spousal IRA Limit") on a joint return.
+
+    Each spouse's compensation is the couple's combined compensation less the
+    OTHER spouse's IRA contributions for the year (traditional recorded + Roth
+    allocated here); the higher earner (processed first) is also capped at their
+    own compensation. Contributions across both spouses never exceed the combined
+    compensation.
+    """
+    if not x.joint:
+        return {p: _person(p, x, x.comp[p]) for p in x.comp}
     order = sorted(x.comp, key=lambda p: -x.comp[p])  # stable: "you" first on a tie
-    out: dict[str, PersonRothContribution] = {}
-    used = 0.0
     total = sum(x.comp.values())
-    for p in order:
-        comp = max(x.comp[p], total - used) if joint and out else x.comp[p]
-        out[p] = _person(p, x, comp)
-        used += out[p].allowed + x.traditional[p]
+    first, second = order
+    comp_first = max(min(x.comp[first], total - x.traditional[second]), 0.0)
+    out = {first: _person(first, x, comp_first)}
+    other_used = x.traditional[first] + out[first].allowed
+    out[second] = _person(second, x, max(total - other_used, 0.0))
+    return out
+
+
+def _traditional(ytd: YTDSnapshot | None, comp: dict[str, float]) -> dict[str, float]:
+    """Worksheet 2-2 line 9 per person: the base year's recorded YTD deductible
+    IRA contributions. Household-bucket contributions have no known owner; they
+    are never dropped but charged to the higher earner (conservative: that
+    reduces both that person's room and the joint pool the other spouse draws on)."""
+    out = {p: max(_ytd_owned(ytd, p, "deductible_ira_contribution_ytd"), 0.0) for p in comp}
+    unowned = max(_ytd_unowned(ytd, "deductible_ira_contribution_ytd"), 0.0)
+    if unowned and comp:
+        top = sorted(comp, key=lambda p: -comp[p])[0]
+        out[top] += unowned
     return out
 
 
@@ -399,17 +465,17 @@ def roth_contribution_for_year(
     living = [p for p, (alive, _age) in ages.items() if alive]
     comp_you, comp_spouse = compensation_for_year(yr, ytd, cpi)
     comp_all = {"you": comp_you, "spouse": comp_spouse}
+    comp = {p: comp_all[p] for p in living}
     inputs = _Inputs(
-        magi=roth_magi_for_year(yr, ytd),
+        magi=roth_magi_for_year(yr, ytd, cpi),
         lower=lower,
         upper=upper,
         limits={p: base + (catchup if ages[p][1] >= CATCHUP_AGE else 0.0) for p in living},
-        comp={p: comp_all[p] for p in living},
-        traditional={
-            p: max(_ytd_owned(ytd, p, "deductible_ira_contribution_ytd"), 0.0) for p in living
-        },
+        comp=comp,
+        traditional=_traditional(ytd, comp),
+        joint=status != "Single" and len(living) > 1,
     )
-    by_person = _persons(inputs, joint=status != "Single" and len(living) > 1)
+    by_person = _persons(inputs)
     persons = tuple(by_person[p] for p in living)
     return RothContributionYear(
         yr.year, status, inputs.magi, lower, upper, persons, is_estimated_year(yr.year)
