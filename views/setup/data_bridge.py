@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -967,6 +968,28 @@ def _stamp_bundle_scalars_in_baseline(scalar_updates: dict) -> None:
         return
 
 
+def _land_ubs_orders(incoming: Sequence[Any]) -> list[str]:
+    """Merge the file's UBS exercise orders into the order store; the notes to show.
+
+    Local orders are never dropped (dedupe by reference number, as a CSV
+    upload does). Never fatal: a store failure becomes a visible warning and
+    the rest of the import carries on, with the STCG left uncorrected. Demo
+    mode writes nothing.
+    """
+    if not incoming or is_demo_mode():
+        return []
+    import engine.ubs_activity_store as ubs_store
+
+    try:
+        ubs_store.save_ubs_orders(ubs_store.merge_ubs_orders(ubs_store.load_ubs_orders(), incoming))
+    except Exception as exc:  # noqa: BLE001 - reported to the user, never silent
+        return [
+            f"UBS exercise orders in the file could not be saved, so the UBS STCG "
+            f"correction may be missing: {exc}"
+        ]
+    return []
+
+
 def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
     """Apply a previewed upload: one store transaction, then stage the session.
 
@@ -1007,6 +1030,8 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             # A statement-PDF balance candidate was computed from accounts this
             # import just replaced; leaving it would offer a superseded figure.
             discard_pdf_balance_candidates(slots_with_replaced_accounts(ready.plan, ready.selected))
+            # Before the re-derive: the UBS STCG correction reads these orders.
+            order_notes = _land_ubs_orders(getattr(result, "ubs_orders", ()))
             kept_warnings = _settle_ytd(result, ready)
     except EmptySnapshotWriteRefusedError:
         st.error(
@@ -1076,6 +1101,7 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             )
         )
     notices.extend(("warning", note) for note in getattr(result, "notices", ()))
+    notices.extend(("warning", note) for note in order_notes)
     applied = " + ".join(s for s in SLOT_ORDER if s in ready.selected)
     notices.append(("success", f"Applied: {name} ({applied})."))
     if manual_entry_kept_explicit:
@@ -1298,16 +1324,31 @@ def _correct_ubs_basis(
     exercise orders, as every YTD-page apply does, so an import landing
     brokerage totals neither restores nor doubles the correction. An unreadable
     order store leaves *totals* uncorrected and says so."""
-    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+    from engine.ubs_activity_store import load_ubs_orders
     from engine.ubs_exercise_ytd import correct_ubs_option_basis
 
     try:
         orders = load_ubs_orders()
-    except UbsActivityStoreError as exc:
+    except Exception as exc:  # noqa: BLE001 - any store failure must not abort the import
         return totals, [f"UBS exercise data could not be loaded, STCG not corrected: {exc}"]
     return correct_ubs_option_basis(  # type: ignore[arg-type]
         totals, ledger, orders, tax_year=tax_year, owner=operator_slot()
     )
+
+
+def _held_ubs_orders() -> list[Any]:
+    """The saved UBS exercise orders to export (``[]`` in demo mode, via the store).
+
+    An unreadable store exports none and says so: a file without them leaves
+    the receiver's UBS STCG uncorrected.
+    """
+    from engine.ubs_activity_store import UbsActivityStoreError, load_ubs_orders
+
+    try:
+        return load_ubs_orders()
+    except UbsActivityStoreError as exc:
+        st.warning(f"UBS exercise orders are not in this export (could not be read): {exc}")
+        return []
 
 
 def _handle_personal_exports() -> None:
@@ -1444,6 +1485,7 @@ def _handle_personal_exports() -> None:
                     slot_captured_at=_slot_captured_at(),
                     now=export_now,
                     instance_id=_export_instance_id(),
+                    orders=_held_ubs_orders(),
                 )
                 payload = json.dumps(bundle).encode("utf-8")
                 export_data: bytes = seal(payload, pubkey)

@@ -1,0 +1,186 @@
+"""UBS exercise orders travel in the v5 .enc bundle (synthetic data only).
+
+The #165 STCG correction is re-derived from the stored orders. They live in a
+store the bundle never carried, so a receiver corrected nothing. Drives the real
+chain: build_bundle_v5 -> seal -> unseal -> _parse_payload -> plan_import ->
+_apply_ready_import, over an empty store and session (as on Pages).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import date
+from typing import Any
+
+import pytest
+
+import engine.demo_mode as demo_mod
+import engine.ubs_activity_store as ubs
+import views.setup.data_bridge as db
+from engine.bridge_bundle import build_bundle_v5, mirror_bundle, parse_v5
+from engine.bridge_import import plan_import
+from engine.data_bridge_crypto import derive_pubkey, seal, unseal
+from engine.portfolio_sync.shapes import AccountSummary, PortfolioSnapshot
+from engine.store import SINGLE_KEY, get_store
+from engine.store.namespaces import UBS_ACTIVITY
+from models.ytd_income import YTDSnapshot
+from tests.test_ubs_exercise_ytd import _ledger_with_ubs_record, _make_order
+from views.setup._state import _drain_pending_defaults
+
+_PRIV = bytes(range(1, 33))
+_NOW = "2026-12-01T10:00:00+00:00"
+BARGAIN = 20_000.0
+FEES = 40.0
+
+
+def _orders() -> list:
+    return [
+        _make_order("REF1", date(2026, 3, 10), bargain_element=BARGAIN, fees=FEES),
+        _make_order("REF2", date(2026, 4, 2), bargain_element=1_000.0, fees=5.0),
+    ]
+
+
+def _bundle(orders: list | None, *, exporter: str = "you") -> dict:
+    return build_bundle_v5(
+        setup_scalars={"your_age": 61, "spouse_age": 55, "filing_status": "MFJ"},
+        snapshot=PortfolioSnapshot(
+            accounts=[AccountSummary("brokerage", exporter, "Example Taxable", total_value=1.0e5)]
+        ),
+        # One UBS statement whose STCG is exactly the first order's covered gain.
+        ledger=_ledger_with_ubs_record("2026-06-30", BARGAIN - FEES),
+        ytd=YTDSnapshot(
+            snapshot_date="2026-11-30", tax_year=2026, by_owner={"you": {}, "spouse": {}}
+        ),
+        grants=None,
+        exporter=exporter,
+        slot_captured_at={},
+        now=_NOW,
+        orders=orders,
+    )
+
+
+def _enc(bundle: dict) -> bytes:
+    return seal(json.dumps(bundle, sort_keys=True).encode(), derive_pubkey(_PRIV))
+
+
+def _run_import(
+    monkeypatch: pytest.MonkeyPatch,
+    data: dict,
+    *,
+    selected: frozenset[str] = frozenset({"you"}),
+    operator: str = "you",
+) -> dict[str, Any]:
+    session: dict[str, Any] = {}
+    monkeypatch.setattr(db.st, "session_state", session)
+    for name in ("rerun", "success", "warning", "caption", "error"):
+        monkeypatch.setattr(db.st, name, lambda *a, **k: None)
+    monkeypatch.setattr(db, "save_user_defaults", lambda *a, **k: None)
+    monkeypatch.setattr(db, "_persist_slot_captured_at", lambda *a: None)
+
+    version, bundle = db._parse_payload(data)
+    local = db._local_state()
+    plan = plan_import(bundle, local, v4_target="spouse", operator=operator)
+    ready = db._ReadyImport(version, bundle, data, plan, selected, local, operator, source="own")
+    db._apply_ready_import(ready, "synthetic.enc")
+    _drain_pending_defaults()
+    return session
+
+
+def _through_the_wire(bundle: dict) -> dict:
+    return json.loads(unseal(_enc(bundle), _PRIV))
+
+
+def _stcg(session: dict[str, Any]) -> float:
+    return session["ytd_snapshot"].household_value("stcg_ytd")
+
+
+def _notices(session: dict[str, Any]) -> list[str]:
+    return [text for _, text in session.get(db.IMPORT_NOTICES_KEY, [])]
+
+
+def test_roundtrip_carries_orders_and_the_correction(store, monkeypatch):
+    originals = _orders()
+    session = _run_import(monkeypatch, _through_the_wire(_bundle(originals)))
+    assert ubs.load_ubs_orders() == originals
+    # Uncorrected the statement's STCG would be BARGAIN - FEES; the orders cut it.
+    assert _stcg(session) < BARGAIN - FEES - 1.0
+
+
+def test_orders_ride_under_the_exporter_and_keep_format_six(store):
+    bundle = _bundle(_orders())
+    assert set(bundle["records"]["ubs_orders"]) == {"you"}
+    assert bundle["format_version"] == 6
+    assert "ubs_orders" not in _bundle(None)["records"]
+    assert "ubs_orders" not in _bundle([])["records"]
+    parsed = parse_v5(_through_the_wire(bundle))
+    assert parsed.records.ubs_orders == {"you": tuple(_orders())}
+
+
+def test_old_bundle_without_the_key_still_imports(store, monkeypatch):
+    data = _through_the_wire(_bundle(_orders()))
+    del data["records"]["ubs_orders"]
+    session = _run_import(monkeypatch, data)
+    assert ubs.load_ubs_orders() == []
+    assert session["your_age"] == 61
+    assert _stcg(session) == pytest.approx(BARGAIN - FEES)
+
+
+def test_incoming_orders_merge_with_local_ones_by_reference(store, monkeypatch):
+    local_only = _make_order("LOCAL", date(2026, 5, 5), bargain_element=7.0, fees=1.0)
+    stale = _make_order("REF1", date(2026, 3, 10), bargain_element=1.0, fees=1.0)
+    ubs.save_ubs_orders([local_only, stale])
+    incoming = _orders()
+    _run_import(monkeypatch, _through_the_wire(_bundle(incoming)))
+    by_ref = {o.reference_number: o for o in ubs.load_ubs_orders()}
+    assert set(by_ref) == {"LOCAL", "REF1", "REF2"}
+    assert by_ref["LOCAL"] == local_only
+    assert by_ref["REF1"] == incoming[0]
+
+
+def test_only_the_selected_owners_orders_are_imported(store, monkeypatch):
+    data = _through_the_wire(_bundle(_orders()))
+    _run_import(monkeypatch, data, selected=frozenset({"spouse"}))
+    assert ubs.load_ubs_orders() == []
+
+
+def test_mirrored_bundle_imports_orders_under_the_swapped_owner(store, monkeypatch):
+    mirrored = mirror_bundle(_through_the_wire(_bundle(_orders())))
+    assert set(mirrored["records"]["ubs_orders"]) == {"spouse"}
+    _run_import(monkeypatch, copy.deepcopy(mirrored), selected=frozenset({"you"}))
+    assert ubs.load_ubs_orders() == []
+    _run_import(monkeypatch, mirrored, selected=frozenset({"spouse"}))
+    assert ubs.load_ubs_orders() == _orders()
+
+
+def test_demo_mode_writes_nothing(store, monkeypatch):
+    writes: list[Any] = []
+    monkeypatch.setattr(ubs, "save_ubs_orders", lambda orders: writes.append(orders))
+    demo_mod.enter_demo_mode()
+    try:
+        _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
+    finally:
+        demo_mod.leave_demo_mode()
+    assert writes == []
+    assert get_store().backend.get(UBS_ACTIVITY, SINGLE_KEY) is None
+
+
+@pytest.mark.parametrize("failing", ["save_ubs_orders", "load_ubs_orders"])
+def test_a_raising_store_warns_but_does_not_abort(store, monkeypatch, failing):
+    def _boom(*_a: object, **_k: object) -> list:
+        raise RuntimeError("store is down")
+
+    monkeypatch.setattr(ubs, failing, _boom)
+    session = _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
+    assert session["your_age"] == 61
+    assert session["ytd_snapshot"] is not None
+    assert any("UBS" in n and "store is down" in n for n in _notices(session))
+
+
+def test_malformed_orders_are_skipped_with_a_warning(store):
+    data = _through_the_wire(_bundle(_orders()))
+    data["records"]["ubs_orders"]["you"].append({"reference_number": "BAD"})
+    data["records"]["ubs_orders"]["household"] = []
+    parsed = parse_v5(data)
+    assert parsed.records.ubs_orders == {"you": tuple(_orders())}
+    assert sum("ubs_orders" in w for w in parsed.warnings) == 2

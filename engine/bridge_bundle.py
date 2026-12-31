@@ -3,6 +3,7 @@
 import copy
 import dataclasses
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Literal
 
@@ -20,6 +21,8 @@ from engine.pdf_ledger import (
 from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.shapes import AccountSummary, EquityGrant, account_summary_from_dict
 from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
+from engine.ubs_activity_csv import UbsActivityOrder
+from engine.ubs_activity_store import order_from_dict, order_to_dict
 from models.legacy_keys import migrate_legacy_keys
 from models.ytd_income import (
     PERSON_YTD_FIELDS,
@@ -384,8 +387,17 @@ def build_bundle_v5(
     now: str,
     grants_owner: str | None = None,
     instance_id: str | None = None,
+    orders: Sequence[UbsActivityOrder] | None = None,
 ) -> dict:
     """Assemble a v5 envelope. Pure: inputs are deep-copied, never mutated.
+
+    ``orders`` are the exporter's parsed UBS exercise orders. Without them the
+    receiver cannot re-derive the #165 STCG correction. They ride in
+    ``records["ubs_orders"]`` keyed by the exporter's slot (an order carries no
+    owner of its own; the correction attributes them to the planner's
+    operator), and the key is omitted when there are none, so a bundle without
+    orders is unchanged and keeps its format number: a reader that predates
+    the key ignores it, which is no worse than before orders travelled.
 
     Stamped ``format_version`` 6 (:data:`BUNDLE_FORMAT_VERSION_V6`): the
     ledger's Koinly slots are per tax year. Stamped 7
@@ -462,6 +474,8 @@ def build_bundle_v5(
         "ledger": copy.deepcopy(ledger) if ledger else {"koinly": {}, "brokerage": {}},
         "account_type_overrides": _normalise_overrides(scalars.get("account_type_overrides")),
     }
+    if orders:
+        records["ubs_orders"] = {exporter: [order_to_dict(o) for o in orders]}
     joint = {k: v for k, v in scalars.items() if k in _JOINT_SCALAR_KEYS}
 
     envelope: dict = {
@@ -559,6 +573,9 @@ def _mirror_records(records: Any) -> Any:
     if isinstance(overrides, dict):
         for account_id, entry in list(overrides.items()):
             overrides[account_id] = _swap_override(entry)
+    ubs_orders = records.get("ubs_orders")
+    if isinstance(ubs_orders, dict):
+        records["ubs_orders"] = {_swap_slot(o): entries for o, entries in ubs_orders.items()}
     return records
 
 
@@ -714,6 +731,8 @@ class Records:
     account_type_overrides: dict[str, dict[str, str]]
     # (section, owner) payloads dropped as malformed: ABSENT, never an empty replacement.
     skipped_ledger: frozenset[tuple[str, str]] = frozenset()
+    # UBS exercise orders per owning slot (absent in bundles that predate them).
+    ubs_orders: dict[str, tuple[UbsActivityOrder, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -848,6 +867,33 @@ def _parse_slot(raw: Any, slot: str, warnings: list[str]) -> SlotPayload:
     )
 
 
+def _parse_ubs_orders(raw: Any, warnings: list[str]) -> dict[str, tuple[UbsActivityOrder, ...]]:
+    """Per-slot UBS orders; a missing key (an older file) is simply none.
+
+    Anything malformed is dropped and named, never fatal: orders only refine
+    a figure, so a bad one must not block the rest of the import.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        warnings.append("records.ubs_orders: skipped a malformed section")
+        return {}
+    out: dict[str, tuple[UbsActivityOrder, ...]] = {}
+    for owner, entries in raw.items():
+        if owner not in SLOT_NAMES or not isinstance(entries, list):
+            warnings.append(f"records.ubs_orders.{owner}: skipped (not a list under you/spouse)")
+            continue
+        parsed: list[UbsActivityOrder] = []
+        for entry in entries:
+            try:
+                parsed.append(order_from_dict(entry))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                warnings.append(f"records.ubs_orders.{owner}: skipped a malformed order")
+        if parsed:
+            out[owner] = tuple(parsed)
+    return out
+
+
 def _parse_records(raw: Any, warnings: list[str]) -> Records:
     raw = _require_dict(raw, "records")
     accounts: list[AccountSummary] = []
@@ -909,6 +955,7 @@ def _parse_records(raw: Any, warnings: list[str]) -> Records:
         ledger=clean_ledger,
         account_type_overrides=overrides,
         skipped_ledger=frozenset(skipped),
+        ubs_orders=_parse_ubs_orders(raw.get("ubs_orders"), warnings),
     )
 
 
