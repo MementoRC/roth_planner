@@ -179,6 +179,9 @@ ROTH_CAPTION = (
     "Roth conversions have no income limit. A backdoor Roth is affected by the pro-rata "
     "rule when pre-tax IRA balances exist; see Roth Eligibility."
 )
+SE_WAGE_BASE_CAPTION = (
+    "Self-employment compensation uses an estimated Social Security wage base for this year."
+)
 _PERSON_NAMES = {"you": "You", "spouse": "Spouse"}
 
 
@@ -441,6 +444,8 @@ def _render_roth(roth: RothContributionYear | None) -> None:
         st.markdown(md_dollars(roth_person_text(person)))
     text, crossed = roth_room_text(roth)
     st.markdown(md_dollars(f":red[{text}]" if crossed else text))
+    if roth.se_wage_base_estimated:
+        st.caption(SE_WAGE_BASE_CAPTION)
     st.caption(ROTH_CAPTION)
 
 

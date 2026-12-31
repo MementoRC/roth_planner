@@ -95,6 +95,9 @@ ROTH_PHASEOUT_BY_YEAR: dict[int, dict[str, tuple[int, int]]] = {
 # 2025: $176,100; 2026: $184,500 (SSA COLA fact sheets). Later years are an
 # estimate: CPI-indexed and rounded to $300 (42 U.S.C. 430(b)(2) rounding).
 SS_WAGE_BASE_BY_YEAR: dict[int, int] = {2025: 176_100, 2026: 184_500}
+# 2027 wage base estimated; SSA figure unverified (Codex cited $192,300).
+# From this year on the SE-tax deduction uses the CPI-estimated wage base.
+SS_WAGE_BASE_FIRST_ESTIMATED_YEAR = 2027
 SE_EARNINGS_FACTOR = 0.9235  # Schedule SE line 4a: 92.35% of net profit
 SE_SS_RATE = 0.124
 SE_MEDICARE_RATE = 0.029
@@ -233,6 +236,11 @@ def reduced_roth_limit(
     return min(phase_out(magi, lower, upper, line6), line10)
 
 
+def ss_wage_base_is_estimated(tax_year: int) -> bool:
+    """True when the year's SS wage base (SE-tax deduction) is an estimate."""
+    return tax_year >= SS_WAGE_BASE_FIRST_ESTIMATED_YEAR
+
+
 def ss_wage_base_for_year(tax_year: int, cpi: float = DEFAULT_CPI) -> float:
     """Social Security wage base; past the published years a CPI estimate rounded to $300."""
     if tax_year in SS_WAGE_BASE_BY_YEAR:
@@ -288,6 +296,7 @@ class RothContributionYear:
     phaseout_end: float
     persons: tuple[PersonRothContribution, ...]
     estimated: bool = False  # phase-out range is a CPI estimate (not yet published)
+    se_wage_base_estimated: bool = False  # SE-tax deduction used an estimated wage base
 
     @property
     def room_to_phaseout(self) -> float:
@@ -416,34 +425,61 @@ def _persons(x: _Inputs) -> dict[str, PersonRothContribution]:
     """Worksheet 2-2 per person, with the spousal rule (IRC §219(c); Pub 590-A
     "Kay Bailey Hutchison Spousal IRA Limit") on a joint return.
 
-    Each spouse's compensation is the couple's combined compensation less the
-    OTHER spouse's IRA contributions for the year (traditional recorded + Roth
-    allocated here); the higher earner (processed first) is also capped at their
-    own compensation. Contributions across both spouses never exceed the combined
-    compensation.
+    The spousal figure applies only to the spouse whose compensation is LESS than
+    the other's (§219(c)(2)(B); Pub 590-A: "if ... your taxable compensation is
+    less than that of your spouse"): line 6 is then the lesser of the limit or
+    the couple's combined compensation less the OTHER spouse's traditional and
+    Roth contributions (recorded + allocated here). The higher (or equal) earner
+    uses their own compensation, conservatively less the other spouse's recorded
+    traditional contributions, so the couple never exceeds combined compensation.
+
+    Worked example, 2026 MFJ, both 50+ (limit $8,600), $5,000 each, MAGI $247,000:
+    equal compensation, so neither is "less than" the other and each uses own.
+      line 1 = 247,000; line 2 = 242,000; line 3 = 5,000; line 4 = 10,000;
+      line 5 = 0.500; line 6 = lesser of 8,600 or 5,000 = 5,000;
+      line 7 = 5,000 x 0.500 = 2,500; line 8 = 5,000 - 2,500 = 2,500 (already a
+      multiple of $10, not under $200); line 9 = 0; line 10 = 5,000;
+      line 11 = lesser of 2,500 and 5,000 = $2,500 for EACH spouse.
     """
     if not x.joint:
         return {p: _person(p, x, x.comp[p]) for p in x.comp}
-    order = sorted(x.comp, key=lambda p: -x.comp[p])  # stable: "you" first on a tie
+    first, second = sorted(x.comp, key=lambda p: -x.comp[p])  # "you" first on a tie
     total = sum(x.comp.values())
-    first, second = order
     comp_first = max(min(x.comp[first], total - x.traditional[second]), 0.0)
     out = {first: _person(first, x, comp_first)}
-    other_used = x.traditional[first] + out[first].allowed
-    out[second] = _person(second, x, max(total - other_used, 0.0))
+    comp_second = x.comp[second]
+    if comp_second < x.comp[first]:
+        other_used = x.traditional[first] + out[first].allowed
+        comp_second = max(total - other_used, 0.0)
+    out[second] = _person(second, x, comp_second)
     return out
+
+
+def unowned_contribution_owner(comp: dict[str, float]) -> str:
+    """Who carries an IRA contribution of unknown owner: the higher earner by the
+    year's compensation, "you" on a tie. The ONE attribution rule for both the
+    household bucket and a legacy (unattributed) snapshot."""
+    return sorted(comp, key=lambda p: -comp[p])[0]  # stable: "you" first on a tie
 
 
 def _traditional(ytd: YTDSnapshot | None, comp: dict[str, float]) -> dict[str, float]:
     """Worksheet 2-2 line 9 per person: the base year's recorded YTD deductible
-    IRA contributions. Household-bucket contributions have no known owner; they
-    are never dropped but charged to the higher earner (conservative: that
-    reduces both that person's room and the joint pool the other spouse draws on)."""
-    out = {p: max(_ytd_owned(ytd, p, "deductible_ira_contribution_ytd"), 0.0) for p in comp}
-    unowned = max(_ytd_unowned(ytd, "deductible_ira_contribution_ytd"), 0.0)
-    if unowned and comp:
-        top = sorted(comp, key=lambda p: -comp[p])[0]
-        out[top] += unowned
+    IRA contributions. A contribution with no known owner (household bucket, or
+    any value on a legacy unattributed snapshot) is never dropped but charged to
+    :func:`unowned_contribution_owner` (conservative: that reduces both that
+    person's room and the joint pool the other spouse draws on). Each dollar is
+    counted once: owned parts per person, the unowned remainder once."""
+    out = dict.fromkeys(comp, 0.0)
+    if ytd is None or not comp:
+        return out
+    field_name = "deductible_ira_contribution_ytd"
+    if ytd.by_owner:
+        for p in comp:
+            out[p] = max(ytd.owner_value(p, field_name), 0.0)
+        unowned = max(ytd.household_value(field_name), 0.0)
+    else:
+        unowned = max(float(ytd.deductible_ira_contribution_ytd), 0.0)
+    out[unowned_contribution_owner(comp)] += unowned
     return out
 
 
@@ -477,6 +513,14 @@ def roth_contribution_for_year(
     )
     by_person = _persons(inputs)
     persons = tuple(by_person[p] for p in living)
+    has_nec = any(nec > 0.0 for _w2, nec in _earned(yr, ytd).values())
     return RothContributionYear(
-        yr.year, status, inputs.magi, lower, upper, persons, is_estimated_year(yr.year)
+        yr.year,
+        status,
+        inputs.magi,
+        lower,
+        upper,
+        persons,
+        is_estimated_year(yr.year),
+        has_nec and ss_wage_base_is_estimated(yr.year),
     )

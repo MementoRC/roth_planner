@@ -334,6 +334,61 @@ class TestCodexR2:
         ).endswith("(estimated)")
 
 
+class TestCodexR3:
+    def _yr27(self, **kw: float) -> YearResult:
+        return YearResult(
+            year=2026, your_age=60, spouse_age=58, phase="clean", filing_status="MFJ", **kw
+        )
+
+    def test_legacy_unowned_contribution_goes_to_the_higher_earner(self) -> None:
+        # Spouse-only wages; the legacy (unattributed) snapshot's $3,000 has no owner.
+        yr = self._yr27(magi=100_000.0, spouse_wages=10_000.0)
+        snap = YTDSnapshot(deductible_ira_contribution_ytd=3_000.0)
+        p = _by_person(rc.roth_contribution_for_year(_hh(), yr, snap))
+        assert p["spouse"].traditional == 3_000.0
+        assert p["you"].traditional == 0.0
+        assert p["spouse"].allowed == 8_600.0 - 3_000.0
+        total = sum(x.allowed + x.traditional for x in p.values())
+        assert total <= 10_000.0
+
+    @pytest.mark.parametrize(("you_wages", "spouse_wages"), [(50_000.0, 0.0), (0.0, 50_000.0)])
+    def test_mixed_bucket_counts_each_dollar_once(
+        self, you_wages: float, spouse_wages: float
+    ) -> None:
+        snap = _joint(
+            {"wages_ytd": you_wages},
+            {"wages_ytd": spouse_wages, "deductible_ira_contribution_ytd": 1_000.0},
+            deductible_ira_contribution_ytd=2_000.0,
+        )
+        p = _by_person(rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), snap))
+        assert sum(x.traditional for x in p.values()) == 3_000.0
+        top = "you" if you_wages > spouse_wages else "spouse"
+        assert p[top].traditional >= 2_000.0
+
+    def test_equal_earners_each_use_only_their_own_compensation(self) -> None:
+        # Worked in engine.roth_contribution._persons: $5,000 each, MAGI $247,000.
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=247_000), _wages(5_000.0, 5_000.0))
+        p = _by_person(res)
+        assert p["you"].allowed == 2_500.0
+        assert p["spouse"].allowed == 2_500.0
+        assert p["spouse"].spousal is False
+
+    def test_2027_se_deduction_uses_an_estimated_wage_base(self) -> None:
+        assert rc.SS_WAGE_BASE_FIRST_ESTIMATED_YEAR == 2027
+        assert rc.ss_wage_base_is_estimated(2026) is False
+        assert rc.ss_wage_base_is_estimated(2027) is True
+        yr = YearResult(
+            year=2027, your_age=40, spouse_age=0, phase="clean", filing_status="Single", magi=1.0
+        )
+        with_nec = rc.roth_contribution_for_year(
+            _hh("Single"), yr, YTDSnapshot(tax_year=2027, nec_income_ytd=10_000.0)
+        )
+        assert with_nec.se_wage_base_estimated is True
+        assert rc.roth_contribution_for_year(_hh("Single"), yr, None).se_wage_base_estimated is (
+            False
+        )
+
+
 class TestPublished2027:
     def test_notice_2026_66_figures(self) -> None:
         assert rc.contrib_limit_for_year(2027, 0.05) == 7_500.0
