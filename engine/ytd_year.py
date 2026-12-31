@@ -23,6 +23,32 @@ def applicable_ytd(hh: Household, ytd: YTDSnapshot | None) -> YTDSnapshot | None
     return None if ytd_year_mismatch(hh, ytd) is not None else ytd
 
 
+def ytd_year_warning(hh: Household, ytd: YTDSnapshot | None) -> str | None:
+    """The warning for a saved YTD snapshot from another tax year, else None (#129)."""
+    year = ytd_year_mismatch(hh, ytd)
+    if year is None:
+        return None
+    return (
+        f"The year-to-date figures are from tax year {year} and are not applied to "
+        f"base year {hh.base_year}."
+    )
+
+
+def prepare_manual_snapshot(hh: Household, ytd: YTDSnapshot) -> tuple[YTDSnapshot, int | None]:
+    """``(snapshot, other_year)`` for the manual-entry form (#129).
+
+    A snapshot with no amounts is simply dated to the base year. One that holds
+    amounts is NEVER relabelled: that would carry another year's figures into
+    the base year. It comes back unchanged with its own year as ``other_year``.
+    """
+    other_year = ytd_year_mismatch(hh, ytd)
+    if other_year is None:
+        return ytd, None
+    if ytd_is_blank(ytd):
+        return ytd.overlay(tax_year=hh.base_year), None
+    return ytd, other_year
+
+
 def ytd_is_blank(ytd: YTDSnapshot) -> bool:
     """True when the snapshot holds no amounts, events or per-owner entries."""
     for f in fields(ytd):

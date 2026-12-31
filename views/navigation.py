@@ -14,9 +14,8 @@ from dataclasses import dataclass
 
 import streamlit as st
 
-from engine.ytd_year import ytd_year_mismatch
+from engine.ytd_year import ytd_year_warning
 from models.household import Household
-from models.ytd_income import YTDSnapshot
 from views._exercised import effective_household, holdings_missing_notice
 from views._shared import NAV_KEY, _go_to
 from views.ytd_drafts import DRAFT_KEY, has_unsaved
@@ -135,17 +134,6 @@ NETTED_PAGES: frozenset[str] = frozenset(
         "compare",
     }
 )
-
-
-def ytd_year_warning(hh: Household, ytd: YTDSnapshot | None) -> str | None:
-    """The warning for a saved YTD snapshot from another tax year, else None (#129)."""
-    year = ytd_year_mismatch(hh, ytd)
-    if year is None:
-        return None
-    return (
-        f"The year-to-date figures are from tax year {year} and are not applied to "
-        f"base year {hh.base_year}."
-    )
 
 
 def render_routed_page(page_id: str, hh: Household) -> None:

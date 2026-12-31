@@ -8,7 +8,7 @@ from engine.data_bridge_browser import is_pyodide
 from engine.ledger_ignore import ledger_rows
 from engine.pdf_ledger import load_ledger, rederive_ordinary_dividends, statement_amounts_by_owner
 from engine.tax import LTCG_RATES_MFJ
-from engine.ytd_year import ytd_is_blank, ytd_year_mismatch
+from engine.ytd_year import prepare_manual_snapshot
 from models.household import Household
 from models.ytd_income import (
     HOUSEHOLD,
@@ -358,36 +358,11 @@ def _render_save_discard(owner: str, operator: str, drafts: dict, single: bool) 
             st.button("Discard changes", key="ytd_manual_discard", on_click=_discard)
 
 
-def prepare_manual_snapshot(hh: Household, ytd: YTDSnapshot) -> tuple[YTDSnapshot, int | None]:
-    """``(snapshot, other_year)`` for the manual-entry form (#129).
-
-    A snapshot with no amounts is simply dated to the base year. One that holds
-    amounts is NEVER relabelled: that would carry another year's figures into
-    the base year. It comes back unchanged with its own year as ``other_year``.
-    """
-    other_year = ytd_year_mismatch(hh, ytd)
-    if other_year is None:
-        return ytd, None
-    if ytd_is_blank(ytd):
-        return ytd.overlay(tax_year=hh.base_year), None
-    return ytd, other_year
-
-
-def _start_fresh_snapshot(base_year: int) -> None:
-    st.session_state["ytd_snapshot"] = YTDSnapshot(tax_year=base_year)
-    st.session_state[DRAFT_KEY] = {}
-
-
 def _render_other_year_notice(hh: Household, other_year: int) -> None:
     st.warning(
         f"The saved year-to-date figures are for {other_year}, not {hh.base_year}. They are "
-        f"left out of every projection and cannot be edited here as {hh.base_year} figures."
-    )
-    st.button(
-        f"Discard the {other_year} figures and start a {hh.base_year} snapshot",
-        key="ytd_start_fresh_snapshot",
-        on_click=_start_fresh_snapshot,
-        args=(hh.base_year,),
+        f"left out of every projection and cannot be edited here as {hh.base_year} figures. "
+        f"Clear them or re-import the {hh.base_year} year-to-date data to enter figures here."
     )
 
 

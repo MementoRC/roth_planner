@@ -1,10 +1,15 @@
 """A YTD snapshot is applied to the base year only when it is for that tax year (#129)."""
 
-from engine.scenario import ConversionPlan, run_scenario
+from engine.scenario import (
+    ConversionPlan,
+    ProjectionState,
+    project_year_step,
+    project_year_with_draw,
+    run_scenario,
+)
+from engine.ytd_year import prepare_manual_snapshot, ytd_year_warning
 from models.household import Household
 from models.ytd_income import YTDSnapshot
-from views.navigation import ytd_year_warning
-from views.ytd_income._partials._manual_entry import prepare_manual_snapshot
 
 
 def _first_year_magi(hh: Household, ytd: YTDSnapshot | None) -> float:
@@ -28,6 +33,24 @@ def test_snapshot_with_no_year_is_applied_as_before():
     legacy = YTDSnapshot(ltcg_ytd=200_000)
     legacy.tax_year = None  # type: ignore[assignment]  # legacy payload with no year
     assert _first_year_magi(hh, legacy) > _first_year_magi(hh, None) + 100_000
+
+
+def test_project_year_step_ignores_a_mismatched_snapshot():
+    hh = Household()
+    plan = ConversionPlan()
+    stale = YTDSnapshot(tax_year=hh.base_year - 1, ltcg_ytd=200_000, wages_ytd=90_000)
+    with_stale = project_year_step(0, hh, plan, stale, 0.0, ProjectionState.initial(hh))
+    without = project_year_step(0, hh, plan, None, 0.0, ProjectionState.initial(hh))
+    assert with_stale.yr.magi == without.yr.magi
+
+
+def test_project_year_with_draw_ignores_a_mismatched_snapshot():
+    hh = Household()
+    plan = ConversionPlan()
+    stale = YTDSnapshot(tax_year=hh.base_year - 1, ltcg_ytd=200_000, wages_ytd=90_000)
+    with_stale = project_year_with_draw(0, hh, plan, stale, 0.0, ProjectionState.initial(hh), None)
+    without = project_year_with_draw(0, hh, plan, None, 0.0, ProjectionState.initial(hh), None)
+    assert with_stale.yr.magi == without.yr.magi
 
 
 def test_manual_entry_never_relabels_a_snapshot_with_amounts():
