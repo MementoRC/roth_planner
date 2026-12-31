@@ -103,6 +103,8 @@ SE_SS_RATE = 0.124
 SE_MEDICARE_RATE = 0.029
 SE_MIN_EARNINGS = 400.0  # Schedule SE: no SE tax under $400 of net earnings
 
+MFS_ROTH_PHASEOUT: tuple[float, float] = (0.0, 10_000.0)  # statutory, not indexed
+
 CATCHUP_AGE = 50
 REASON_PHASEOUT = "income above phase-out"
 REASON_NO_EARNED_INCOME = "no earned income"
@@ -154,7 +156,15 @@ def roth_phaseout_for_year(
 ) -> tuple[float, float]:
     """Roth contribution MAGI phase-out range (IRC §408A(c)(3)). Exact for published years;
     later the threshold is CPI-indexed and rounded to $1,000 with a fixed width
-    ($10,000 MFJ / $15,000 single)."""
+    ($10,000 MFJ / $15,000 single).
+
+    Married filing separately uses the statutory $0-$10,000 range, never indexed
+    (IRC §408A(c)(3)(B)(ii)(III); Notice 2026-66 "remains between $0 and $10,000").
+    Any other status (e.g. head of household) uses the single range."""
+    if filing_status == "MFS":
+        return MFS_ROTH_PHASEOUT
+    if filing_status != "MFJ":
+        filing_status = "Single"
     if tax_year in ROTH_PHASEOUT_BY_YEAR:
         low, high = ROTH_PHASEOUT_BY_YEAR[tax_year][filing_status]
         return (float(low), float(high))
@@ -527,7 +537,7 @@ def roth_contribution_for_year(
         limits={p: base + (catchup if ages[p][1] >= CATCHUP_AGE else 0.0) for p in living},
         comp=comp,
         traditional=_traditional(ytd, comp),
-        joint=status != "Single" and len(living) > 1,
+        joint=status == "MFJ" and len(living) > 1,  # spousal rule: joint return only
     )
     by_person = _persons(inputs)
     persons = tuple(by_person[p] for p in living)

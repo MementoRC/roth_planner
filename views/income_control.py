@@ -179,6 +179,12 @@ ROTH_CAPTION = (
     "Roth conversions have no income limit. A backdoor Roth is affected by the pro-rata "
     "rule when pre-tax IRA balances exist; see Roth Eligibility."
 )
+# Neither Roth nor nondeductible traditional IRA contributions are recorded, so
+# the room can overstate what is left; say so next to the Roth figures.
+ROTH_UNRECORDED_CAPTION = (
+    "Assumes no Roth or nondeductible traditional IRA contributions this year "
+    "beyond the deductible IRA amount recorded; subtract any you've made."
+)
 SE_WAGE_BASE_CAPTION = (
     "Self-employment compensation uses an estimated Social Security wage base for this year."
 )
@@ -450,6 +456,7 @@ def _render_roth(roth: RothContributionYear | None) -> None:
     st.markdown(md_dollars(f":red[{text}]" if crossed else text))
     if roth.se_wage_base_estimated:
         st.caption(SE_WAGE_BASE_CAPTION)
+    st.caption(ROTH_UNRECORDED_CAPTION)
     st.caption(ROTH_CAPTION)
 
 
@@ -489,5 +496,6 @@ def render(hh: Household) -> None:
 
     with st.expander("All years (table)", expanded=False):
         st.dataframe(pd.DataFrame(table_rows(result)), hide_index=True, width="stretch")
+        st.caption(f"{ROTH_COLUMN}: {ROTH_UNRECORDED_CAPTION}")
         if any(row.harvest is not None for row in result.years):
             st.caption(md_dollars(HARVEST_NOT_ADDITIVE))

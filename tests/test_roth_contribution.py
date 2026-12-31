@@ -429,6 +429,40 @@ class TestCodexR4:
         assert view.roth_cell(res).endswith("(SE wage base estimated)")
 
 
+class TestCodexR5:
+    def test_mfs_uses_the_statutory_0_to_10000_range(self) -> None:
+        assert rc.roth_phaseout_for_year(2026, "MFS") == (0.0, 10_000.0)
+        assert rc.roth_phaseout_for_year(2030, "MFS", 0.05) == (0.0, 10_000.0)
+        res = rc.roth_contribution_for_year(
+            _hh("MFS"), _yr(status="MFS", magi=5_000), _wages(100_000, 100_000)
+        )
+        p = _by_person(res)
+        assert p["you"].allowed == 4_300.0  # halfway through $0-$10,000
+        assert p["spouse"].spousal is False  # MFS is not a joint return
+
+    def test_roth_section_shows_the_unrecorded_contributions_caption(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from views import income_control as view
+
+        captions: list[str] = []
+
+        class _St:
+            def markdown(self, *_a: object, **_k: object) -> None:
+                return None
+
+            def caption(self, text: str, *_a: object, **_k: object) -> None:
+                captions.append(text)
+
+        monkeypatch.setattr(view, "st", _St())
+        view._render_roth(rc.roth_contribution_for_year(_hh(), _yr(magi=1.0), None))
+        assert view.ROTH_UNRECORDED_CAPTION in captions
+        assert view.ROTH_UNRECORDED_CAPTION == (
+            "Assumes no Roth or nondeductible traditional IRA contributions this year "
+            "beyond the deductible IRA amount recorded; subtract any you've made."
+        )
+
+
 class TestPublished2027:
     def test_notice_2026_66_figures(self) -> None:
         assert rc.contrib_limit_for_year(2027, 0.05) == 7_500.0
