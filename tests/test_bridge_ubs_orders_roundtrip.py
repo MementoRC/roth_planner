@@ -8,7 +8,6 @@ _apply_ready_import, over an empty store and session (as on Pages).
 
 from __future__ import annotations
 
-import copy
 import json
 from datetime import date
 from typing import Any
@@ -70,18 +69,26 @@ def _run_import(
     *,
     selected: frozenset[str] = frozenset({"you"}),
     operator: str = "you",
+    source: str = "own",
+    flipped: bool = False,
+    errors: list[str] | None = None,
 ) -> dict[str, Any]:
     session: dict[str, Any] = {}
     monkeypatch.setattr(db.st, "session_state", session)
-    for name in ("rerun", "success", "warning", "caption", "error"):
+    for name in ("rerun", "success", "warning", "caption"):
         monkeypatch.setattr(db.st, name, lambda *a, **k: None)
+    monkeypatch.setattr(
+        db.st, "error", lambda msg, *a, **k: errors.append(msg) if errors is not None else None
+    )
     monkeypatch.setattr(db, "save_user_defaults", lambda *a, **k: None)
     monkeypatch.setattr(db, "_persist_slot_captured_at", lambda *a: None)
 
     version, bundle = db._parse_payload(data)
     local = db._local_state()
     plan = plan_import(bundle, local, v4_target="spouse", operator=operator)
-    ready = db._ReadyImport(version, bundle, data, plan, selected, local, operator, source="own")
+    ready = db._ReadyImport(
+        version, bundle, data, plan, selected, local, operator, source=source, flipped=flipped
+    )
     db._apply_ready_import(ready, "synthetic.enc")
     _drain_pending_defaults()
     return session
@@ -104,7 +111,8 @@ def test_roundtrip_carries_orders_and_the_correction(store, monkeypatch):
     session = _run_import(monkeypatch, _through_the_wire(_bundle(originals)))
     assert ubs.load_ubs_orders() == originals
     # Uncorrected the statement's STCG would be BARGAIN - FEES; the orders cut it.
-    assert _stcg(session) < BARGAIN - FEES - 1.0
+    # Order 1 cancels the statement's whole STCG; order 2 (5.0 fees) leaves -5.0.
+    assert _stcg(session) == pytest.approx(-5.0)
 
 
 def test_orders_ride_under_the_exporter_and_keep_format_six(store):
@@ -126,55 +134,77 @@ def test_old_bundle_without_the_key_still_imports(store, monkeypatch):
     assert _stcg(session) == pytest.approx(BARGAIN - FEES)
 
 
-def test_incoming_orders_merge_with_local_ones_by_reference(store, monkeypatch):
+def test_a_local_order_wins_over_the_files_copy_of_the_same_reference(store, monkeypatch):
     local_only = _make_order("LOCAL", date(2026, 5, 5), bargain_element=7.0, fees=1.0)
-    stale = _make_order("REF1", date(2026, 3, 10), bargain_element=1.0, fees=1.0)
-    ubs.save_ubs_orders([local_only, stale])
+    corrected = _make_order("REF1", date(2026, 3, 10), bargain_element=1.0, fees=1.0)
+    ubs.save_ubs_orders([local_only, corrected])
     incoming = _orders()
-    _run_import(monkeypatch, _through_the_wire(_bundle(incoming)))
+    session = _run_import(monkeypatch, _through_the_wire(_bundle(incoming)))
     by_ref = {o.reference_number: o for o in ubs.load_ubs_orders()}
     assert set(by_ref) == {"LOCAL", "REF1", "REF2"}
     assert by_ref["LOCAL"] == local_only
-    assert by_ref["REF1"] == incoming[0]
+    assert by_ref["REF1"] == corrected
+    assert by_ref["REF2"] == incoming[1]
+    assert any("Kept your 1 saved UBS exercise order" in n for n in _notices(session))
 
 
 def test_only_the_selected_owners_orders_are_imported(store, monkeypatch):
     data = _through_the_wire(_bundle(_orders()))
-    _run_import(monkeypatch, data, selected=frozenset({"spouse"}))
+    session = _run_import(monkeypatch, data, selected=frozenset({"spouse"}))
     assert ubs.load_ubs_orders() == []
+    assert not any("not imported" in n for n in _notices(session))
 
 
-def test_mirrored_bundle_imports_orders_under_the_swapped_owner(store, monkeypatch):
+def test_mirrored_import_writes_no_orders_and_says_so(store, monkeypatch):
     mirrored = mirror_bundle(_through_the_wire(_bundle(_orders())))
     assert set(mirrored["records"]["ubs_orders"]) == {"spouse"}
-    _run_import(monkeypatch, copy.deepcopy(mirrored), selected=frozenset({"you"}))
+    session = _run_import(
+        monkeypatch, mirrored, selected=frozenset({"spouse"}), source="spouse", flipped=True
+    )
     assert ubs.load_ubs_orders() == []
-    _run_import(monkeypatch, mirrored, selected=frozenset({"spouse"}))
-    assert ubs.load_ubs_orders() == _orders()
+    assert sum("not for the other person" in n for n in _notices(session)) == 1
 
 
-def test_demo_mode_writes_nothing(store, monkeypatch):
+def test_spouse_import_writes_no_orders_and_says_so(store, monkeypatch):
+    data = _through_the_wire(_bundle(_orders(), exporter="you"))
+    session = _run_import(
+        monkeypatch, data, selected=frozenset({"you"}), operator="spouse", source="spouse"
+    )
+    assert ubs.load_ubs_orders() == []
+    assert sum("not for the other person" in n for n in _notices(session)) == 1
+
+
+def test_demo_mode_writes_nothing_and_says_the_correction_is_not_applied(store, monkeypatch):
     writes: list[Any] = []
     monkeypatch.setattr(ubs, "save_ubs_orders", lambda orders: writes.append(orders))
     demo_mod.enter_demo_mode()
     try:
-        _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
+        session = _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
     finally:
         demo_mod.leave_demo_mode()
     assert writes == []
     assert get_store().backend.get(UBS_ACTIVITY, SINGLE_KEY) is None
+    assert any("not applied in demo" in n for n in _notices(session))
+
+
+def _boom(*_a: object, **_k: object) -> list:
+    raise ubs.UbsActivityStoreError("store is down")
 
 
 @pytest.mark.parametrize("failing", ["save_ubs_orders", "load_ubs_orders"])
-def test_a_raising_store_warns_but_does_not_abort(store, monkeypatch, failing):
-    def _boom(*_a: object, **_k: object) -> list:
-        raise RuntimeError("store is down")
-
+def test_an_order_store_failure_aborts_the_whole_import(store, monkeypatch, failing):
     monkeypatch.setattr(ubs, failing, _boom)
-    session = _run_import(monkeypatch, _through_the_wire(_bundle(_orders())))
-    assert session["your_age"] == 61
-    assert session["ytd_snapshot"] is not None
-    assert any("UBS" in n and "store is down" in n for n in _notices(session))
+    errors: list[str] = []
+    session = _run_import(monkeypatch, _through_the_wire(_bundle(_orders())), errors=errors)
+    assert len(errors) == 1
+    assert "UBS exercise orders" in errors[0]
+    assert "store is down" not in errors[0]
+    assert "your_age" not in session
+    assert not session.get(db.IMPORT_APPLIED_KEY)
+    assert db.load_snapshot() is None
+    assert db.load_ytd_snapshot() is None
+    monkeypatch.undo()
+    assert ubs.load_ubs_orders() == []
 
 
 def test_malformed_orders_are_skipped_with_a_warning(store):
@@ -184,3 +214,13 @@ def test_malformed_orders_are_skipped_with_a_warning(store):
     parsed = parse_v5(data)
     assert parsed.records.ubs_orders == {"you": tuple(_orders())}
     assert sum("ubs_orders" in w for w in parsed.warnings) == 2
+
+
+def test_an_order_with_a_wrong_typed_field_is_dropped_and_reported(store):
+    data = _through_the_wire(_bundle(_orders()))
+    data["records"]["ubs_orders"]["you"][0]["lots"][0]["total_fees"] = "forty"
+    parsed = parse_v5(data)
+    assert parsed.records.ubs_orders == {"you": (_orders()[1],)}
+    assert any("malformed order" in w for w in parsed.warnings)
+    plan = plan_import(parsed, db._local_state(), v4_target="spouse", operator="you")
+    assert any("malformed order" in w for w in plan.warnings)

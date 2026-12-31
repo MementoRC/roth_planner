@@ -968,26 +968,78 @@ def _stamp_bundle_scalars_in_baseline(scalar_updates: dict) -> None:
         return
 
 
-def _land_ubs_orders(incoming: Sequence[Any]) -> list[str]:
-    """Merge the file's UBS exercise orders into the order store; the notes to show.
+class _UbsOrdersError(Exception):
+    """The UBS exercise orders could not be read or written: the import is aborted."""
 
-    Local orders are never dropped (dedupe by reference number, as a CSV
-    upload does). Never fatal: a store failure becomes a visible warning and
-    the rest of the import carries on, with the STCG left uncorrected. Demo
-    mode writes nothing.
+
+def _foreign_order_count(ready: _ReadyImport, *, own_import: bool) -> int:
+    """Orders in the file that the order store cannot hold for this planner.
+
+    The store has no owner field, so only the operator's own orders of a
+    non-mirrored own import are taken; every other slot's are counted here.
     """
-    if not incoming or is_demo_mode():
-        return []
+    by_slot = getattr(getattr(ready.bundle, "records", None), "ubs_orders", None) or {}
+    return sum(
+        len(orders)
+        for slot, orders in by_slot.items()
+        if slot in ready.selected and not (own_import and slot == ready.operator)
+    )
+
+
+def _plan_ubs_orders(
+    incoming: Sequence[Any], ready: _ReadyImport
+) -> tuple[list[Any] | None, list[str]]:
+    """The order list to save (``None``: nothing to write) and the notes to show.
+
+    Runs BEFORE the import transaction, so a failure here aborts the import
+    with nothing applied. Only the operator's own orders of a non-mirrored own
+    import land; a local order with the same reference number is kept over the
+    incoming one. Demo mode writes nothing.
+    """
+    own_import = ready.version == "v5" and ready.source == "own" and not ready.flipped
+    notes: list[str] = []
+    if _foreign_order_count(ready, own_import=own_import):
+        notes.append(
+            "UBS exercise orders in the file were not imported: they are only imported "
+            "for you, from your own export, not for the other person."
+        )
+    if not incoming or not own_import:
+        return None, notes
+    if is_demo_mode():
+        notes.append(
+            "UBS exercise orders were not imported in demo mode; the UBS basis "
+            "correction is not applied in demo."
+        )
+        return None, notes
     import engine.ubs_activity_store as ubs_store
 
     try:
-        ubs_store.save_ubs_orders(ubs_store.merge_ubs_orders(ubs_store.load_ubs_orders(), incoming))
-    except Exception as exc:  # noqa: BLE001 - reported to the user, never silent
-        return [
-            f"UBS exercise orders in the file could not be saved, so the UBS STCG "
-            f"correction may be missing: {exc}"
-        ]
-    return []
+        existing = ubs_store.load_ubs_orders()
+    except (ubs_store.UbsActivityStoreError, StoreUnavailableError) as exc:
+        raise _UbsOrdersError("the saved UBS exercise orders could not be read") from exc
+    held = {o.reference_number for o in existing}
+    fresh = [o for o in incoming if o.reference_number not in held]
+    if skipped := len(incoming) - len(fresh):
+        notes.append(
+            f"Kept your {skipped} saved UBS exercise order(s) over the file's copy "
+            "with the same reference number."
+        )
+    return (existing + fresh if fresh else None), notes
+
+
+def _write_ubs_orders(merged: list[Any] | None) -> None:
+    """Save the planned order list INSIDE the import transaction.
+
+    A failure is never swallowed: it propagates, rolling the whole import back.
+    """
+    if merged is None:
+        return
+    import engine.ubs_activity_store as ubs_store
+
+    try:
+        ubs_store.save_ubs_orders(merged)
+    except Exception as exc:  # noqa: BLE001 - re-raised as the import-aborting error
+        raise _UbsOrdersError("the UBS exercise orders could not be saved") from exc
 
 
 def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
@@ -1013,6 +1065,8 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             operator=ready.operator,
             apply_v4_bundle=apply_bundle,
         )
+        # Everything that can fail on a read is checked before the transaction.
+        orders_to_save, order_notes = _plan_ubs_orders(getattr(result, "ubs_orders", ()), ready)
         with store_transaction(st.session_state, BUNDLE_SCALARS_KEY, "ytd_snapshot"):
             commit_import(
                 result,
@@ -1031,7 +1085,7 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             # import just replaced; leaving it would offer a superseded figure.
             discard_pdf_balance_candidates(slots_with_replaced_accounts(ready.plan, ready.selected))
             # Before the re-derive: the UBS STCG correction reads these orders.
-            order_notes = _land_ubs_orders(getattr(result, "ubs_orders", ()))
+            _write_ubs_orders(orders_to_save)
             kept_warnings = _settle_ytd(result, ready)
     except EmptySnapshotWriteRefusedError:
         st.error(
@@ -1046,6 +1100,9 @@ def _apply_ready_import(ready: _ReadyImport, name: str) -> None:
             "Import refused: the saved portfolio could not be read, so it was "
             "left untouched and nothing was imported."
         )
+        return
+    except _UbsOrdersError as exc:
+        st.error(f"Import aborted: {exc}. Nothing was imported or changed.")
         return
 
     st.session_state[IMPORT_APPLIED_KEY] = True
@@ -1329,8 +1386,9 @@ def _correct_ubs_basis(
 
     try:
         orders = load_ubs_orders()
-    except Exception as exc:  # noqa: BLE001 - any store failure must not abort the import
-        return totals, [f"UBS exercise data could not be loaded, STCG not corrected: {exc}"]
+    except Exception as exc:  # noqa: BLE001 - a READ failure must not abort the import
+        _LOG.warning("UBS exercise orders could not be loaded: %s", exc)
+        return totals, ["UBS exercise data could not be loaded, so the STCG is not corrected."]
     return correct_ubs_option_basis(  # type: ignore[arg-type]
         totals, ledger, orders, tax_year=tax_year, owner=operator_slot()
     )
@@ -1346,8 +1404,9 @@ def _held_ubs_orders() -> list[Any]:
 
     try:
         return load_ubs_orders()
-    except UbsActivityStoreError as exc:
-        st.warning(f"UBS exercise orders are not in this export (could not be read): {exc}")
+    except (UbsActivityStoreError, StoreUnavailableError) as exc:
+        _LOG.warning("UBS exercise orders left out of the export: %s", exc)
+        st.warning("UBS exercise orders are not in this export (they could not be read).")
         return []
 
 

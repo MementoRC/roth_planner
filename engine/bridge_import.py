@@ -930,9 +930,9 @@ def _apply_v5(
         magi_candidates=magi,
         joint_conflicts=conflicts,
         notices=(*notices, *override_notices, *_double_count_notices(ledger)),
-        # Ledger-style ownership: an order belongs to the slot it was exported under.
-        ubs_orders=tuple(
-            o for s in sorted(record_slots) for o in bundle.records.ubs_orders.get(s, ())
+        # The order store has no owner field: only the operator's own slot lands.
+        ubs_orders=(
+            tuple(bundle.records.ubs_orders.get(operator, ())) if operator in record_slots else ()
         ),
     )
 

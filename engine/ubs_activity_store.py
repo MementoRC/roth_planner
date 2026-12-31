@@ -132,6 +132,52 @@ def order_from_dict(data: dict[str, Any]) -> UbsActivityOrder:
     )
 
 
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def validate_order(order: UbsActivityOrder) -> None:
+    """Raise ``ValueError`` unless every field of *order* has the type the
+    STCG correction does arithmetic on (``order_from_dict`` copies values as-is,
+    so a string amount would otherwise surface later as a ``TypeError``)."""
+    texts: list[Any] = [
+        order.reference_number,
+        order.source,
+        order.order_type,
+        order.transaction_type,
+        order.entered_through,
+        order.proceeds_method,
+    ]
+    numbers = [order.quantity, order.execution_price, order.total_shares_delivered]
+    if order.limit_price is not None:
+        numbers.append(order.limit_price)
+    dates = [order.entry_date, order.execution_date]
+    if order.funds_available_date is not None:
+        dates.append(order.funds_available_date)
+    for lot in order.lots:
+        texts.append(lot.grant_number)
+        numbers += [
+            lot.grant_price,
+            lot.grant_quantity,
+            lot.execution_quantity,
+            lot.open_quantity,
+            lot.cancel_quantity,
+            lot.total_fees,
+            lot.total_taxes,
+            lot.gross_proceeds,
+            lot.net_proceeds,
+        ]
+        dates.append(lot.grant_date)
+        if lot.funds_available_date is not None:
+            dates.append(lot.funds_available_date)
+    if not (
+        all(isinstance(t, str) for t in texts)
+        and all(_is_number(n) for n in numbers)
+        and all(isinstance(d, date) for d in dates)
+    ):
+        raise ValueError("UBS order has a field of the wrong type")
+
+
 def save_ubs_orders(orders: Sequence[UbsActivityOrder]) -> None:
     """Persist *orders*, replacing whatever was saved.
 

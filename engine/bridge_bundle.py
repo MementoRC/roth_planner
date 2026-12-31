@@ -22,7 +22,7 @@ from engine.portfolio_sync.classify import _resolve_override
 from engine.portfolio_sync.shapes import AccountSummary, EquityGrant, account_summary_from_dict
 from engine.portfolio_sync.ytd import ytd_from_dict, ytd_to_dict
 from engine.ubs_activity_csv import UbsActivityOrder
-from engine.ubs_activity_store import order_from_dict, order_to_dict
+from engine.ubs_activity_store import order_from_dict, order_to_dict, validate_order
 from models.legacy_keys import migrate_legacy_keys
 from models.ytd_income import (
     PERSON_YTD_FIELDS,
@@ -886,7 +886,9 @@ def _parse_ubs_orders(raw: Any, warnings: list[str]) -> dict[str, tuple[UbsActiv
         parsed: list[UbsActivityOrder] = []
         for entry in entries:
             try:
-                parsed.append(order_from_dict(entry))
+                order = order_from_dict(entry)
+                validate_order(order)
+                parsed.append(order)
             except (KeyError, TypeError, ValueError, AttributeError):
                 warnings.append(f"records.ubs_orders.{owner}: skipped a malformed order")
         if parsed:
