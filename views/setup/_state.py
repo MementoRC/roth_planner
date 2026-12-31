@@ -377,6 +377,10 @@ def _clear_session_for_reseed() -> None:
         "_auto_opt_sig",
         "_auto_opt_flash",
         "_auto_opt_scenarios",
+        # Session-only optimizer inputs (widgets re-seed from these each render).
+        "_auto_opt_discount_pct",
+        "_auto_opt_heir_low_pct",
+        "_auto_opt_heir_high_pct",
         "conv_grid_editor",
         "oe_grid_editor",
         "_oe_shares_state",

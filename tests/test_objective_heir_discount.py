@@ -177,6 +177,37 @@ def test_invalidate_comparison_drops_only_the_comparison_key() -> None:
         st.session_state.pop(RESULT_KEY, None)
 
 
+@pytest.mark.parametrize(
+    ("rate", "label"),
+    [
+        (0.24, "24%"),
+        (0.0, "0%"),
+        (0.245, "24.5%"),
+        (0.2449, "24.5%"),
+        (0.2399, "24%"),
+        (0.5, "50%"),
+    ],
+)
+def test_rate_label_one_decimal_trailing_zero_dropped(rate: float, label: str) -> None:
+    from views.optimizer_panel import rate_label
+
+    assert rate_label(rate) == label
+
+
+def test_rate_label_keeps_distinct_half_point_rates_distinct() -> None:
+    from views.optimizer_panel import rate_label
+
+    assert rate_label(0.24) != rate_label(0.245)
+
+
+def test_room_apply_split_invalidates_the_comparison() -> None:
+    import inspect
+
+    from views import room_this_year
+
+    assert "optimizer_panel.invalidate_comparison()" in inspect.getsource(room_this_year)
+
+
 def test_regret_caption_names_the_smaller_regret_plan() -> None:
     caption = regret_caption({"low": 500.0, "high": 900.0}, "low")
     assert caption.startswith("The low plan has the smaller worst-case regret")

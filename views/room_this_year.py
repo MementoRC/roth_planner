@@ -301,6 +301,7 @@ def _apply_split(hh: Household, result: RoomResult) -> None:
     # The plan changed under both cached optimizer results.
     for key in (optimizer_panel.RESULT_KEY, optimizer_panel.SIG_KEY, RESULT_KEY, SIG_KEY):
         st.session_state.pop(key, None)
+    optimizer_panel.invalidate_comparison()
     st.session_state[FLASH_KEY] = (
         "Split applied: this year's conversions to the Conversion Plan (session only) "
         "and exercises to the saved schedule."

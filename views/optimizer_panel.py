@@ -292,14 +292,20 @@ def invalidate_comparison() -> None:
     st.session_state.pop(SCENARIO_KEY, None)
 
 
+def rate_label(rate: float) -> str:
+    """A fraction as a percent with one decimal, trailing ".0" dropped."""
+    text = f"{rate * 100:.1f}"
+    return f"{text.removesuffix('.0')}%"
+
+
 def _render_scenarios(comparison: ScenarioComparison) -> None:
     st.markdown("#### Heir-rate scenarios")
     names = list(comparison.rates)
     rows = [
         {
-            "Plan (best under)": f"{plan} ({comparison.rates[plan] * 100:.0f}%)",
+            "Plan (best under)": f"{plan} ({rate_label(comparison.rates[plan])})",
             **{
-                f"Scored at {scen} ({comparison.rates[scen] * 100:.0f}%)": fmt_dollars(
+                f"Scored at {scen} ({rate_label(comparison.rates[scen])})": fmt_dollars(
                     comparison.scores[plan][scen]
                 )
                 for scen in names
