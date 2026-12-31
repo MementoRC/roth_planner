@@ -25,6 +25,7 @@ from engine.sweet_spot_compute import (
     sweet_spot_conversion_window,
     sweet_spot_ltcg_eligible,
     zero_conversion_gain_fractions,
+    zero_conversion_roth_ledgers,
     zero_conversion_sale_gains,
     zero_conversion_years,
 )
@@ -190,6 +191,9 @@ def render(hh: Household) -> None:
     convs = list(range(0, max_conv + STEP, STEP))
     # Issue #10: in a forced-draw year each conversion's own tax forces an extra
     # IRA draw; the sweep counts it so the curve's steps sit at the cards' fills.
+    # Issue #118: the Roth ledgers the waterfall sees, so a draw of a young
+    # conversion carries the 5-year additional tax as run_scenario prices it.
+    _roth_ledgers = zero_conversion_roth_ledgers(hh, _zero_years, selected_year)
     results = sweep_all_in(
         hh,
         base,
@@ -198,6 +202,7 @@ def render(hh: Household) -> None:
         ltcg_eligible=_ltcg_eligible,
         zero_year=_zero_years[selected_year],
         fills=_fills,
+        roth_ledgers=_roth_ledgers,
     )
 
     # --- Marginal cost chart ---
@@ -334,6 +339,7 @@ def render(hh: Household) -> None:
         net_inv_income=net_inv_income,
         ltcg_eligible=_ltcg_eligible,
         zero_year=_zero_year,
+        roth_ledgers=_roth_ledgers,
     ):
         if 0 < boundary_conv < max_conv:
             bracket_boundaries.append((boundary_conv, rate))
@@ -368,6 +374,7 @@ def render(hh: Household) -> None:
             ltcg_eligible=_ltcg_eligible,
             zero_year=_zero_year,
             fills=_fills,
+            roth_ledgers=_roth_ledgers,
         )
         if 0 < irmaa_conv < max_conv:
             fig_m.add_vline(
@@ -402,6 +409,7 @@ def render(hh: Household) -> None:
         ltcg_eligible=_ltcg_eligible,
         zero_year=_zero_year,
         fills=_fills,
+        roth_ledgers=_roth_ledgers,
     )
     if 0 < niit_conv < max_conv and net_inv_income > 0:
         fig_m.add_vline(
@@ -452,6 +460,7 @@ def render(hh: Household) -> None:
         _ltcg_eligible,
         zero_year=_zero_year,
         fills=_fills,
+        roth_ledgers=_roth_ledgers,
     )
     r12_result, r22_result, irmaa_result = sweep_all_in(
         hh,
@@ -461,6 +470,7 @@ def render(hh: Household) -> None:
         ltcg_eligible=_ltcg_eligible,
         zero_year=_zero_year,
         fills=_fills,
+        roth_ledgers=_roth_ledgers,
     )
 
     z1, z2, z3 = st.columns(3)

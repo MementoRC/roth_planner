@@ -17,6 +17,7 @@ from engine.ira import (
     inherited_ira_years_remaining,
 )
 from engine.irmaa import irmaa_tier1_threshold
+from engine.roth_five_year import RothConversionLedger
 from engine.scenario import ProjectionState, project_year_with_draw, waterfall_accounts
 from engine.scenario_compute import compute_brokerage_dividends, social_security_benefits
 from engine.scenario_types import ConversionPlan, YearResult
@@ -265,7 +266,9 @@ def _no_marginal_tax(_extra_ordinary: float) -> float:
 
 
 def _solve_year(
-    probe: YearProbe, brokerage_basis: float
+    probe: YearProbe,
+    brokerage_basis: float,
+    roth_ledgers: tuple[RothConversionLedger, RothConversionLedger] | None = None,
 ) -> tuple[float, YearResult, ProjectionState]:
     """Solve one year's conversion jointly with the waterfall draw it provokes.
 
@@ -304,7 +307,7 @@ def _solve_year(
     need = yr.income_needed
     if need <= 0.0:
         return conv, yr, state
-    accounts = waterfall_accounts(yr, brokerage_basis)
+    accounts = waterfall_accounts(yr, brokerage_basis, *(roth_ledgers or (None, None)))
     tried: list[tuple[float, float, YearResult, ProjectionState]] = []
     prev: tuple[float, float] | None = None
     for _ in range(_NEED_SOLVE_MAX_PASSES):
@@ -665,7 +668,9 @@ def _auto_fill_core(
             probe_state.advance(outcome)
             return total, outcome.yr, probe_state
 
-        room, year_result, proj = _solve_year(_probe, proj.brokerage_basis)
+        room, year_result, proj = _solve_year(
+            _probe, proj.brokerage_basis, (proj.your_roth_ledger, proj.spouse_roth_ledger)
+        )
         your_cell, spouse_cell = _allocate_room(hh, room, ya, sa, your_ira, spouse_ira)
         _write_cells(plan, year, your_cell, spouse_cell, ytd_year)
         # yc / sc are the still-to-come amounts (net of YTD) for the roll-forward.

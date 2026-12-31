@@ -24,6 +24,7 @@ from engine.irmaa import (
     irmaa_payment_year,
 )
 from engine.niit import niit
+from engine.roth_five_year import RothConversionLedger
 from engine.scenario import run_scenario
 from engine.scenario_autofill import _allocate_room, _write_cells, base_year_bracket_fills
 from engine.scenario_compute import QCD_MIN_AGE
@@ -914,6 +915,7 @@ def _own_history_fills(
             ltcg_eligible=ltcg,
             zero_year=zero_year,
             fills=gated,
+            roth_ledgers=zero_conversion_roth_ledgers(hh, zero_years, year),
         )
 
     return _fill(1, blind_12), _fill(2, blind_22)
@@ -1436,6 +1438,26 @@ def zero_conversion_years(
     return {yr.year: yr for yr in result.years}
 
 
+def zero_conversion_roth_ledgers(
+    hh: Household, zero_years: Mapping[int, YearResult], year: int
+) -> tuple[RothConversionLedger, RothConversionLedger]:
+    """Issue #118: each owner's Roth principal ledger at the START of ``year`` on
+    the zero-conversion projection ``zero_years`` -- the ledgers run_scenario
+    hands the waterfall (``ProjectionState.advance``: a year's draws consume the
+    ledger before that year's conversion joins it)."""
+    yours = RothConversionLedger(hh.your_roth, hh.your_first_roth_year)
+    spouse = RothConversionLedger(hh.spouse_roth, hh.spouse_first_roth_year)
+    for y in sorted(zero_years):
+        if y >= year:
+            break
+        yr = zero_years[y]
+        yours.record_draw(yr.forced_your_roth_draw)
+        spouse.record_draw(yr.forced_spouse_roth_draw)
+        yours.record_conversion(y, yr.your_conversion)
+        spouse.record_conversion(y, yr.spouse_conversion)
+    return yours, spouse
+
+
 def zero_conversion_ira_draws(
     hh: Household,
     *,
@@ -1631,6 +1653,7 @@ def compute_multi_year_summary(
                 else None
             )
         else:
+            _ledgers = zero_conversion_roth_ledgers(hh, zero_years or {}, yr)
             safe_conv = draw_aware_irmaa_safe_max(
                 hh,
                 b,
@@ -1639,6 +1662,7 @@ def compute_multi_year_summary(
                 _le,
                 zero_year=zero_year,
                 fills=fills,
+                roth_ledgers=_ledgers,
             )
             priced = sweep_all_in(
                 hh,
@@ -1648,6 +1672,7 @@ def compute_multi_year_summary(
                 ltcg_eligible=_le,
                 zero_year=zero_year,
                 fills=fills,
+                roth_ledgers=_ledgers,
             )
             r12_res = priced[0] if r12 > 0 else None
             r22_res = priced[1] if r22 > 0 else None

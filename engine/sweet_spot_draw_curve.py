@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
+from engine.roth_five_year import RothConversionLedger
 from engine.scenario import waterfall_accounts
 from engine.scenario_types import YearResult
 from engine.sweet_spot_compute import (
@@ -32,6 +33,8 @@ from engine.sweet_spot_compute import (
 )
 from engine.withdrawal_waterfall import Accounts, solve_waterfall
 from models.household import Household
+
+RothLedgers = tuple[RothConversionLedger, RothConversionLedger]
 
 _MAX_PASSES = 10
 _TOLERANCE = 0.5
@@ -106,6 +109,7 @@ def sweep_all_in(
     ltcg_eligible: float,
     zero_year: YearResult,
     fills: Mapping[int, tuple[float, float]],
+    roth_ledgers: RothLedgers | None = None,
 ) -> list[ConversionResult]:
     """All-in cost at each conversion in ``convs``, counting the extra IRA draw
     and brokerage sale each conversion's tax forces.
@@ -125,7 +129,7 @@ def sweep_all_in(
     def _price(amount: float) -> ConversionResult:
         return all_in_at_conversion(hh, base, amount, net_inv_income, ltcg_eligible=ltcg_eligible)
 
-    solve = _draw_solver(hh, base, net_inv_income, ltcg_eligible, zero_year, fills)
+    solve = _draw_solver(hh, base, net_inv_income, ltcg_eligible, zero_year, fills, roth_ledgers)
     if solve is None:
         return [_price(c) for c in convs]
 
@@ -152,17 +156,22 @@ def _draw_solver(
     ltcg_eligible: float,
     zero_year: YearResult,
     fills: Mapping[int, tuple[float, float]],
+    roth_ledgers: RothLedgers | None = None,
 ) -> _DrawSolver | None:
     """``solve(conv, extra_guess) -> (priced at conv + draw, extra legs)``, or
     None when the year has no forced draw, no gain-realizing sale and the Fill
-    provokes no draw."""
+    provokes no draw.
+
+    Issue #118: ``roth_ledgers`` (your, spouse) are the owners' Roth principal
+    at the start of the year, as run_scenario hands the waterfall, so a draw of
+    a conversion under five years old carries the 10% additional tax."""
     zero_draw = zero_year.forced_your_ira_draw + zero_year.forced_spouse_ira_draw
     sells_at_gain = zero_year.forced_brokerage_draw > 0.0 and base.sale_gain_fraction > 0.0
     if zero_draw <= 0.0 and not sells_at_gain and base.year not in fills:
         return None
 
     basis = zero_year.brokerage_balance * (1.0 - base.sale_gain_fraction)
-    accounts = waterfall_accounts(zero_year, basis)
+    accounts = waterfall_accounts(zero_year, basis, *(roth_ledgers or (None, None)))
     # The unclamped need (income_needed floors at 0 and splits slack into
     # excess_rmd), net of the penalty the solver grosses up for itself.
     need0 = (
@@ -220,6 +229,7 @@ def draw_aware_bracket_vlines(
     net_inv_income: float,
     ltcg_eligible: float,
     zero_year: YearResult,
+    roth_ledgers: RothLedgers | None = None,
 ) -> list[tuple[float, float]]:
     """Issue #21: :func:`bracket_vline_positions` with every bracket above the
     card brackets (12% / 22%, already the cards' draw-aware fills) moved to
@@ -239,6 +249,7 @@ def draw_aware_bracket_vlines(
                 ltcg_eligible=ltcg_eligible,
                 zero_year=zero_year,
                 fills=fills,
+                roth_ledgers=roth_ledgers,
             )
         positions.append((conv, rate))
     return positions
@@ -253,6 +264,7 @@ def draw_aware_irmaa_safe_max(
     *,
     zero_year: YearResult,
     fills: Mapping[int, tuple[float, float]],
+    roth_ledgers: RothLedgers | None = None,
 ) -> float:
     """audit-1018 F-05: :func:`irmaa_safe_max` with the extra IRA draw the
     conversion's own tax forces -- the largest STEP-aligned C whose draw-aware
@@ -261,7 +273,7 @@ def draw_aware_irmaa_safe_max(
     the answer when the year has no forced draw.
     """
     blind = irmaa_safe_max(hh, base, irmaa_tier1_threshold, net_inv_income, ltcg_eligible)
-    solve = _draw_solver(hh, base, net_inv_income, ltcg_eligible, zero_year, fills)
+    solve = _draw_solver(hh, base, net_inv_income, ltcg_eligible, zero_year, fills, roth_ledgers)
     if solve is None or blind <= 0.0:
         return blind
     lo, hi = 0, int(blind // STEP)
@@ -287,6 +299,7 @@ def draw_aware_boundary(
     ltcg_eligible: float,
     zero_year: YearResult,
     fills: Mapping[int, tuple[float, float]],
+    roth_ledgers: RothLedgers | None = None,
 ) -> float:
     """Issue #21: the conversion at which the draw-aware curve's ``measure``
     (taxable income, MAGI, ...) reaches ``target``.
@@ -296,7 +309,7 @@ def draw_aware_boundary(
     ``blind_boundary`` (which is therefore an upper bound and the answer when the
     year has no draw). Bisects on C with the curve's own pricing.
     """
-    solve = _draw_solver(hh, base, net_inv_income, ltcg_eligible, zero_year, fills)
+    solve = _draw_solver(hh, base, net_inv_income, ltcg_eligible, zero_year, fills, roth_ledgers)
     if solve is None or blind_boundary <= 0.0:
         return blind_boundary
     lo, hi = 0.0, blind_boundary
