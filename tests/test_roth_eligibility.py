@@ -102,6 +102,7 @@ class TestRothTablesIndexing:
 
         low, high = roth_phaseout_for_year(2031, "MFJ", cpi=0.025)
         # threshold rounds to the nearest $1,000; the statutory $10k width is fixed
-        assert low == pytest.approx(274_000)  # 242_000 * 1.025**5 = 273_800.8
+        # From the published 2027 band (Notice 2026-66): 250_000 * 1.025**4 = 275_953.2
+        assert low == pytest.approx(276_000)
         assert high - low == pytest.approx(10_000)
         assert low > 242_000  # not frozen at the 2026 band

@@ -23,6 +23,7 @@ from engine.store.backend import DictBackend
 from engine.store.backup import backup_files
 from engine.store.core import Store
 from engine.upload_merge import SCALAR_KEYS, build_user_defaults_session_updates
+from models.household import PART_TIME_WAGE_KEYS
 
 # This browser session's in-memory store while demo mode is on (audit-1101 F-12).
 DEMO_STORE_KEY = "_demo_session_store"
@@ -334,6 +335,9 @@ def _clear_session_for_reseed() -> None:
         "_hh_spouse_first_roth_year_input",
         "_hh_your_first_roth_year_synced",
         "_hh_spouse_first_roth_year_synced",
+        *PART_TIME_WAGE_KEYS,
+        *(f"_hh_{k}_input" for k in PART_TIME_WAGE_KEYS),
+        *(f"_hh_{k}_synced" for k in PART_TIME_WAGE_KEYS),
         "growth_rate",
         "stock_price_growth_rate",
         # C35 (audit-0721 W5): workplace-plan/beneficiary keys were missing,

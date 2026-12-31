@@ -177,6 +177,14 @@ _F18_RMD_CHOSEN = ["your_rmd_age_chosen", "spouse_rmd_age_chosen"]
 # T1 2c: per-person first-Roth-year (starts the 5-year clock); None == unknown.
 _FIRST_ROTH_YEAR = ["your_first_roth_year", "spouse_first_roth_year"]
 
+# Projected part-time W-2 wages per person (amount + end age); 0 == none.
+_PART_TIME_WAGES = [
+    "your_part_time_wages",
+    "your_part_time_wages_end_age",
+    "spouse_part_time_wages",
+    "spouse_part_time_wages_end_age",
+]
+
 _PRE_REFACTOR_JOINT_FIELDS = frozenset(
     {
         "filing_status",
@@ -238,23 +246,30 @@ class TestPreRefactorLiteralPins:
     re-scoped, or re-valued registry entry must fail these."""
 
     def test_scalar_keys_matches_pre_refactor_literal_order(self) -> None:
-        added = [*_POST_498_ADDITIONS, *_F18_RMD_CHOSEN, *_FIRST_ROTH_YEAR]
+        added = [*_POST_498_ADDITIONS, *_F18_RMD_CHOSEN, *_FIRST_ROTH_YEAR, *_PART_TIME_WAGES]
         assert [k for k in SCALAR_KEYS if k not in added] == _PRE_REFACTOR_SCALAR_KEYS
         assert set(SCALAR_KEYS) == set(_PRE_REFACTOR_SCALAR_KEYS) | set(added)
 
     def test_joint_fields_matches_pre_refactor_literal(self) -> None:
         assert _PRE_REFACTOR_JOINT_FIELDS | frozenset(_POST_498_ADDITIONS) == JOINT_FIELDS
 
-    def test_registry_has_exactly_40_session_keys(self) -> None:
-        # 32 pre-#498 session keys plus the post-#498 additions, the F-18 markers
-        # and the T1 2c first-Roth-year pair.
+    def test_registry_has_exactly_44_session_keys(self) -> None:
+        # 32 pre-#498 session keys plus the post-#498 additions, the F-18 markers,
+        # the T1 2c first-Roth-year pair and the four part-time-wage fields.
         assert {spec.session_key for spec in SCALAR_REGISTRY} == (
             set(_PRE_REFACTOR_SCALAR_DEFAULTS)
             | _POST_498_SESSION_KEYS
             | set(_F18_RMD_CHOSEN)
             | set(_FIRST_ROTH_YEAR)
+            | set(_PART_TIME_WAGES)
         )
-        assert len(SCALAR_REGISTRY) == 40
+        assert len(SCALAR_REGISTRY) == 44
+
+    def test_part_time_wage_defaults_are_zero_and_per_person(self) -> None:
+        for key in _PART_TIME_WAGES:
+            assert scalar_default(key) == 0
+            assert key in SCALAR_KEYS
+            assert key not in JOINT_FIELDS
 
     def test_prior_year_lt_loss_carryover_is_a_joint_zero_scalar(self) -> None:
         key = "prior_year_lt_loss_carryover"

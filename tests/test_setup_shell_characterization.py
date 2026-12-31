@@ -67,6 +67,11 @@ EXPECTED_WIDGET_KEYS = frozenset(
         # T1 2c: optional first-Roth-year inputs (views/setup/_partials/_household.py)
         "_hh_your_first_roth_year_input",
         "_hh_spouse_first_roth_year_input",
+        # Projected part-time wages per person (views/setup/_partials/_household.py)
+        "_hh_your_part_time_wages_input",
+        "_hh_your_part_time_wages_end_age_input",
+        "_hh_spouse_part_time_wages_input",
+        "_hh_spouse_part_time_wages_end_age_input",
         "_survivor_enabled",
         "_sync_ssa_you_btn",
         "_sync_ssa_spouse_btn",

@@ -362,6 +362,7 @@ from models.household import (  # noqa: E402
     Household,
     InheritedIRA,
     SurvivorScenario,
+    part_time_wage_kwargs,
     rmd_age_kwargs,
 )
 from views.option_exercise._partials._helpers import configured_ticker  # noqa: E402
@@ -579,6 +580,7 @@ def get_household() -> Household:
         ),
         your_first_roth_year=st.session_state.get("your_first_roth_year"),
         spouse_first_roth_year=st.session_state.get("spouse_first_roth_year"),
+        **part_time_wage_kwargs(st.session_state),
         spouse_is_sole_beneficiary=st.session_state.get(
             "spouse_is_sole_beneficiary", scalar_default("spouse_is_sole_beneficiary")
         ),

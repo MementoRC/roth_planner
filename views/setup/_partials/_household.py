@@ -13,7 +13,7 @@ from typing import Any
 import streamlit as st
 
 from config.scalar_registry import scalar_default
-from models.household import Household, default_rmd_age
+from models.household import Household, default_rmd_age, non_negative_number
 
 from ._clamp import clamp as _clamp
 
@@ -137,6 +137,73 @@ def optional_year_input(
     return None if value is None else int(value)
 
 
+_WAGES_HELP = (
+    "Projected W-2 wages (e.g. a part-time job) per year, in today's dollars. They are "
+    "ordinary income in the projection (AGI/MAGI) and Roth contribution compensation. "
+    "This year, only the part above the wages already on the YTD snapshot is added."
+)
+_WAGES_END_AGE_HELP = "Wages are earned every year up to and including this age; 0 = none."
+WAGES_MAX = 10_000_000
+WAGES_END_AGE_MAX = 100
+
+
+def stable_int_input(
+    container,
+    label: str,
+    state: MutableMapping[str, Any],
+    attr: str,
+    *,
+    lo: int,
+    hi: int,
+    **kwargs: Any,
+) -> int:
+    """Whole-number ``number_input`` with a stable identity (see :func:`stable_age_input`).
+
+    A stored value that is not a finite number in ``[lo, hi]`` (import, hand edit)
+    is shown as its clamped/zeroed form, so Streamlit never raises on it.
+    """
+    stored = state.get(attr, 0)
+    current = _clamp(int(non_negative_number(stored)), lo, hi)
+    widget_key = f"_hh_{attr}_input"
+    marker = f"_hh_{attr}_synced"
+    if widget_key not in state or state.get(marker) != stored:
+        state[widget_key] = current
+    value = container.number_input(
+        label, min_value=lo, max_value=hi, format="%d", key=widget_key, **kwargs
+    )
+    state[marker] = value
+    return int(value)
+
+
+def part_time_wage_inputs(
+    container, state: MutableMapping[str, Any], prefix: str, who: str, **kwargs: Any
+) -> tuple[int, int]:
+    """``(amount, end_age)`` widgets for ``<prefix>_part_time_wages[_end_age]``."""
+    amount = stable_int_input(
+        container,
+        f"{who} part-time wages ($/yr)",
+        state,
+        f"{prefix}_part_time_wages",
+        lo=0,
+        hi=WAGES_MAX,
+        step=1_000,
+        help=_WAGES_HELP,
+        **kwargs,
+    )
+    end_age = stable_int_input(
+        container,
+        f"{who} part-time wages through age",
+        state,
+        f"{prefix}_part_time_wages_end_age",
+        lo=0,
+        hi=WAGES_END_AGE_MAX,
+        step=1,
+        help=_WAGES_END_AGE_HELP,
+        **kwargs,
+    )
+    return amount, end_age
+
+
 def render_household_partial(hh: Household, container, owner: str) -> bool | None:
     """Render one owner slice of the Household/filing-status widgets.
 
@@ -240,6 +307,10 @@ def render_household_partial(hh: Household, container, owner: str) -> bool | Non
             hi=hh.base_year,
             help=_FIRST_ROTH_YEAR_HELP,
         )
+        (
+            st.session_state.your_part_time_wages,
+            st.session_state.your_part_time_wages_end_age,
+        ) = part_time_wage_inputs(container, st.session_state, "your", "Your")
         st.session_state.your_fra_age = container.number_input(
             "Your FRA (Full Retirement Age)",
             min_value=65,
@@ -323,6 +394,9 @@ def render_household_partial(hh: Household, container, owner: str) -> bool | Non
             help=_FIRST_ROTH_YEAR_HELP,
             disabled=_is_single,
         )
+        _spouse_wages, _spouse_wages_end_age = part_time_wage_inputs(
+            container, _ss, "spouse", "Spouse", disabled=_is_single
+        )
         _spouse_is_sole_beneficiary = container.checkbox(
             "Spouse is sole IRA beneficiary and >10 yrs younger (use IRS Joint & "
             "Last Survivor Table for RMDs)",
@@ -363,6 +437,8 @@ def render_household_partial(hh: Household, container, owner: str) -> bool | Non
             rmd_choice_write_back(st.session_state, "spouse", _spouse_rmd_choice)
             st.session_state.spouse_defer_first_rmd = _spouse_defer_first_rmd
             st.session_state.spouse_first_roth_year = _spouse_first_roth_year
+            st.session_state.spouse_part_time_wages = _spouse_wages
+            st.session_state.spouse_part_time_wages_end_age = _spouse_wages_end_age
             st.session_state.spouse_is_sole_beneficiary = _spouse_is_sole_beneficiary
             st.session_state.spouse_fra_age = _spouse_fra_age
             st.session_state.spouse_aca = _spouse_aca

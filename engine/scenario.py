@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from engine.aca import aca_ceiling_magi, is_pre_medicare_age, present_household_ages
+from engine.earnings import projected_wages
 from engine.ira import inherited_ira_drain, inherited_ira_years_remaining
 from engine.irmaa import irmaa_for_year, irmaa_next_threshold, irmaa_part_b_for_year
 from engine.niit import niit
@@ -244,6 +245,15 @@ def _project_year(
         yr.ytd_dividends = ytd_year.dividends_ytd  # aggregate; backward compat
         yr.ytd_interest = ytd_year.interest_ytd
         yr.ytd_conversions_done = ytd_year.ira_conversions_ytd
+
+    # === Projected part-time wages (W-2, ordinary income) ===
+    # Base year: only the part above each person's YTD wages (engine/earnings.py),
+    # since wages_ytd is added to gross/MAGI/cash below. The deceased earns nothing.
+    _dead = surv.who_dies if survivor_active and surv is not None else None
+    yr.your_wages, yr.spouse_wages = projected_wages(
+        hh, year, ytd_year, (_dead != "you", _dead != "spouse")
+    )
+    _projected_wages = yr.your_wages + yr.spouse_wages
 
     # === Conversions ===
     # NOT MODELED: IRA non-deductible basis (Form 8606)
@@ -526,6 +536,8 @@ def _project_year(
     # is a no-op (max(opt, nqo_ytd) == opt).
     _nqo_ytd = ytd_year.nqo_exercise_ytd if ytd_year is not None else 0.0
     option_income_bounded = max(yr.option_income, _nqo_ytd)
+    # W-2 income the forecast adds this year: option exercises + projected wages.
+    w2_income = option_income_bounded + _projected_wages
     (
         yr.your_ss,
         yr.spouse_ss,
@@ -545,7 +557,7 @@ def _project_year(
         yr.spouse_taxable_rmd,
         yr.extra_withdrawal,
         yr.spouse_extra_withdrawal,
-        option_income_bounded,
+        w2_income,
         yr.your_inherited_distribution,
         yr.spouse_inherited_distribution,
         ord_div_this_year,
@@ -581,9 +593,9 @@ def _project_year(
     # draw would have carried it across a threshold. The Roth leg (tax-free), the brokerage
     # leg (its realized gain already reaches MAGI via realized_gains) and the §72(t) penalty
     # (a tax, not income) are all correctly excluded.
-    option_income_for_magi = option_income_bounded - _nqo_ytd
+    w2_income_for_magi = option_income_bounded - _nqo_ytd + _projected_wages
     yr.magi = compute_magi(
-        option_income_for_magi,
+        w2_income_for_magi,
         yr.your_conversion,
         yr.spouse_conversion,
         yr.taxable_rmd,
@@ -612,7 +624,7 @@ def _project_year(
     # audit-0805 N1: use the bounded option-income value (see above) so realized
     # YTD NQO exercises in excess of the schedule are not lost from gross income.
     yr.combined_gross = (
-        option_income_bounded
+        w2_income
         + yr.your_conversion
         + yr.spouse_conversion
         + yr.taxable_rmd
@@ -737,7 +749,7 @@ def _project_year(
         yr.spouse_taxable_rmd,
         yr.extra_withdrawal,
         yr.spouse_extra_withdrawal,
-        option_income_bounded,
+        w2_income,
         yr.your_inherited_distribution,
         yr.spouse_inherited_distribution,
         ord_div_this_year,
@@ -1132,8 +1144,8 @@ def _project_year(
         # Crediting the raw value while subtracting tax computed on the bounded one
         # charged the household tax on realized NQO income it was never credited as
         # cash. nqo_exercise_ytd is absent from the YTD add-back block below, so
-        # nothing else restored it.
-        + option_income_bounded
+        # nothing else restored it. Projected wages are spendable cash likewise.
+        + w2_income
         # Inherited-IRA distributions are spendable, taxable cash (already in
         # combined_gross/MAGI, so already in federal_tax_amt). Omitting them here
         # subtracted their tax with no offsetting inflow, overstating income_needed

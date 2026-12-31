@@ -71,30 +71,32 @@ class TestRound50RoundsDown:
 
 
 class TestIraProjections:
+    # 2027 is published (IRS Notice 2026-66), so indexing starts from 2027 in 2028.
     def test_contribution_limit_rounds_down_to_500(self):
         # 7_500 * 1.03 = 7_725 -> increase 225 -> floors to 0
-        assert re_view.contrib_limit_for_year(2027, cpi=0.03) == 7_500.0
+        assert re_view.contrib_limit_for_year(2028, cpi=0.03) == 7_500.0
         # 7_500 * 1.10 = 8_250 -> increase 750 -> 500
-        assert re_view.contrib_limit_for_year(2027, cpi=0.10) == 8_000.0
+        assert re_view.contrib_limit_for_year(2028, cpi=0.10) == 8_000.0
 
     def test_catchup_rounds_down_to_100(self):
         # 1_100 * 1.10 = 1_210 -> increase 110 -> 100
-        assert re_view.catchup_50_for_year(2027, cpi=0.10) == 1_200.0
+        assert re_view.catchup_50_for_year(2028, cpi=0.10) == 1_200.0
 
     def test_published_years_stay_exact(self):
         assert re_view.contrib_limit_for_year(2026) == 7_500
         assert re_view.catchup_50_for_year(2026) == 1_100
         assert re_view.roth_phaseout_for_year(2026, "MFJ") == (242_000.0, 252_000.0)
+        assert re_view.roth_phaseout_for_year(2027, "MFJ", cpi=0.10) == (250_000.0, 260_000.0)
 
     @pytest.mark.parametrize(
         ("status", "expected"),
         [
-            ("MFJ", (249_000.0, 259_000.0)),  # 242_000*1.03=249_260 -> 249_000, +10k
-            ("Single", (158_000.0, 173_000.0)),  # 153_000*1.03=157_590 -> 158_000, +15k
+            ("MFJ", (258_000.0, 268_000.0)),  # 250_000*1.03=257_500 -> 258_000, +10k
+            ("Single", (163_000.0, 178_000.0)),  # 158_000*1.03=162_740 -> 163_000, +15k
         ],
     )
     def test_roth_phaseout_fixed_width_rounded_threshold(self, status, expected):
-        assert re_view.roth_phaseout_for_year(2027, status, cpi=0.03) == expected
+        assert re_view.roth_phaseout_for_year(2028, status, cpi=0.03) == expected
 
     @pytest.mark.parametrize(
         ("key", "expected"),

@@ -31,6 +31,9 @@ class YearResult:
 
     # Income sources
     option_income: float = 0.0
+    # Projected part-time W-2 wages beyond the base year's YTD wages (engine/earnings.py).
+    your_wages: float = 0.0
+    spouse_wages: float = 0.0
     your_conversion: float = 0.0
     spouse_conversion: float = 0.0
     your_rmd: float = 0.0

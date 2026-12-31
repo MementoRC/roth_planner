@@ -9,83 +9,35 @@ eligibility uses that AGI less any Roth conversion income (IRC
 §408A(c)(3)(B)(i)); the Traditional IRA deduction test uses the full AGI.
 """
 
-import math
-
 import streamlit as st
 
-from engine.tax_indexing import DEFAULT_CPI, index_value_floor, index_value_nearest
+# The contribution rules live in the engine (shared with Income Control); the
+# private-looking aliases keep the names other modules and tests import.
+from engine.roth_contribution import (
+    CATCHUP_50_BY_YEAR,
+    CONTRIB_LIMIT_BY_YEAR,
+    ROTH_PHASEOUT_BY_YEAR,
+    catchup_50_for_year,
+    contrib_limit_for_year,
+    roth_phaseout_for_year,
+)
+from engine.roth_contribution import indexed_phaseout as _indexed_phaseout
+from engine.roth_contribution import phase_out as _phase_out
+from engine.roth_contribution import roth_allowed as _roth_allowed
+from engine.tax_indexing import DEFAULT_CPI
 from models.household import Household
 from views._format import fmt_dollars, fmt_pct
 from views._shared import render_canonical_field, render_completeness_badge
 from views._style import render_page_header
 
-# Per-year IRA contribution limits.
-# 2025 source: IRS Notice 2024-80.
-# 2026 source: IRS IR-2025-111 / Notice 2025-67 (Nov 13 2025).
-CONTRIB_LIMIT_BY_YEAR: dict[int, int] = {
-    2025: 7_000,
-    2026: 7_500,
-}
-CATCHUP_50_BY_YEAR: dict[int, int] = {
-    2025: 1_000,  # total 50+ = $8,000
-    2026: 1_100,  # total 50+ = $8,600
-}
-
-# Roth MAGI phase-out by tax year.
-ROTH_PHASEOUT_BY_YEAR: dict[int, dict[str, tuple[int, int]]] = {
-    2025: {
-        "MFJ": (236_000, 246_000),
-        "Single": (150_000, 165_000),
-    },
-    2026: {
-        "MFJ": (242_000, 252_000),
-        "Single": (153_000, 168_000),
-    },
-}
-
-
-def _indexed_phaseout(base: tuple[int, int], tax_year: int, cpi: float) -> tuple[float, float]:
-    """Index a phase-out range past 2026: the threshold is rounded to the nearest
-    $1,000 and the statutory width stays fixed (IRC §408A(c)(3)(A), §219(g)(3)(B));
-    only the starting threshold is inflation-adjusted, never the width."""
-    low, high = base
-    new_low = index_value_nearest(float(low), tax_year, cpi, 1_000.0)
-    return (new_low, new_low + (high - low))
-
-
-def contrib_limit_for_year(tax_year: int, cpi: float = DEFAULT_CPI) -> float:
-    """Roth/IRA elective contribution limit (IRC §219(b)(5)). Exact for published years;
-    past 2026 the CPI increase is rounded DOWN to a multiple of $500 (§219(b)(5)(C))."""
-    if tax_year in CONTRIB_LIMIT_BY_YEAR:
-        return CONTRIB_LIMIT_BY_YEAR[tax_year]
-    if tax_year > 2026:
-        return index_value_floor(CONTRIB_LIMIT_BY_YEAR[2026], tax_year, cpi, 500.0)
-    return CONTRIB_LIMIT_BY_YEAR[min(CONTRIB_LIMIT_BY_YEAR)]
-
-
-def catchup_50_for_year(tax_year: int, cpi: float = DEFAULT_CPI) -> float:
-    """Age-50 IRA catch-up (IRC §219(b)(5)(B)). Exact for published years; past 2026
-    the CPI increase is rounded DOWN to a multiple of $100 (§219(b)(5)(C)(ii))."""
-    if tax_year in CATCHUP_50_BY_YEAR:
-        return CATCHUP_50_BY_YEAR[tax_year]
-    if tax_year > 2026:
-        return index_value_floor(CATCHUP_50_BY_YEAR[2026], tax_year, cpi, 100.0)
-    return CATCHUP_50_BY_YEAR[min(CATCHUP_50_BY_YEAR)]
-
-
-def roth_phaseout_for_year(
-    tax_year: int, filing_status: str, cpi: float = DEFAULT_CPI
-) -> tuple[float, float]:
-    """Roth contribution MAGI phase-out range (IRC §408A(c)(3)). Exact for published years;
-    past 2026 the threshold is CPI-indexed and rounded to $1,000 with a fixed width
-    ($10,000 MFJ / $15,000 single)."""
-    if tax_year in ROTH_PHASEOUT_BY_YEAR:
-        low, high = ROTH_PHASEOUT_BY_YEAR[tax_year][filing_status]
-        return (float(low), float(high))
-    if tax_year > 2026:
-        return _indexed_phaseout(ROTH_PHASEOUT_BY_YEAR[2026][filing_status], tax_year, cpi)
-    low, high = ROTH_PHASEOUT_BY_YEAR[min(ROTH_PHASEOUT_BY_YEAR)][filing_status]
-    return (float(low), float(high))
+__all__ = [
+    "CATCHUP_50_BY_YEAR",
+    "CONTRIB_LIMIT_BY_YEAR",
+    "ROTH_PHASEOUT_BY_YEAR",
+    "catchup_50_for_year",
+    "contrib_limit_for_year",
+    "roth_phaseout_for_year",
+]
 
 
 # Convenience aliases for the current default year (2026) — kept so that
@@ -134,42 +86,6 @@ def trad_deduction_phaseout_for_year(
     year_data = TRAD_DEDUCTION_PHASEOUT_BY_YEAR[min(TRAD_DEDUCTION_PHASEOUT_BY_YEAR)]
     low, high = year_data.get(key, (0, 0))
     return (float(low), float(high))
-
-
-def _phase_out(magi: float, lower: float, upper: float, limit: float) -> float:
-    """Reduce limit linearly between lower and upper MAGI thresholds.
-
-    Rounding per IRS Pub 590-A worksheet:
-    - Round UP to the next $10 (math.ceil, not banker's round).
-    - If the result is positive but less than $200, raise it to $200 (minimum floor).
-    - A fully-phased-out result of $0.0 stays $0 (floor does not apply).
-    """
-    if magi <= lower:
-        return limit
-    if magi >= upper:
-        return 0.0
-    reduced = limit * (upper - magi) / (upper - lower)
-    rounded = math.ceil(reduced / 10) * 10
-    # Apply $200 floor only for a positive (partially-phased-out) result.
-    if 0 < rounded < 200:
-        rounded = 200
-    return float(rounded)
-
-
-def _roth_allowed(
-    magi: float,
-    lower: float,
-    upper: float,
-    limit: float,
-    remaining: float,
-) -> float:
-    """Allowable direct Roth contribution after phase-out and prior Trad IRA contributions.
-
-    Per IRC §408A(c)(3) the phase-out fraction is applied to the FULL IRA
-    contribution limit, then capped at the room still available after any
-    Traditional IRA contribution made for the same year.
-    """
-    return min(_phase_out(magi, lower, upper, limit), remaining)
 
 
 def _render_recharacterization(

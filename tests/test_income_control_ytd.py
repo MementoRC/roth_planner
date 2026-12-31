@@ -235,6 +235,16 @@ def test_without_a_snapshot_only_the_forecast_lines_exist() -> None:
     }
 
 
+def test_wages_line_is_ytd_done_plus_projected_remaining() -> None:
+    yr = _yr()
+    yr.your_wages, yr.spouse_wages = 6_000.0, 4_000.0
+    no_ytd = {line.key: line for line in ic._row(_hh(), yr).stack_lines}["wages"]
+    assert (no_ytd.done, no_ytd.remaining) == (0.0, 10_000.0)
+    snap = YTDSnapshot(wages_ytd=2_000.0)
+    with_ytd = {line.key: line for line in ic._row(_hh(), yr, None, snap).stack_lines}["wages"]
+    assert (with_ytd.done, with_ytd.remaining) == (2_000.0, 10_000.0)
+
+
 @pytest.mark.parametrize("qcd_planned", [5_000.0, 500_000.0])  # qcd < rmd, qcd > rmd
 def test_clamped_rmd_matches_compute_rmds(qcd_planned: float) -> None:
     your_rmd, qcd, taxable, spouse_rmd, spouse_qcd, spouse_taxable = compute_rmds(
