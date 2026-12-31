@@ -261,7 +261,7 @@ def _run(hh: Household, sig: tuple) -> None:
         current_plan=current,
         ytd=ytd,
         discount_rate=discount_rate,
-        terminal_tax_rate=terminal_tax_rate,
+        heir_tax_rate=terminal_tax_rate,
         net_inv_income=nii,
         exercised=exercised_this_year(hh),
     ).best

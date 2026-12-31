@@ -94,13 +94,13 @@ def test_terminal_deferred_tax_matches_the_final_pre_tax_balances() -> None:
 
 def test_terminal_tax_rate_is_configurable() -> None:
     hh = _household()
-    low = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, terminal_tax_rate=0.10)
-    high = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, terminal_tax_rate=0.37)
+    low = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, heir_tax_rate=0.10)
+    high = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, heir_tax_rate=0.37)
     assert _by_label(high, "never-convert").terminal_deferred_tax == pytest.approx(
         _by_label(low, "never-convert").terminal_deferred_tax * 3.7
     )
     # A zero rate reproduces the old ranking: never converting wins again.
-    zero = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, terminal_tax_rate=0.0)
+    zero = optimize_exercises(hh, end_age=72, ceilings=_CEILINGS, heir_tax_rate=0.0)
     assert zero.best.ceiling_label in ("never-convert", "current")
 
 
@@ -258,7 +258,7 @@ def test_panel_passes_default_settings_to_the_optimizer(monkeypatch) -> None:
     at.run()
     assert not at.exception
     assert calls[-1]["discount_rate"] == 0.0
-    assert calls[-1]["terminal_tax_rate"] == pytest.approx(DEFAULT_TERMINAL_IRA_TAX_RATE)
+    assert calls[-1]["heir_tax_rate"] == pytest.approx(DEFAULT_TERMINAL_IRA_TAX_RATE)
     headers = list(at.dataframe[0].value.columns)
     assert "Tax left in IRAs at end" in headers
     assert "Ranking score" in headers
@@ -280,7 +280,7 @@ def test_panel_settings_are_shared_and_passed_as_fractions(monkeypatch) -> None:
     [b for b in at.button if b.label == "Run optimizer"][1].click()
     at.run()
     assert calls[-1]["discount_rate"] == pytest.approx(0.05)
-    assert calls[-1]["terminal_tax_rate"] == pytest.approx(0.30)
+    assert calls[-1]["heir_tax_rate"] == pytest.approx(0.30)
 
 
 def test_changing_a_setting_marks_the_result_stale() -> None:

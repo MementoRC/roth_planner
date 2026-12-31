@@ -18,9 +18,13 @@ import streamlit as st
 
 from config.scalar_registry import TERMINAL_IRA_TAX_RATE_BOUNDS, scalar_default
 from engine.exercise_optimizer import (
+    HEIR_TAX_RATE_HIGH,
+    HEIR_TAX_RATE_LOW,
     OptimizedPlan,
     OptimizerResult,
+    ScenarioComparison,
     optimize_exercises,
+    optimize_under_scenarios,
 )
 from engine.exercise_schedule_store import save_exercise_schedule
 from engine.option_exercise_attribution import GrantExercises
@@ -52,6 +56,33 @@ FLASH_KEY = "_auto_opt_flash"
 DISCOUNT_STORE_KEY = "_auto_opt_discount_pct"
 TERMINAL_STORE_KEY = "terminal_ira_tax_rate"
 _DEFAULT_DISCOUNT_PCT = 0.0
+
+# Step 3a: the low / high heir-bracket scenarios (session-only, percent). Both
+# are clamped to the same [0, 50] range as the discount/terminal inputs.
+HEIR_LOW_STORE_KEY = "_auto_opt_heir_low_pct"
+HEIR_HIGH_STORE_KEY = "_auto_opt_heir_high_pct"
+SCENARIO_KEY = "_auto_opt_scenarios"
+_HEIR_PCT_BOUNDS = (0.0, 50.0)
+_LOW_NAME = "Low heir rate"
+_HIGH_NAME = "High heir rate"
+
+
+def _clamped_pct(key: str, default_fraction: float) -> float:
+    low, high = _HEIR_PCT_BOUNDS
+    raw = st.session_state.get(key)
+    try:
+        value = float(raw) if raw is not None else default_fraction * 100.0
+    except (TypeError, ValueError):
+        value = default_fraction * 100.0
+    return min(max(value, low), high)
+
+
+def heir_scenarios() -> dict[str, float]:
+    """{scenario name: heir tax rate as a fraction} from the session."""
+    return {
+        _LOW_NAME: _clamped_pct(HEIR_LOW_STORE_KEY, HEIR_TAX_RATE_LOW) / 100.0,
+        _HIGH_NAME: _clamped_pct(HEIR_HIGH_STORE_KEY, HEIR_TAX_RATE_HIGH) / 100.0,
+    }
 
 
 def terminal_rate_pct() -> float:
@@ -135,6 +166,26 @@ def _render_settings(half: str) -> None:
             "Assumptions; a change here changes it there."
         ),
     )
+    scen_low, scen_high = st.columns(2)
+    for col, name, store_key, default in (
+        (scen_low, _LOW_NAME, HEIR_LOW_STORE_KEY, HEIR_TAX_RATE_LOW),
+        (scen_high, _HIGH_NAME, HEIR_HIGH_STORE_KEY, HEIR_TAX_RATE_HIGH),
+    ):
+        widget_key = f"auto_opt_{store_key.removeprefix('_auto_opt_')}_{half}"
+        st.session_state[widget_key] = _clamped_pct(store_key, default)
+        col.number_input(
+            f"{name} (%)",
+            min_value=_HEIR_PCT_BOUNDS[0],
+            max_value=_HEIR_PCT_BOUNDS[1],
+            step=1.0,
+            key=widget_key,
+            on_change=_copy_to_store,
+            args=(widget_key, store_key),
+            help=(
+                "Tax rate heirs pay on traditional IRA money left at the end. "
+                "The optimizer runs under both rates and compares the plans."
+            ),
+        )
 
 
 def _projection_ytd() -> YTDSnapshot | None:
@@ -181,6 +232,7 @@ def _signature(
         tuple(sorted(plan.qcds.items())),
         tuple(sorted(plan.spouse_qcds.items())),
         optimizer_settings(),
+        tuple(heir_scenarios().items()),
         manual_nii(),
         repr(exercised),
     )
@@ -210,11 +262,51 @@ def _run_optimizer(hh: Household, sig: tuple) -> None:
         current_plan=current_plan,
         ytd=ytd,
         discount_rate=discount_rate,
-        terminal_tax_rate=terminal_tax_rate,
+        heir_tax_rate=terminal_tax_rate,
+        net_inv_income=manual_nii(),
+        exercised=exercised_this_year(hh),
+    )
+    st.session_state[SCENARIO_KEY] = optimize_under_scenarios(
+        hh,
+        heir_scenarios(),
+        current_plan=current_plan,
+        ytd=ytd,
+        discount_rate=discount_rate,
         net_inv_income=manual_nii(),
         exercised=exercised_this_year(hh),
     )
     st.session_state[SIG_KEY] = sig
+
+
+def _render_scenarios(comparison: ScenarioComparison) -> None:
+    st.markdown("#### Heir-rate scenarios")
+    names = list(comparison.rates)
+    rows = [
+        {
+            "Plan (best under)": f"{plan} ({comparison.rates[plan] * 100:.0f}%)",
+            **{
+                f"Scored at {scen} ({comparison.rates[scen] * 100:.0f}%)": fmt_dollars(
+                    comparison.scores[plan][scen]
+                )
+                for scen in names
+            },
+            "Worst-case regret": fmt_dollars(comparison.worst_regret[plan]),
+        }
+        for plan in names
+    ]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    pick = comparison.min_regret_plan
+    st.caption(
+        f"The {pick} plan has the smaller worst-case regret "
+        f"({fmt_dollars(comparison.worst_regret[pick])})."
+    )
+    for name in names:
+        best = comparison.results[name].best
+        st.caption(
+            f"{name} plan: {best.ceiling_label}; "
+            f"{len(best.conversions.your_conversions) + len(best.conversions.spouse_conversions)} "
+            "conversion year(s)."
+        )
 
 
 def _render_strategies(result: OptimizerResult) -> None:
@@ -286,6 +378,9 @@ def _render_run(hh: Household, sig: tuple, key: str, half: str) -> OptimizerResu
         st.info("Click **Run optimizer** to compare exercise strategies.")
         return None
     _render_strategies(result)
+    comparison = st.session_state.get(SCENARIO_KEY)
+    if comparison is not None:
+        _render_scenarios(comparison)
     return result
 
 
