@@ -185,17 +185,22 @@ _PERSON_NAMES = {"you": "You", "spouse": "Spouse"}
 def roth_person_text(person: PersonRothContribution) -> str:
     """One person's direct Roth allowance, with the reason when it is $0."""
     name = _PERSON_NAMES[person.person]
+    if person.allowed > 0 and person.spousal:
+        # MFJ spousal IRA: the amount comes from the couple's remaining compensation.
+        return f"{name} {fmt_dollars(person.allowed)} (spousal IRA, joint compensation)"
     if person.allowed > 0:
         return f"{name} {fmt_dollars(person.allowed)}"
     return f"{name} $0 ({person.reason})"
 
 
 def roth_room_text(roth: RothContributionYear) -> tuple[str, bool]:
-    """(room line, crossed): MAGI left before the phase-out starts, or how far inside it."""
+    """(room line, crossed): MAGI left before the phase-out starts, or how far inside it.
+    Years whose phase-out range is a CPI estimate say "(estimated)"."""
     room = roth.room_to_phaseout
+    label = "Roth phase-out (estimated)" if roth.estimated else "Roth phase-out"
     if room < 0:
-        return f"Roth phase-out: MAGI over the start by {fmt_dollars(-room)}", True
-    return f"Roth phase-out: {fmt_dollars(room)} left before it starts", False
+        return f"{label}: MAGI over the start by {fmt_dollars(-room)}", True
+    return f"{label}: {fmt_dollars(room)} left before it starts", False
 
 
 def roth_cell(roth: RothContributionYear | None) -> str:

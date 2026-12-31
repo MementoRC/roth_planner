@@ -132,7 +132,8 @@ class TestCatchupAndCompensation:
     def test_self_employment_income_counts(self) -> None:
         snap = YTDSnapshot(nec_income_ytd=4_000.0)
         res = rc.roth_contribution_for_year(_hh("Single"), _yr(status="Single", magi=50_000), snap)
-        assert res.persons[0].allowed == 4_000.0
+        # Net of the deductible half of SE tax: 4,000 x 92.35% x 15.3% / 2 = 282.591.
+        assert res.persons[0].allowed == pytest.approx(4_000.0 - 282.591)
 
     def test_option_exercise_is_compensation_and_raises_magi(self) -> None:
         hh = _hh("Single")
@@ -189,6 +190,107 @@ class TestCatchupAgeIsYearEnd:
             for y in years[:2]
         ]
         assert limits == [7_500.0, 7_500.0 + rc.catchup_50_for_year(2027)]
+
+
+class TestWorksheet22:
+    """IRS Pub 590-A Worksheet 2-2 (reduced Roth limit) and Worksheet 2-1 (MAGI)."""
+
+    def test_traditional_contribution_shares_the_limit(self) -> None:
+        snap = YTDSnapshot(
+            by_owner={
+                "you": {"wages_ytd": 100_000.0, "deductible_ira_contribution_ytd": 5_000.0},
+                "spouse": {"wages_ytd": 100_000.0},
+            }
+        )
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), snap)
+        p = _by_person(res)
+        assert p["you"].allowed == 8_600.0 - 5_000.0  # line 10 = line 6 - line 9
+        assert p["you"].traditional == 5_000.0
+        assert p["spouse"].allowed == 8_600.0
+
+    def test_traditional_contribution_of_the_full_limit_gives_zero_with_reason(self) -> None:
+        snap = YTDSnapshot(
+            by_owner={
+                "you": {"wages_ytd": 100_000.0, "deductible_ira_contribution_ytd": 8_600.0},
+                "spouse": {"wages_ytd": 100_000.0},
+            }
+        )
+        p = _by_person(rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), snap))
+        assert p["you"].allowed == 0.0
+        assert p["you"].reason == rc.REASON_TRADITIONAL
+
+    def test_roth_magi_adds_back_the_traditional_ira_deduction(self) -> None:
+        snap = YTDSnapshot(deductible_ira_contribution_ytd=4_000.0)
+        assert rc.roth_magi_for_year(_yr(magi=150_000), snap) == 154_000.0  # 2-1 line 4
+
+    def test_phaseout_applies_to_the_lesser_of_limit_and_compensation(self) -> None:
+        res = rc.roth_contribution_for_year(
+            _hh("Single"), _yr(status="Single", your_age=40, magi=160_500), _wages(you=4_000)
+        )
+        assert res.persons[0].allowed == 2_000.0  # line 6 = $4,000, halfway -> $2,000
+
+    def test_tiny_positive_reduction_still_gets_the_200_floor(self) -> None:
+        # (upper - magi) is a few cents of a $10,000 range: positive but rounds to $0.00.
+        assert rc.phase_out(251_999.9999, 242_000.0, 252_000.0, 7_500.0) == 200.0
+
+
+class TestSelfEmploymentCompensation:
+    def test_nec_is_reduced_by_the_deductible_half_of_se_tax(self) -> None:
+        # 10,000 x 92.35% = 9,235 net SE earnings; SE tax 15.3% = 1,412.955; half 706.4775.
+        assert rc.se_tax_deduction(10_000.0, 0.0, 2026) == pytest.approx(706.4775)
+        snap = YTDSnapshot(nec_income_ytd=10_000.0)
+        res = rc.roth_contribution_for_year(_hh("Single"), _yr(status="Single", magi=50_000), snap)
+        assert res.persons[0].compensation == pytest.approx(10_000.0 - 706.4775)
+
+    def test_social_security_part_stops_at_the_wage_base(self) -> None:
+        # Wages already at the 2026 base: only the 2.9% Medicare part remains.
+        assert rc.se_tax_deduction(10_000.0, 184_500.0, 2026) == pytest.approx(9_235 * 0.029 / 2)
+
+    def test_under_400_net_earnings_owes_no_se_tax(self) -> None:
+        assert rc.se_tax_deduction(400.0, 0.0, 2026) == 0.0
+
+
+class TestSpousalCompensation:
+    def test_non_worker_uses_joint_compensation_left_after_the_earner(self) -> None:
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), _wages(you=10_000))
+        p = _by_person(res)
+        assert p["you"].allowed == 8_600.0
+        assert p["spouse"].allowed == 1_400.0  # 10,000 - 8,600 of the earner's
+        assert p["spouse"].spousal is True
+        assert p["spouse"].reason is None
+
+    def test_view_labels_the_spousal_amount_not_no_earned_income(self) -> None:
+        from views import income_control as view
+
+        res = rc.roth_contribution_for_year(_hh(), _yr(magi=100_000), _wages(you=10_000))
+        assert view.roth_person_text(_by_person(res)["spouse"]) == (
+            "Spouse $1,400 (spousal IRA, joint compensation)"
+        )
+
+
+class TestPublished2027:
+    def test_notice_2026_66_figures(self) -> None:
+        assert rc.contrib_limit_for_year(2027, 0.05) == 7_500.0
+        assert rc.catchup_50_for_year(2027, 0.05) == 1_100.0
+        assert rc.roth_phaseout_for_year(2027, "MFJ", 0.05) == (250_000.0, 260_000.0)
+        assert rc.roth_phaseout_for_year(2027, "Single", 0.05) == (158_000.0, 173_000.0)
+
+    def test_later_years_index_from_2027_and_are_marked_estimated(self) -> None:
+        assert rc.roth_phaseout_for_year(2028, "MFJ", 0.0) == (250_000.0, 260_000.0)
+        yr28 = YearResult(
+            year=2028, your_age=62, spouse_age=60, phase="clean", filing_status="MFJ", magi=1.0
+        )
+        assert rc.roth_contribution_for_year(_hh(), yr28, None).estimated is True
+        assert rc.roth_contribution_for_year(_hh(), _yr(magi=1.0), None).estimated is False
+
+    def test_estimated_year_says_so_in_the_room_text(self) -> None:
+        from views import income_control as view
+
+        yr28 = YearResult(
+            year=2028, your_age=62, spouse_age=60, phase="clean", filing_status="MFJ", magi=1.0
+        )
+        text, _ = view.roth_room_text(rc.roth_contribution_for_year(_hh(), yr28, None))
+        assert text.startswith("Roth phase-out (estimated):")
 
 
 class TestRothMagi:
