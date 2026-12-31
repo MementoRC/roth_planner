@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from engine.store import CorruptDocumentError
+from engine.store import CorruptDocumentError, StoreError
 from engine.ubs_activity_csv import (
     KIND_HISTORY,
     KIND_HOLDINGS,
@@ -128,13 +128,25 @@ def _notice_failed(notices: Iterable[Notice]) -> bool:
     return any(kind == "error" for kind, _ in notices)
 
 
-def _stored_withholding_rate() -> float | None:
-    """Rate UBS withheld on the last settled stored order, to price a
-    provisional (taxes N/A) upload; None when nothing usable is stored."""
+def _parse_order(text: str, name: str, notices: list[Notice]) -> UbsActivityOrder:
+    """Parse one activity file. Only a provisional (taxes N/A) order looks up the
+    stored rate (rate learned per file, from settled orders of that order's own
+    execution year); a store failure falls back to the default rate with a warning."""
+    order = parse_ubs_activity_text(text)
+    if not order.taxes_provisional:
+        return order
     try:
-        return latest_settled_withholding_rate(load_ubs_orders())
-    except UbsActivityStoreError:
-        return None
+        rate = latest_settled_withholding_rate(load_ubs_orders(), order.execution_date.year)
+    except StoreError:
+        notices.append(
+            (
+                "warning",
+                f"{name}: stored orders could not be read, so the default rate was used "
+                "for the provisional taxes.",
+            )
+        )
+        return order
+    return parse_ubs_activity_text(text, withholding_rate=rate) if rate is not None else order
 
 
 def import_option_exercise_files(
@@ -150,13 +162,12 @@ def import_option_exercise_files(
     notices: list[Notice] = []
     orders: list[UbsActivityOrder] = []
     saved = False
-    observed_rate = _stored_withholding_rate()
     for name, raw in files:
         try:
             text = raw.decode("utf-8-sig")
             kind = classify_ubs_csv_text(text)
             if kind == KIND_ORDER:
-                order = parse_ubs_activity_text(text, withholding_rate=observed_rate)
+                order = _parse_order(text, name, notices)
                 orders.append(order)
                 tag = " Taxes (provisional)." if order.taxes_provisional else ""
                 notices.append(("info", f"{name}: detected as exercise order.{tag}"))

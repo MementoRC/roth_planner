@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from engine.store import StoreUnavailableError
 from engine.ubs_activity_csv import (
     DEFAULT_UBS_WITHHOLDING_RATE,
     UbsActivityParseError,
@@ -127,7 +128,7 @@ def test_default_rate_is_federal_plus_fica() -> None:
 
 def test_last_settled_order_rate_is_used_and_named() -> None:
     settled = _settled_at(900.04)  # 25% of the bargain element
-    rate = latest_settled_withholding_rate([settled])
+    rate = latest_settled_withholding_rate([settled], 2026)
     assert rate == pytest.approx(0.25, abs=1e-4)
     order = parse_ubs_activity_text(
         _fixture(_BASIC_ORDER_ROW, _PENDING_UNDEDUCTED), withholding_rate=rate
@@ -143,11 +144,11 @@ def test_latest_settled_rate_ignores_provisional_and_takes_most_recent() -> None
     lot = _BASIC_LOT_ROW.replace('"1,067.44"', '"720.03"').replace('"2,524.71"', '"2,872.12"')
     newer = parse_ubs_activity_text(_fixture(newer_row, lot))  # 20%
     provisional = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _PENDING_LOT))
-    assert latest_settled_withholding_rate([older, newer, provisional]) == pytest.approx(
+    assert latest_settled_withholding_rate([older, newer, provisional], 2026) == pytest.approx(
         0.2, abs=1e-4
     )
-    assert latest_settled_withholding_rate([provisional]) is None
-    assert latest_settled_withholding_rate([]) is None
+    assert latest_settled_withholding_rate([provisional], 2026) is None
+    assert latest_settled_withholding_rate([], 2026) is None
 
 
 @pytest.mark.parametrize("rate", [0.05, 0.75, 0.0, -0.1])
@@ -361,6 +362,97 @@ def test_bad_header_still_rejected() -> None:
     text = _fixture().replace("Reference Number", "Ref No")
     with pytest.raises(UbsActivityParseError, match="No order-info section"):
         parse_ubs_activity_text(text)
+
+
+def _settled_in_year(year: int, taxes: float = 900.04, reference: str = "FA2090"):
+    order = _settled_at(taxes, reference)
+    moved = order_to_dict(order)
+    moved["execution_date"] = order.execution_date.replace(year=year).isoformat()
+    return order_from_dict(moved)
+
+
+def test_prior_year_settled_order_is_ignored_and_default_used() -> None:
+    prior = _settled_in_year(2025)
+    assert latest_settled_withholding_rate([prior], 2026) is None
+    raw = _fixture(_BASIC_ORDER_ROW, _PENDING_UNDEDUCTED).encode()
+    captured: list = []
+    with patch.object(ubs_import_mod, "load_ubs_orders", return_value=[prior]):
+        ubs_import_mod.import_option_exercise_files(
+            [("p.csv", raw)], lambda orders: captured.extend(orders) or [], date(2026, 6, 1)
+        )
+    assert captured[0].lots[0].total_taxes == pytest.approx(
+        round(_BARGAIN * DEFAULT_UBS_WITHHOLDING_RATE, 2)
+    )
+    assert "default 22% + 6.2% + 1.45%" in captured[0].warnings[0]
+
+
+def test_same_year_settled_order_rate_is_used() -> None:
+    prior = _settled_in_year(2025, 1_000.0, "FA2080")
+    same = _settled_in_year(2026, 900.04, "FA2081")
+    assert latest_settled_withholding_rate([prior, same], 2026) == pytest.approx(0.25, abs=1e-4)
+
+
+def test_same_day_settled_ties_break_by_reference_number() -> None:
+    low = _settled_in_year(2026, 900.04, "FA2001")  # 25%
+    high = _settled_in_year(2026, 720.03, "FA2002")  # 20%
+    assert latest_settled_withholding_rate([high, low], 2026) == pytest.approx(0.2, abs=1e-3)
+    assert latest_settled_withholding_rate([low, high], 2026) == pytest.approx(0.2, abs=1e-3)
+
+
+def test_zero_spread_latest_settled_order_does_not_force_the_default() -> None:
+    usable = _settled_in_year(2026, 900.04, "FA2001")
+    zero_row = (
+        _BASIC_LOT_ROW.replace('"1,067.44"', '"0.00"')
+        .replace('"7,200.15"', '"3,600.00"')
+        .replace('"2,524.71"', '"-8.00"')
+    )
+    zero = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW.replace("FA2099", "FA2009"), zero_row))
+    assert zero.bargain_element == 0.0
+    assert latest_settled_withholding_rate([usable, zero], 2026) == pytest.approx(0.25, abs=1e-4)
+
+
+def test_store_error_during_rate_lookup_does_not_abort_a_non_ubs_upload() -> None:
+    err = StoreUnavailableError("db", "locked")
+    captured: list = []
+    with patch.object(ubs_import_mod, "load_ubs_orders", side_effect=err) as loader:
+        notices, _ = ubs_import_mod.import_option_exercise_files(
+            [("junk.csv", b"a,b\n1,2\n")], lambda o: captured.extend(o) or [], date(2026, 6, 1)
+        )
+    assert loader.call_count == 0
+    assert [kind for kind, _ in notices] == ["error"]
+    assert "junk.csv: not recognised" in notices[0][1]
+
+
+def test_store_error_for_a_provisional_ubs_file_uses_default_with_a_warning() -> None:
+    raw = _fixture(_BASIC_ORDER_ROW, _PENDING_UNDEDUCTED).encode()
+    captured: list = []
+    err = StoreUnavailableError("db", "locked")
+    with patch.object(ubs_import_mod, "load_ubs_orders", side_effect=err):
+        notices, _ = ubs_import_mod.import_option_exercise_files(
+            [("p.csv", raw)], lambda o: captured.extend(o) or [], date(2026, 6, 1)
+        )
+    assert captured[0].lots[0].total_taxes == pytest.approx(
+        round(_BARGAIN * DEFAULT_UBS_WITHHOLDING_RATE, 2)
+    )
+    assert any("default rate" in text for kind, text in notices if kind == "warning")
+
+
+def test_provisional_order_at_default_rate_still_warns_provisional() -> None:
+    order = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _PENDING_UNDEDUCTED))
+    assert withholding_matches_expected_blend(order)
+    ytd = YTDSnapshot(tax_year=2026)
+    text = " ".join(apply_ubs_exercise_income(ytd, [order]))
+    assert "provisional" in text
+    assert "observed" not in text
+    assert ytd.ubs_withholding_by_owner  # the pending withholding is still credited
+
+
+def test_residual_of_exactly_one_dollar_stays_in_the_rate_branch() -> None:
+    lot = _PENDING_LOT.replace('"2,524.71"', '"3,591.15"')  # residual 1.00 at cent precision
+    order = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, lot))
+    assert order.lots[0].total_taxes == pytest.approx(
+        round(_BARGAIN * DEFAULT_UBS_WITHHOLDING_RATE, 2)
+    )
 
 
 def test_clean_file_has_no_warnings() -> None:

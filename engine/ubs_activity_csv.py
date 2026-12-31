@@ -372,7 +372,7 @@ def _build_lot(
     net = _required_number(row, 10, header)
     note: str | None = None
     if pending:
-        residual = gross - price * quantity - fees - net
+        residual = round(gross - price * quantity - fees - net, 2)
         if residual < -_PROVISIONAL_RESIDUAL_FLOOR:
             raise _InvalidFieldError(
                 header[10],
@@ -731,13 +731,24 @@ def observed_withholding_rate(order: UbsActivityOrder) -> float | None:
     return total_taxes / order.bargain_element
 
 
-def latest_settled_withholding_rate(orders: Iterable[UbsActivityOrder]) -> float | None:
+def latest_settled_withholding_rate(
+    orders: Iterable[UbsActivityOrder], tax_year: int
+) -> float | None:
     """:func:`observed_withholding_rate` of the most recently executed SETTLED
-    order in *orders*; ``None`` when there is none or it has no spread."""
-    settled = [o for o in orders if not o.taxes_provisional]
-    if not settled:
-        return None
-    return observed_withholding_rate(max(settled, key=lambda o: o.execution_date))
+    order in *orders* that was executed in *tax_year* (withholding differs by
+    year: the Social Security wage base resets). Ties on the execution date
+    break on the reference number. Zero-spread orders carry no rate and are
+    skipped; ``None`` when no order qualifies."""
+    settled = sorted(
+        (o for o in orders if not o.taxes_provisional and o.execution_date.year == tax_year),
+        key=lambda o: (o.execution_date, o.reference_number),
+        reverse=True,
+    )
+    for order in settled:
+        rate = observed_withholding_rate(order)
+        if rate is not None:
+            return rate
+    return None
 
 
 def withholding_matches_expected_blend(order: UbsActivityOrder, tolerance: float = 0.005) -> bool:

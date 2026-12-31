@@ -128,15 +128,15 @@ def apply_ubs_exercise_income(
         )
 
     for order in orders:
-        if withholding_matches_expected_blend(order):
-            continue
         if order.taxes_provisional:
+            # An estimate agrees with the blend by construction, so the blend
+            # check proves nothing: always flag the withholding as provisional.
             warnings.append(
                 f"Order {order.reference_number}: UBS has not reported taxes yet; the "
-                "provisional estimate does not match the full federal+SS+Medicare "
-                "blend. Re-import the settled report to confirm."
+                "federal withholding credited is provisional (an estimate "
+                "until UBS settles it). Re-import the settled report to confirm."
             )
-        else:
+        elif not withholding_matches_expected_blend(order):
             warnings.append(
                 f"Order {order.reference_number}: observed withholding rate does "
                 "not match the full federal+SS+Medicare blend. This is EXPECTED "
