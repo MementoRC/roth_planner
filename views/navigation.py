@@ -14,7 +14,9 @@ from dataclasses import dataclass
 
 import streamlit as st
 
+from engine.ytd_year import ytd_year_mismatch
 from models.household import Household
+from models.ytd_income import YTDSnapshot
 from views._exercised import effective_household, holdings_missing_notice
 from views._shared import NAV_KEY, _go_to
 from views.ytd_drafts import DRAFT_KEY, has_unsaved
@@ -135,12 +137,25 @@ NETTED_PAGES: frozenset[str] = frozenset(
 )
 
 
+def ytd_year_warning(hh: Household, ytd: YTDSnapshot | None) -> str | None:
+    """The warning for a saved YTD snapshot from another tax year, else None (#129)."""
+    year = ytd_year_mismatch(hh, ytd)
+    if year is None:
+        return None
+    return (
+        f"The year-to-date figures are from tax year {year} and are not applied to "
+        f"base year {hh.base_year}."
+    )
+
+
 def render_routed_page(page_id: str, hh: Household) -> None:
     """Render *page_id*: projection pages (``NETTED_PAGES``) get the effective
     household, every other page the raw one. A projection page without a
     holdings import warns that this year's exercises are not counted."""
     if page_id in NETTED_PAGES and (notice := holdings_missing_notice(hh)):
         st.warning(notice)
+    if year_notice := ytd_year_warning(hh, st.session_state.get("ytd_snapshot")):
+        st.warning(year_notice)
     route_target(page_id)(effective_household(hh) if page_id in NETTED_PAGES else hh)
 
 

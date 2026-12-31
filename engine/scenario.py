@@ -46,6 +46,7 @@ from engine.withdrawal_waterfall import (
     allocate_ira_draw,
     solve_waterfall,
 )
+from engine.ytd_year import applicable_ytd
 from models.household import Household, SurvivorScenario
 from models.ytd_income import (
     YTDSnapshot,
@@ -2226,6 +2227,7 @@ def run_scenario(
     Phase 2 (your_age >= hh.your_rmd_start_age): RMD years — forced distributions, spouse may still convert
     """
     results = []
+    ytd = applicable_ytd(hh, ytd)
     state = ProjectionState.initial(hh)
     cum_conv_tax = 0.0
     cum_irmaa = 0.0
@@ -2395,6 +2397,7 @@ def project_year_step(
     ``state.advance(outcome)`` to carry them forward. Pass ``state.copy()``
     for a speculative probe.
     """
+    ytd = applicable_ytd(hh, ytd)
     cpi = hh.cpi_assumption
     surv: SurvivorScenario | None = hh.survivor
     irmaa_fallback = _irmaa_fallback_magi(yr_idx, hh, plan, ytd, net_inv_income, state)
@@ -2517,6 +2520,7 @@ def project_year_with_draw(
     legacy expense debit realized no gain and ran after tax was computed.
     Only the brokerage is sold; a need it cannot cover stays unfunded.
     """
+    ytd = applicable_ytd(hh, ytd)
     irmaa_fallback = _irmaa_fallback_magi(yr_idx, hh, plan, ytd, net_inv_income, state)
     if draw is not None:
         return _project_given_draw(
