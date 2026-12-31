@@ -80,6 +80,7 @@ from engine.store import CorruptStoreError
 from engine.ubs_activity_csv import UbsActivityOrder, federal_withholding
 from engine.ubs_activity_store import (
     UbsActivityStoreError,
+    ignored_provisional_orders,
     load_ubs_orders,
     merge_ubs_orders,
     save_ubs_orders,
@@ -1034,6 +1035,7 @@ def _import_ubs_orders(
         with store_transaction(st.session_state, "ytd_snapshot"):
             existing = load_ubs_orders()
             merged = _merge_ubs_orders(existing, new_orders)
+            ignored = ignored_provisional_orders(existing, new_orders)
             save_ubs_orders(merged)
             # Recompute immediately so the correction/exercise-income takes
             # effect without a separate scan/apply click -- see this
@@ -1068,6 +1070,12 @@ def _import_ubs_orders(
         ),
     )
 
+    for order in ignored:
+        say(
+            "warning",
+            f"Order {order.reference_number} ignored: a settled version is already "
+            "stored and this upload has provisional taxes.",
+        )
     if _manual_entry_kept_explicit:
         say(
             "caption",

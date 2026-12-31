@@ -48,13 +48,22 @@ def merge_ubs_orders(
     wins, as a corrected re-upload of the same order.
     """
     merged = {o.reference_number: o for o in existing}
+    ignored = {o.reference_number for o in ignored_provisional_orders(existing, new)}
     for order in new:
-        stored = merged.get(order.reference_number)
         # A provisional-tax order never displaces a settled one.
-        if stored is not None and order.taxes_provisional and not stored.taxes_provisional:
+        if order.reference_number in ignored:
             continue
         merged[order.reference_number] = order
     return list(merged.values())
+
+
+def ignored_provisional_orders(
+    existing: Sequence[UbsActivityOrder], new: Sequence[UbsActivityOrder]
+) -> list[UbsActivityOrder]:
+    """The *new* provisional-tax orders that :func:`merge_ubs_orders` ignores
+    because a settled order with the same reference number is already stored."""
+    settled = {o.reference_number for o in existing if not o.taxes_provisional}
+    return [o for o in new if o.taxes_provisional and o.reference_number in settled]
 
 
 def _lot_to_dict(lot: UbsExerciseLot) -> dict[str, Any]:

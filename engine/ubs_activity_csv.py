@@ -104,7 +104,8 @@ from __future__ import annotations
 
 import csv
 import io
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
@@ -193,7 +194,7 @@ class UbsActivityOrder:
     funds_available_date: date | None
     total_shares_delivered: int
     lots: tuple[UbsExerciseLot, ...]
-    warnings: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = field(default=(), compare=False)
     taxes_provisional: bool = False
 
     @property
@@ -250,11 +251,43 @@ def _parse_optional_money(raw: str) -> float | None:
     return _parse_number(raw)
 
 
+_MAX_MAGNITUDE = 1e12
+
+
+class _InvalidFieldError(ValueError):
+    """A cell holds a value that cannot be trusted (non-finite, oversized or a
+    fractional quantity); carries the column name."""
+
+    def __init__(self, column: str, reason: str) -> None:
+        super().__init__(f"{reason} in column {column!r}")
+        self.column = column
+
+
+def _checked(value: float, column: str) -> float:
+    if not math.isfinite(value) or abs(value) > _MAX_MAGNITUDE:
+        raise _InvalidFieldError(column, "non-finite or oversized value")
+    return value
+
+
+def _checked_quantity(value: float, column: str) -> int:
+    _checked(value, column)
+    if value != int(value):
+        raise _InvalidFieldError(column, "fractional quantity")
+    return int(value)
+
+
 def _required_number(row: list[str], index: int, header: list[str]) -> float:
     value = _parse_number(row[index])
     if value is None:
         raise _MissingFieldError(header[index])
-    return value
+    return _checked(value, header[index])
+
+
+def _required_quantity(row: list[str], index: int, header: list[str]) -> int:
+    value = _parse_number(row[index])
+    if value is None:
+        raise _MissingFieldError(header[index])
+    return _checked_quantity(value, header[index])
 
 
 def _required_date(row: list[str], index: int, header: list[str]) -> date:
@@ -263,10 +296,10 @@ def _required_date(row: list[str], index: int, header: list[str]) -> date:
     return _parse_date(row[index])
 
 
-def _optional_int(raw: str) -> int:
+def _optional_int(raw: str, column: str) -> int:
     """Quantity fields the math never reads: missing counts as 0."""
     value = _parse_number(raw)
-    return 0 if value is None else int(value)
+    return 0 if value is None else _checked_quantity(value, column)
 
 
 # ---------------------------------------------------------------------------
@@ -320,40 +353,36 @@ def _build_lot(row: list[str], header: list[str]) -> tuple[UbsExerciseLot, bool]
     read by any math, so a missing one counts as 0.
 
     Exception: Total Taxes "N/A" means UBS has not settled the order yet. The
-    lot is kept and its taxes are PROVISIONAL (second return value True):
+    lot's taxes are then PROVISIONAL (second return value True):
     ``max(0, gross - strike - fees - net)`` rounded to cents, i.e. the
-    reconciliation invariant solved for taxes. When gross or net is also
-    missing that cannot be computed: taxes are 0, and the missing one of
-    gross/net is back-filled from the invariant (both missing drops the lot).
+    reconciliation invariant solved for taxes. Gross and net must both be
+    present; a residual below -$1 means the figures are inconsistent.
     """
     pending = _is_missing(row[8])
     price = _required_number(row, 2, header)
-    quantity = int(_required_number(row, 4, header))
+    quantity = _required_quantity(row, 4, header)
     fees = _required_number(row, 7, header)
-    strike = price * quantity
-    gross_raw, net_raw = _parse_number(row[9]), _parse_number(row[10])
-    taxes = 0.0
+    gross = _required_number(row, 9, header)
+    net = _required_number(row, 10, header)
     if pending:
-        if gross_raw is None and net_raw is None:
-            raise _MissingFieldError(header[9])
-        if gross_raw is None:
-            gross_raw = (net_raw or 0.0) + strike + fees
-        elif net_raw is None:
-            net_raw = gross_raw - strike - fees
-        else:
-            taxes = max(0.0, round(gross_raw - strike - fees - net_raw, 2))
+        residual = gross - price * quantity - fees - net
+        if residual < -_PROVISIONAL_RESIDUAL_FLOOR:
+            raise _InvalidFieldError(
+                header[10],
+                f"inconsistent provisional figures (gross - strike*shares - fees - net "
+                f"= {residual:.2f})",
+            )
+        taxes = max(0.0, round(residual, 2))
     else:
         taxes = _required_number(row, 8, header)
-    gross = _required_number(row, 9, header) if gross_raw is None else gross_raw
-    net = _required_number(row, 10, header) if net_raw is None else net_raw
     lot = UbsExerciseLot(
         grant_number=row[0].strip(),
         grant_date=_required_date(row, 1, header),
         grant_price=price,
-        grant_quantity=_optional_int(row[3]),
+        grant_quantity=_optional_int(row[3], header[3]),
         execution_quantity=quantity,
-        open_quantity=_optional_int(row[5]),
-        cancel_quantity=_optional_int(row[6]),
+        open_quantity=_optional_int(row[5], header[5]),
+        cancel_quantity=_optional_int(row[6], header[6]),
         total_fees=fees,
         total_taxes=taxes,
         gross_proceeds=gross,
@@ -363,43 +392,57 @@ def _build_lot(row: list[str], header: list[str]) -> tuple[UbsExerciseLot, bool]
     return lot, pending
 
 
+_PROVISIONAL_RESIDUAL_FLOOR = 1.0  # dollars
+
 _PROVISIONAL_WARNING = (
     "UBS has not reported taxes for this order yet; using a provisional estimate "
-    "(gross - net - fees). Re-import the settled report to replace it."
+    "(gross - strike*shares - fees - net). Re-import the settled report to replace it."
 )
 
 
 def _build_lots(
     lot_rows: list[list[str]], header: list[str]
 ) -> tuple[tuple[UbsExerciseLot, ...], tuple[str, ...], bool]:
-    """Build each lot; a lot missing a required cell is dropped with a
-    warning naming its row (1-based within the Order Summary) and column.
-    The last value is True when any lot's taxes are provisional."""
+    """Build every lot. Any lot with a missing or invalid required cell drops
+    the WHOLE order (a partial order could replace a complete stored one):
+    raises :class:`UbsActivityParseError` naming each row and column. The last
+    value is True when any lot's taxes are provisional."""
     lots: list[UbsExerciseLot] = []
     warnings: list[str] = []
+    problems: list[str] = []
     provisional = False
     for number, row in enumerate(lot_rows, start=1):
         try:
             lot, pending = _build_lot(row, header)
-        except _MissingFieldError as exc:
-            warnings.append(f"Order Summary row {number} skipped: {exc}.")
+        except (_MissingFieldError, _InvalidFieldError) as exc:
+            problems.append(f"Order Summary row {number}: {exc}")
             continue
         lots.append(lot)
         if pending:
             provisional = True
             warnings.append(f"Order Summary row {number}: {_PROVISIONAL_WARNING}")
+    if problems:
+        raise UbsActivityParseError(
+            "Order skipped (a partial order is never stored): " + "; ".join(problems) + "."
+        )
     return tuple(lots), tuple(warnings), provisional
 
 
-def _validate_lots(order: UbsActivityOrder) -> None:
+def _validate_settled_lots(
+    reference_number: str, lots: tuple[UbsExerciseLot, ...], lot_rows: list[list[str]]
+) -> None:
     """Enforce the reconciliation invariant documented in the module
-    docstring, per lot, with a 1-cent tolerance for float rounding."""
-    for lot in order.lots:
+    docstring on every SETTLED lot, with a 1-cent tolerance for float
+    rounding. A provisional lot (Total Taxes "N/A") has no reported tax to
+    check; its own residual check lives in :func:`_build_lot`."""
+    for lot, row in zip(lots, lot_rows, strict=True):
+        if _is_missing(row[8]):
+            continue
         expected_net = lot.gross_proceeds - lot.strike_cost - lot.total_fees - lot.total_taxes
         if abs(expected_net - lot.net_proceeds) > _NET_PROCEEDS_TOLERANCE:
             raise UbsActivityParseError(
                 f"Net proceeds reconciliation failed for grant {lot.grant_number!r} "
-                f"(order {order.reference_number!r}): reported net_proceeds="
+                f"(order {reference_number!r}): reported net_proceeds="
                 f"{lot.net_proceeds:.2f}, but gross_proceeds({lot.gross_proceeds:.2f}) - "
                 f"strike_cost({lot.strike_cost:.2f}) - total_fees({lot.total_fees:.2f}) - "
                 f"total_taxes({lot.total_taxes:.2f}) = {expected_net:.2f}."
@@ -423,16 +466,13 @@ def _build_order(
         )
 
     lots, warnings, provisional = _build_lots(lot_rows, lot_header)
-    if not lots:
-        raise UbsActivityParseError(
-            "Every Order Summary row was skipped for missing values: " + " ".join(warnings)
-        )
-    order = UbsActivityOrder(
+    _validate_settled_lots(order_row[0].strip(), lots, lot_rows)
+    return UbsActivityOrder(
         reference_number=order_row[0].strip(),
         source=order_row[1].strip(),
         entry_date=_required_date(order_row, 2, order_header),
         execution_date=_required_date(order_row, 3, order_header),
-        quantity=int(_required_number(order_row, 4, order_header)),
+        quantity=_required_quantity(order_row, 4, order_header),
         order_type=order_row[5].strip(),
         transaction_type=transaction_type,
         limit_price=_parse_optional_money(order_row[7]),
@@ -440,14 +480,11 @@ def _build_order(
         entered_through=order_row[9].strip(),
         proceeds_method=order_row[10].strip(),
         funds_available_date=_parse_optional_date(order_row[11]),
-        total_shares_delivered=_optional_int(order_row[12]),
+        total_shares_delivered=_optional_int(order_row[12], order_header[12]),
         lots=lots,
         warnings=warnings,
         taxes_provisional=provisional,
     )
-    if not provisional:  # a provisional tax is derived from net, so it cannot cross-check it
-        _validate_lots(order)
-    return order
 
 
 # ---------------------------------------------------------------------------

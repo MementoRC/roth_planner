@@ -29,6 +29,7 @@ from engine.ubs_activity_csv import (
 )
 from engine.ubs_activity_store import (
     UbsActivityStoreError,
+    ignored_provisional_orders,
     load_ubs_orders,
     merge_ubs_orders,
     save_ubs_orders,
@@ -170,17 +171,27 @@ def import_option_exercise_files(
 def save_orders_only(orders: list[UbsActivityOrder]) -> list[Notice]:
     """Merge *orders* into the stored ones without touching the YTD snapshot."""
     try:
-        merged = merge_ubs_orders(load_ubs_orders(), orders)
+        existing = load_ubs_orders()
+        merged = merge_ubs_orders(existing, orders)
         save_ubs_orders(merged)
     except UbsActivityStoreError as exc:
         return [("error", f"Exercise orders not imported: the stored data is unreadable ({exc}).")]
-    return [
+    notices: list[Notice] = [
+        (
+            "warning",
+            f"Order {o.reference_number} ignored: a settled version is already stored and "
+            "this upload has provisional taxes.",
+        )
+        for o in ignored_provisional_orders(existing, orders)
+    ]
+    notices.append(
         (
             "success",
             f"Now storing {len(merged)} exercise order(s); the YTD import applies them "
             "to this year's income.",
         )
-    ]
+    )
+    return notices
 
 
 def render_option_exercise_import(
