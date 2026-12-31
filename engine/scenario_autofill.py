@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from engine.aca import aca_ceiling_magi, is_pre_medicare_age, present_household_ages
+from engine.earnings import projected_wages
 from engine.ira import (
     calc_rmd,
     inherited_ira_drain,
@@ -434,6 +435,10 @@ def _auto_fill_core(
         # above the schedule still consume bracket and MAGI room.
         nqo_ytd = ytd_year.nqo_exercise_ytd if ytd_year is not None else 0.0
         opt = max(hh.option_income(year), nqo_ytd)
+        # Projected part-time wages are W-2 ordinary income like opt; mirrors
+        # run_scenario (engine/earnings.py: base year adds only the excess over YTD).
+        _dead = surv.who_dies if survivor_active and surv is not None else None
+        opt += sum(projected_wages(hh, year, ytd_year, (_dead != "you", _dead != "spouse")))
 
         # SS: the one shared home of the widow(er) rules, so auto-fill sizes room
         # against the same survivor income the projection produces (issue #597).

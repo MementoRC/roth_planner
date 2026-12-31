@@ -178,6 +178,8 @@ def build_user_defaults_session_updates(
             "your_aca": "spouse_aca",
             "your_defer_first_rmd": "spouse_defer_first_rmd",
             "your_first_roth_year": "spouse_first_roth_year",
+            "your_part_time_wages": "spouse_part_time_wages",
+            "your_part_time_wages_end_age": "spouse_part_time_wages_end_age",
             "your_has_workplace_plan": "spouse_has_workplace_plan",
         }
         for file_k, sess_k in spouse_field_map.items():

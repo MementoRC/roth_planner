@@ -36,6 +36,30 @@ def rmd_age_kwargs(state: Mapping[str, Any], person: str) -> dict[str, Any]:
     return {f"{person}_rmd_start_age": value, f"{person}_rmd_age_chosen": chosen}
 
 
+def non_negative_number(value: Any) -> float:
+    """A finite, non-negative number from untrusted state; anything else is 0."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return 0.0
+    return max(float(value), 0.0)
+
+
+PART_TIME_WAGE_KEYS: tuple[str, ...] = (
+    "your_part_time_wages",
+    "your_part_time_wages_end_age",
+    "spouse_part_time_wages",
+    "spouse_part_time_wages_end_age",
+)
+
+
+def part_time_wage_kwargs(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Household projected part-time wage kwargs from session state (bad values -> 0)."""
+    out: dict[str, Any] = {}
+    for key in PART_TIME_WAGE_KEYS:
+        number = non_negative_number(state.get(key, 0))
+        out[key] = int(number) if key.endswith("_end_age") else number
+    return out
+
+
 @dataclass
 class InheritedIRA:
     """A non-spousal inherited IRA subject to the SECURE Act 10-year rule.
@@ -219,6 +243,13 @@ class Household:
     your_first_roth_year: int | None = None
     spouse_first_roth_year: int | None = None
 
+    # Projected part-time W-2 wages ($/yr, today's dollars, not indexed), earned in
+    # every year through the end age (inclusive). 0 = none. See engine/earnings.py.
+    your_part_time_wages: float = 0.0
+    your_part_time_wages_end_age: int = 0
+    spouse_part_time_wages: float = 0.0
+    spouse_part_time_wages_end_age: int = 0
+
     # Social Security (monthly at FRA 67)
     your_ss_fra: float = _D["your_ss_fra"]  # $/month at FRA
     spouse_ss_fra: float = _D["spouse_ss_fra"]
@@ -390,6 +421,27 @@ class Household:
 
     def spouse_age_in(self, year: int) -> int:
         return self.spouse_age + (year - self.base_year)
+
+    def part_time_wages(self, person: str, year: int) -> float:
+        """*person*'s ("you"/"spouse") projected W-2 wages in *year*: the amount in
+        every year from base_year while the age at year end is <= the end age."""
+        if person == "you":
+            amount, end_age, age = (
+                self.your_part_time_wages,
+                self.your_part_time_wages_end_age,
+                self.your_age_in(year),
+            )
+        else:
+            if self.filing_status == "Single":
+                return 0.0
+            amount, end_age, age = (
+                self.spouse_part_time_wages,
+                self.spouse_part_time_wages_end_age,
+                self.spouse_age_in(year),
+            )
+        if year < self.base_year or age > end_age:
+            return 0.0
+        return max(float(amount), 0.0)
 
     def your_ss_at_70(self) -> float:
         """Annual SS benefit at the configured claim age, capped at age 70.

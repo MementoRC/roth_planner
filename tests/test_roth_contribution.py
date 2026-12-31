@@ -154,6 +154,43 @@ class TestCatchupAndCompensation:
         assert res.persons[0].allowed == 7_500.0
 
 
+class TestRoundUpIsFloatSafe:
+    def test_float_noise_above_a_multiple_of_ten_does_not_add_ten(self) -> None:
+        noisy = (0.1 + 0.2) * 10_000
+        assert noisy > 3_000.0  # the float-noise case the old ceil got wrong
+        assert rc.round_up_to_10(noisy) == 3_000.0
+
+    @pytest.mark.parametrize(
+        ("amount", "expected"),
+        [(4_300.0, 4_300.0), (4_300.01, 4_310.0), (4_309.99, 4_310.0), (10.0, 10.0)],
+    )
+    def test_rounds_up_to_the_next_ten(self, amount: float, expected: float) -> None:
+        assert rc.round_up_to_10(amount) == expected
+
+    @pytest.mark.parametrize(
+        ("magi", "expected"),
+        [(245_000, 6_020.0), (247_000, 4_300.0), (250_000, 1_720.0), (251_990, 200.0)],
+    )
+    def test_exact_multiples_of_ten_stay_exact(self, magi: float, expected: float) -> None:
+        assert rc.phase_out(magi, 242_000.0, 252_000.0, 8_600.0) == expected
+
+
+class TestCatchupAgeIsYearEnd:
+    def test_catchup_starts_in_the_year_the_person_turns_50(self) -> None:
+        from engine.scenario import run_scenario
+        from engine.scenario_types import ConversionPlan
+
+        hh = Household(base_year=2026, your_age=49, spouse_age=49, cpi_assumption=0.0, grants=[])
+        years = run_scenario(hh, ConversionPlan(), end_age=51).years
+        assert [y.your_age for y in years[:2]] == [49, 50]
+        assert hh.base_year - hh.your_age == 1977  # birth year: age is the age at Dec 31
+        limits = [
+            _by_person(rc.roth_contribution_for_year(hh, y, _wages(100_000, 100_000)))["you"].limit
+            for y in years[:2]
+        ]
+        assert limits == [7_500.0, 7_500.0 + rc.catchup_50_for_year(2027)]
+
+
 class TestRothMagi:
     def test_large_conversion_alone_does_not_phase_out(self) -> None:
         yr = _yr(magi=600_000, your_conversion=500_000.0)

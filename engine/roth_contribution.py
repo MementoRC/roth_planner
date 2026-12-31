@@ -13,18 +13,19 @@ Roth Eligibility page does the same from a 1040 AGI less conversions. Foreign
 earned income exclusion is not modelled (the projection has none).
 
 Compensation (§219(f)(1)) = wages + net self-employment income + option-exercise
-(W-2) income. The projection forecasts no wages, so wages and 1099-NEC come from
-the YTD snapshot (base year only) and option income comes from the exercise
-schedule; grants carry no owner, so forecast option income is attributed to
-"you" except the realized YTD exercises, which follow their owner. Unattributed
-YTD wages/NEC are likewise attributed to "you".
+(W-2) income. Wages are each person's projected part-time wages (engine/earnings.py)
+plus, in the base year, the YTD wages; 1099-NEC comes from the YTD snapshot (base
+year only) and option income from the exercise schedule. Grants carry no owner,
+so forecast option income is attributed to "you" except the realized YTD
+exercises, which follow their owner. Unattributed YTD wages/NEC are likewise
+attributed to "you".
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
+from engine.earnings import owned_ytd
 from engine.room_lines import living_flags
 from engine.scenario_types import YearResult
 from engine.tax_indexing import DEFAULT_CPI, index_value_floor, index_value_nearest
@@ -104,11 +105,22 @@ def roth_phaseout_for_year(
     return (float(low), float(high))
 
 
+def round_up_to_10(amount: float) -> float:
+    """Round *amount* UP to the next multiple of $10, float-safe.
+
+    The amount is first rounded to whole cents, so float noise just above an
+    exact multiple of $10 (e.g. 3000.0000000000005) cannot add an extra $10;
+    the ceiling is then taken in integer cents.
+    """
+    cents = round(amount * 100)
+    return float(-(-cents // 1_000) * 10)
+
+
 def phase_out(magi: float, lower: float, upper: float, limit: float) -> float:
     """Reduce limit linearly between lower and upper MAGI thresholds.
 
     Rounding per IRS Pub 590-A worksheet:
-    - Round UP to the next $10 (math.ceil, not banker's round).
+    - Round UP to the next $10 (not banker's round), see round_up_to_10.
     - If the result is positive but less than $200, raise it to $200 (minimum floor).
     - A fully-phased-out result of $0.0 stays $0 (floor does not apply).
     """
@@ -116,12 +128,11 @@ def phase_out(magi: float, lower: float, upper: float, limit: float) -> float:
         return limit
     if magi >= upper:
         return 0.0
-    reduced = limit * (upper - magi) / (upper - lower)
-    rounded = math.ceil(reduced / 10) * 10
+    rounded = round_up_to_10(limit * (upper - magi) / (upper - lower))
     # Apply $200 floor only for a positive (partially-phased-out) result.
     if 0 < rounded < 200:
-        rounded = 200
-    return float(rounded)
+        rounded = 200.0
+    return rounded
 
 
 def roth_allowed(
@@ -183,22 +194,20 @@ def roth_magi_for_year(yr: YearResult, ytd: YTDSnapshot | None = None) -> float:
     return max(0.0, yr.magi - conversions - muni)
 
 
-def _owned(ytd: YTDSnapshot, owner: str, field_name: str) -> float:
-    """*owner*'s share of a YTD field; an unattributed snapshot belongs to "you"."""
-    if ytd.by_owner:
-        return ytd.owner_value(owner, field_name)
-    return float(getattr(ytd, field_name)) if owner == "you" else 0.0
-
-
 def compensation_for_year(yr: YearResult, ytd: YTDSnapshot | None = None) -> tuple[float, float]:
-    """``(you, spouse)`` compensation: wages + net SE income + option-exercise income."""
+    """``(you, spouse)`` compensation: wages + net SE income + option-exercise income.
+
+    ``yr.your_wages`` / ``yr.spouse_wages`` are the projected wages beyond the YTD
+    wages (engine/earnings.py), so adding them to the YTD figures counts once."""
     if ytd is None:
-        return max(yr.option_income, 0.0), 0.0
-    spouse_nqo = max(_owned(ytd, "spouse", "nqo_exercise_ytd"), 0.0)
+        return max(yr.option_income + yr.your_wages, 0.0), max(yr.spouse_wages, 0.0)
+    spouse_nqo = max(owned_ytd(ytd, "spouse", "nqo_exercise_ytd"), 0.0)
     # Realized exercises can exceed the schedule; the larger one is the year's income.
     options = max(yr.option_income, max(ytd.nqo_exercise_ytd, 0.0))
-    you = _owned(ytd, "you", "wages_ytd") + _owned(ytd, "you", "nec_income_ytd")
-    spouse = _owned(ytd, "spouse", "wages_ytd") + _owned(ytd, "spouse", "nec_income_ytd")
+    you = owned_ytd(ytd, "you", "wages_ytd") + owned_ytd(ytd, "you", "nec_income_ytd")
+    spouse = owned_ytd(ytd, "spouse", "wages_ytd") + owned_ytd(ytd, "spouse", "nec_income_ytd")
+    you += yr.your_wages
+    spouse += yr.spouse_wages
     return max(you + options - spouse_nqo, 0.0), max(spouse + spouse_nqo, 0.0)
 
 

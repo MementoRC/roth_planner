@@ -161,6 +161,18 @@ SCALAR_REGISTRY: tuple[ScalarSpec, ...] = (
     ),
     ScalarSpec("spouse_first_roth_year", None, "per_person"),
     ScalarSpec(
+        "your_part_time_wages",
+        0,
+        "per_person",
+        note=(
+            "Projected part-time W-2 wages ($/yr) earned every year through "
+            "your_part_time_wages_end_age; 0 = none (engine/earnings.py)."
+        ),
+    ),
+    ScalarSpec("your_part_time_wages_end_age", 0, "per_person"),
+    ScalarSpec("spouse_part_time_wages", 0, "per_person"),
+    ScalarSpec("spouse_part_time_wages_end_age", 0, "per_person"),
+    ScalarSpec(
         "_stock_ticker",
         "ACME",
         "joint",

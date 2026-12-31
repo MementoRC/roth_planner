@@ -49,6 +49,8 @@ def apply_single_filer(hh: Household) -> Household:
         spouse_ss_fra=0.0,
         spouse_aca_enrolled=False,
         spouse_has_workplace_plan=False,
+        spouse_part_time_wages=0.0,
+        spouse_part_time_wages_end_age=0,
     )
 
 

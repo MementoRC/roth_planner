@@ -271,12 +271,20 @@ def _capital_gain_lines(ytd: YTDSnapshot | None) -> list[StackLine]:
     ]
 
 
+def _wages_lines(yr: YearResult, ytd: YTDSnapshot | None) -> list[StackLine]:
+    """Wages: YTD wages done, projected part-time wages above them remaining.
+    A forecast year without projected wages has no wages line."""
+    projected = yr.your_wages + yr.spouse_wages
+    if ytd is None:
+        return [_forecast("wages", "Wages", projected)] if projected > 0.0 else []
+    return [StackLine("wages", "Wages", ytd.wages_ytd, projected)]
+
+
 def _actual_income_lines(ytd: YTDSnapshot | None) -> list[StackLine]:
     """Actual-only ordinary lines (and the negative above-the-line adjustments)."""
     if ytd is None:
         return []
     return [
-        StackLine("wages", "Wages", ytd.wages_ytd, 0.0),
         StackLine("nec", "1099-NEC", ytd.nec_income_ytd, 0.0),
         StackLine("interest", "Interest", ytd.interest_ytd, 0.0),
         StackLine("crypto_income", "Crypto income", ytd.crypto_income_ytd, 0.0),
@@ -389,6 +397,7 @@ def _stack_lines(
             yr.extra_withdrawal + yr.spouse_extra_withdrawal,
         ),
         _forecast("roth_earnings", "Roth-earnings income", yr.roth_earnings_income),
+        *_wages_lines(yr, ytd),
         *_actual_income_lines(ytd),
         *_dividend_lines(yr, ytd),
         *_capital_gain_lines(ytd),
