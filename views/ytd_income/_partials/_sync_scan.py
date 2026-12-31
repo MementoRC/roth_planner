@@ -1064,7 +1064,8 @@ def _import_ubs_orders(
     say(
         "success",
         md_dollars(
-            f"Imported {len(new_orders)} exercise order(s); now storing {len(merged)}: "
+            f"Imported {len(new_orders) - len(ignored)} exercise order(s); "
+            f"now storing {len(merged)}: "
             f"bargain element {fmt_dollars(total_bargain)}, "
             f"federal withholding {fmt_dollars(total_withholding)}."
         ),

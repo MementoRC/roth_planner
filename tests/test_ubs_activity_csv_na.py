@@ -5,15 +5,24 @@ All fixtures are SYNTHETIC.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+from unittest.mock import MagicMock, patch
+
 import pytest
 
-from engine.ubs_activity_csv import UbsActivityParseError, parse_ubs_activity_text
+from engine.ubs_activity_csv import (
+    UbsActivityParseError,
+    parse_ubs_activity_text,
+    withholding_matches_expected_blend,
+)
 from engine.ubs_activity_store import (
     ignored_provisional_orders,
     merge_ubs_orders,
     order_from_dict,
     order_to_dict,
 )
+from engine.ubs_exercise_ytd import apply_ubs_exercise_income
+from models.ytd_income import YTDSnapshot
 from tests.test_ubs_activity_csv import (
     _BASIC_LOT_ROW,
     _BASIC_ORDER_ROW,
@@ -23,6 +32,7 @@ from tests.test_ubs_activity_csv import (
     _ORDER_HEADER,
     _wrap,
 )
+from views.ytd_income._partials import _sync_scan as sync_scan_mod
 
 
 def _fixture(order_row: str = _BASIC_ORDER_ROW, *lot_rows: str, order_header: str = _ORDER_HEADER):
@@ -162,6 +172,89 @@ def test_settled_reupload_replaces_provisional_but_not_vice_versa() -> None:
     assert merge_ubs_orders([provisional], [settled]) == [settled]
     assert merge_ubs_orders([settled], [provisional]) == [settled]
     assert merge_ubs_orders([provisional], [provisional]) == [provisional]
+
+
+@pytest.mark.parametrize("settled_first", [True, False])
+def test_settled_beats_provisional_within_one_batch(settled_first: bool) -> None:
+    provisional = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _PENDING_LOT))
+    settled = parse_ubs_activity_text(_fixture())
+    batch = [settled, provisional] if settled_first else [provisional, settled]
+    assert merge_ubs_orders([], batch) == [settled]
+    assert ignored_provisional_orders([], batch) == [provisional]
+
+
+@pytest.mark.parametrize("stored_settled", [True, False])
+def test_corrected_settled_in_batch_with_provisional_is_not_skipped(stored_settled: bool) -> None:
+    provisional = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _PENDING_LOT))
+    old = parse_ubs_activity_text(_fixture())
+    corrected = parse_ubs_activity_text(
+        _fixture(_BASIC_ORDER_ROW.replace('"3/15/2026"', '"3/14/2026"', 1))
+    )
+    assert corrected != old
+    stored = [old] if stored_settled else [provisional]
+    assert merge_ubs_orders(stored, [provisional, corrected]) == [corrected]
+
+
+_ZERO_SPREAD_LOT = (
+    _BASIC_LOT_ROW.replace('"1,067.44"', '"N/A"')
+    .replace('"7,200.15"', '"3,600.00"')
+    .replace('"2,524.71"', '"-8.00"')
+)
+
+
+def test_zero_spread_provisional_order_never_raises() -> None:
+    order = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _ZERO_SPREAD_LOT))
+    assert order.bargain_element == 0.0
+    assert withholding_matches_expected_blend(order) is True
+    assert apply_ubs_exercise_income(YTDSnapshot(tax_year=2026), [order]) is not None
+
+
+def test_provisional_withholding_mismatch_is_labelled_provisional_not_observed() -> None:
+    lot = _PENDING_LOT.replace('"2,524.71"', '"2,000.00"')
+    order = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, lot))
+    assert not withholding_matches_expected_blend(order)
+    text = " ".join(apply_ubs_exercise_income(YTDSnapshot(tax_year=2026), [order]))
+    assert "provisional" in text
+    assert "observed" not in text
+    assert "Social Security" not in text
+
+
+def test_provisional_parse_warning_shows_the_rounded_estimate() -> None:
+    order = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _PENDING_LOT))
+    assert "1,067.44" in order.warnings[0]
+
+
+def test_ytd_import_with_zero_spread_saves_companions_and_counts_only_imported() -> None:
+    zero = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _ZERO_SPREAD_LOT))
+    companion = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW.replace("FA2099", "FA2098")))
+    settled = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW.replace("FA2099", "FA2097")))
+    provisional = parse_ubs_activity_text(
+        _fixture(_BASIC_ORDER_ROW.replace("FA2099", "FA2097"), _PENDING_LOT)
+    )
+    mock_st = MagicMock()
+    state: dict = {"ytd_snapshot": YTDSnapshot(tax_year=2026)}
+    mock_st.session_state.get.side_effect = lambda key, default=None: state.get(key, default)
+    mock_st.session_state.__setitem__.side_effect = state.__setitem__
+    mock_st.session_state.__contains__.side_effect = state.__contains__
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sync_scan_mod, "st", mock_st))
+        stack.enter_context(patch.object(sync_scan_mod, "load_ubs_orders", return_value=[settled]))
+        mock_save = stack.enter_context(patch.object(sync_scan_mod, "save_ubs_orders"))
+        stack.enter_context(patch.object(sync_scan_mod, "derive_brokerage_totals", return_value={}))
+        stack.enter_context(
+            patch.object(sync_scan_mod, "correct_ubs_option_basis", return_value=({}, []))
+        )
+        stack.enter_context(patch.object(sync_scan_mod, "apply_brokerage_totals"))
+        stack.enter_context(patch.object(sync_scan_mod, "save_ytd_snapshot"))
+        stack.enter_context(
+            patch.object(sync_scan_mod, "auto_deselect_manual_entry", return_value=True)
+        )
+        notices = sync_scan_mod._import_ubs_orders([zero, companion, provisional], {})
+    saved = {o.reference_number for o in mock_save.call_args.args[0]}
+    assert {zero.reference_number, companion.reference_number} <= saved
+    success = next(text for kind, text in notices if kind == "success")
+    assert "Imported 2 exercise order(s)" in success
+    assert not any(kind == "error" for kind, _ in notices)
 
 
 def test_every_row_dropped_is_rejected() -> None:

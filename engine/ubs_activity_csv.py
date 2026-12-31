@@ -420,7 +420,10 @@ def _build_lots(
         lots.append(lot)
         if pending:
             provisional = True
-            warnings.append(f"Order Summary row {number}: {_PROVISIONAL_WARNING}")
+            warnings.append(
+                f"Order Summary row {number}: {_PROVISIONAL_WARNING} "
+                f"Provisional taxes: {lot.total_taxes:,.2f}."
+            )
     if problems:
         raise UbsActivityParseError(
             "Order skipped (a partial order is never stored): " + "; ".join(problems) + "."
@@ -674,15 +677,21 @@ def federal_withholding(
     return order.bargain_element * supplemental_rate
 
 
-def observed_withholding_rate(order: UbsActivityOrder) -> float:
+_MIN_SPREAD = 0.01  # dollars; below this a withholding rate is meaningless
+
+
+def observed_withholding_rate(order: UbsActivityOrder) -> float | None:
     """Return the BLENDED withholding rate UBS actually applied to *order*:
     total_taxes summed across every lot, divided by the order's total bargain
     element. Compare against ``FEDERAL_SUPPLEMENTAL_RATE + SOCIAL_SECURITY_RATE
     + MEDICARE_RATE`` (or use :func:`withholding_matches_expected_blend`) --
     never assume it equals that sum outright; see the module docstring's
     Social Security wage-base caveat for why it can legitimately differ.
+    ``None`` when the order's spread is (near) zero: there is no rate to report.
     """
     total_taxes = sum(lot.total_taxes for lot in order.lots)
+    if abs(order.bargain_element) < _MIN_SPREAD:
+        return None
     return total_taxes / order.bargain_element
 
 
@@ -693,5 +702,8 @@ def withholding_matches_expected_blend(order: UbsActivityOrder, tolerance: float
     (see module docstring) or the export is otherwise anomalous -- callers
     should not treat False as necessarily a parse defect.
     """
+    observed = observed_withholding_rate(order)
+    if observed is None:  # no spread: nothing to compare
+        return True
     expected_blend = FEDERAL_SUPPLEMENTAL_RATE + SOCIAL_SECURITY_RATE + MEDICARE_RATE
-    return abs(observed_withholding_rate(order) - expected_blend) <= tolerance
+    return abs(observed - expected_blend) <= tolerance
