@@ -218,6 +218,25 @@ ANCHORS: dict[int, dict[str, dict[str, Any]]] = {
     },
 }
 
+# Tax year 2026: layout taken from the IRS DRAFT 2026 Form 1040 (created
+# 2026-08-19), NOT yet checked against a real 2026 export. Same as 2025 except
+# total tax: line 24 is split into 24a ("Add lines 22 and 23. This is your total
+# tax"), 24b (new, from Form 1062) and 24c ("Add lines 24a and 24b"), so the
+# total is read from 24c. 24c is required text: if absent the field is 0.0 (no
+# fallback to 24a, which would understate tax when 24b is nonzero). New line
+# 11b ("Amount from line 11a") cannot match the AGI anchor, which is keyed on
+# "This is your adjusted gross income".
+_TOTAL_TAX_2026_REGEX = r"Add lines 24a and 24b" + _LEADER + _line_skip("24") + _AMOUNT
+ANCHORS[2026] = {
+    **ANCHORS[2025],
+    "total_federal_tax": {
+        "form": "f1040_p2",
+        "line": "24c",
+        "regex": _TOTAL_TAX_2026_REGEX,
+        "optional": True,
+    },
+}
+
 SUPPORTED_YEARS = frozenset(ANCHORS.keys())
 
 # ---------------------------------------------------------------------------
