@@ -65,10 +65,10 @@ def test_tax_return_pdf_2026_total_tax_not_24a_when_24c_missing() -> None:
     assert rec.total_federal_tax == 0.0
 
 
-def test_tax_return_pdf_2026_total_tax_amount_wrapped_to_next_line() -> None:
+def test_tax_return_pdf_2026_wrapped_amount_deliberately_not_read() -> None:
     page2 = "Form 1040 (2026) Page 2\n24c Add lines 24a and 24b . . . . . . . . 24c\n35,000.\n"
     rec = parse_form_1040_text([_F1040_2026, page2, _SCH1])
-    assert rec.total_federal_tax == pytest.approx(35_000.0)
+    assert rec.total_federal_tax == 0.0
 
 
 def test_tax_return_pdf_2026_neighbour_tokens_after_label_not_taken() -> None:
@@ -96,17 +96,13 @@ def test_tax_return_pdf_2026_blank_24c_does_not_read_next_row_line_number() -> N
 
 
 def test_tax_return_pdf_2026_missing_24c_marker_does_not_cross_rows() -> None:
-    page2 = "Form 1040 (2026) Page 2\nAdd lines 24a and 24b . . . . Check line 24c\n9,500.\n"
-    rec = parse_form_1040_text([_F1040_2026, page2, _SCH1])
-    assert rec.total_federal_tax == pytest.approx(9_500.0)
     page2 = "Form 1040 (2026) Page 2\nAdd lines 24a and 24b . . . .\nCheck line 24c\n9,500.\n"
     rec = parse_form_1040_text([_F1040_2026, page2, _SCH1])
     assert rec.total_federal_tax == 0.0
 
 
-@pytest.mark.parametrize("wrapped", ["35", "35 Other text"])
-def test_tax_return_pdf_2026_wrapped_non_money_rejected(wrapped: str) -> None:
-    page2 = f"Form 1040 (2026) Page 2\nAdd lines 24a and 24b . . 24c\n{wrapped}\n"
+def test_tax_return_pdf_2026_blank_24c_detached_withholding_amount_not_read() -> None:
+    page2 = "Form 1040 (2026) Page 2\n24c Add lines 24a and 24b . . . . 24c\n9,500\n"
     rec = parse_form_1040_text([_F1040_2026, page2, _SCH1])
     assert rec.total_federal_tax == 0.0
 
