@@ -234,7 +234,8 @@ ANCHORS: dict[int, dict[str, dict[str, Any]]] = {
 # cannot be told apart from a line 25 (withholding) value after a blank 24c.
 _TOTAL_TAX_2026_REGEX = r"Add lines 24a and 24b[^\n]{0,120}?(?<!\w)24c" + _LEADER + _AMOUNT
 ANCHORS[2026] = {
-    **ANCHORS[2025],
+    # Copy each nested anchor so mutating 2026 never changes the 2025 map.
+    **{key: dict(value) for key, value in ANCHORS[2025].items()},
     "total_federal_tax": {
         "form": "f1040_p2",
         "line": "24c",
