@@ -105,6 +105,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -346,17 +347,22 @@ def _data_rows(block: list[list[str]]) -> list[list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def _build_lot(row: list[str], header: list[str]) -> tuple[UbsExerciseLot, bool]:
+def _build_lot(
+    row: list[str], header: list[str], withholding_rate: float | None = None
+) -> tuple[UbsExerciseLot, str | None]:
     """Price, execution quantity, fees, taxes, gross and net proceeds are all
     required: the reconciliation invariant reads every one of them, and an
     absent fee is not known to be zero. grant/open/cancel quantity are not
     read by any math, so a missing one counts as 0.
 
     Exception: Total Taxes "N/A" means UBS has not settled the order yet. The
-    lot's taxes are then PROVISIONAL (second return value True):
-    ``max(0, gross - strike - fees - net)`` rounded to cents, i.e. the
-    reconciliation invariant solved for taxes. Gross and net must both be
-    present; a residual below -$1 means the figures are inconsistent.
+    lot's taxes are then PROVISIONAL (second return value is the basis note,
+    else None). While taxes are N/A UBS has usually NOT deducted them, so the
+    residual ``gross - strike - fees - net`` is ~0 and the estimate is
+    ``bargain * rate`` (see :func:`_resolve_rate`). A clearly positive residual
+    (> $1) means UBS already deducted tax: the residual is then the better
+    number. Gross and net must both be present; a residual below -$1 means the
+    figures are inconsistent.
     """
     pending = _is_missing(row[8])
     price = _required_number(row, 2, header)
@@ -364,15 +370,30 @@ def _build_lot(row: list[str], header: list[str]) -> tuple[UbsExerciseLot, bool]
     fees = _required_number(row, 7, header)
     gross = _required_number(row, 9, header)
     net = _required_number(row, 10, header)
+    note: str | None = None
     if pending:
-        residual = gross - price * quantity - fees - net
+        residual = round(gross - price * quantity - fees - net, 2)
         if residual < -_PROVISIONAL_RESIDUAL_FLOOR:
             raise _InvalidFieldError(
                 header[10],
                 f"inconsistent provisional figures (gross - strike*shares - fees - net "
                 f"= {residual:.2f})",
             )
-        taxes = max(0.0, round(residual, 2))
+        if residual > _PROVISIONAL_RESIDUAL_FLOOR:
+            taxes = round(residual, 2)
+            note = (
+                "UBS has not reported taxes for this order yet; provisional estimate = "
+                "gross - strike*shares - fees - net (UBS had already deducted tax). "
+                "Re-import the settled report to replace it."
+            )
+        else:
+            rate, source = _resolve_rate(withholding_rate)
+            taxes = max(0.0, round((gross - price * quantity) * rate, 2))
+            note = (
+                "UBS has not reported taxes for this order yet; provisional estimate = "
+                f"bargain \u00d7 {rate:.1%} ({source}). "
+                "Re-import the settled report to replace it."
+            )
     else:
         taxes = _required_number(row, 8, header)
     lot = UbsExerciseLot(
@@ -389,19 +410,30 @@ def _build_lot(row: list[str], header: list[str]) -> tuple[UbsExerciseLot, bool]
         net_proceeds=net,
         funds_available_date=_parse_optional_date(row[11]),
     )
-    return lot, pending
+    return lot, note
 
 
 _PROVISIONAL_RESIDUAL_FLOOR = 1.0  # dollars
 
-_PROVISIONAL_WARNING = (
-    "UBS has not reported taxes for this order yet; using a provisional estimate "
-    "(gross - strike*shares - fees - net). Re-import the settled report to replace it."
-)
+# Federal supplemental 22% + Social Security 6.2% + Medicare 1.45% = 29.65%.
+DEFAULT_UBS_WITHHOLDING_RATE = FEDERAL_SUPPLEMENTAL_RATE + SOCIAL_SECURITY_RATE + MEDICARE_RATE
+_MIN_OBSERVED_RATE = 0.10
+_MAX_OBSERVED_RATE = 0.60
+
+_SOURCE_OBSERVED = "rate from your last settled order"
+_SOURCE_DEFAULT = "default 22% + 6.2% + 1.45%"
+
+
+def _resolve_rate(observed: float | None) -> tuple[float, str]:
+    """The withholding rate for a provisional lot and where it came from: the
+    observed rate when it is plausible (10%-60%), else the default."""
+    if observed is not None and _MIN_OBSERVED_RATE <= observed <= _MAX_OBSERVED_RATE:
+        return observed, _SOURCE_OBSERVED
+    return DEFAULT_UBS_WITHHOLDING_RATE, _SOURCE_DEFAULT
 
 
 def _build_lots(
-    lot_rows: list[list[str]], header: list[str]
+    lot_rows: list[list[str]], header: list[str], withholding_rate: float | None = None
 ) -> tuple[tuple[UbsExerciseLot, ...], tuple[str, ...], bool]:
     """Build every lot. Any lot with a missing or invalid required cell drops
     the WHOLE order (a partial order could replace a complete stored one):
@@ -413,16 +445,15 @@ def _build_lots(
     provisional = False
     for number, row in enumerate(lot_rows, start=1):
         try:
-            lot, pending = _build_lot(row, header)
+            lot, note = _build_lot(row, header, withholding_rate)
         except (_MissingFieldError, _InvalidFieldError) as exc:
             problems.append(f"Order Summary row {number}: {exc}")
             continue
         lots.append(lot)
-        if pending:
+        if note is not None:
             provisional = True
             warnings.append(
-                f"Order Summary row {number}: {_PROVISIONAL_WARNING} "
-                f"Provisional taxes: {lot.total_taxes:,.2f}."
+                f"Order Summary row {number}: {note} Provisional taxes: {lot.total_taxes:,.2f}."
             )
     if problems:
         raise UbsActivityParseError(
@@ -457,6 +488,7 @@ def _build_order(
     order_header: list[str],
     lot_rows: list[list[str]],
     lot_header: list[str],
+    withholding_rate: float | None = None,
 ) -> UbsActivityOrder:
     transaction_type = order_row[6].strip()
     if transaction_type not in KNOWN_TRANSACTION_TYPES:
@@ -468,7 +500,7 @@ def _build_order(
             "real export of the new type."
         )
 
-    lots, warnings, provisional = _build_lots(lot_rows, lot_header)
+    lots, warnings, provisional = _build_lots(lot_rows, lot_header, withholding_rate)
     _validate_settled_lots(order_row[0].strip(), lots, lot_rows)
     return UbsActivityOrder(
         reference_number=order_row[0].strip(),
@@ -495,9 +527,13 @@ def _build_order(
 # ---------------------------------------------------------------------------
 
 
-def parse_ubs_activity_text(text: str) -> UbsActivityOrder:
+def parse_ubs_activity_text(text: str, withholding_rate: float | None = None) -> UbsActivityOrder:
     """Parse one UBS ACTIVITY CSV export's full text into a single
     :class:`UbsActivityOrder`. Pure -- no I/O.
+
+    *withholding_rate* is the rate observed on the caller's last settled
+    order; it prices a provisional (Total Taxes "N/A") lot when within
+    10%-60%, else :data:`DEFAULT_UBS_WITHHOLDING_RATE` applies.
 
     Locates the order-info section by its header's first column
     ("Reference Number") and the grant-lots section by its header's first
@@ -544,7 +580,7 @@ def parse_ubs_activity_text(text: str) -> UbsActivityOrder:
         raise UbsActivityParseError("Order Summary section has no grant-lot data rows.")
 
     try:
-        return _build_order(order_rows[0], order_block[0], lot_rows, lot_block[0])
+        return _build_order(order_rows[0], order_block[0], lot_rows, lot_block[0], withholding_rate)
     except (ValueError, IndexError) as exc:
         raise UbsActivityParseError(f"Malformed data row in UBS ACTIVITY export: {exc}") from exc
 
@@ -693,6 +729,26 @@ def observed_withholding_rate(order: UbsActivityOrder) -> float | None:
     if abs(order.bargain_element) < _MIN_SPREAD:
         return None
     return total_taxes / order.bargain_element
+
+
+def latest_settled_withholding_rate(
+    orders: Iterable[UbsActivityOrder], tax_year: int
+) -> float | None:
+    """:func:`observed_withholding_rate` of the most recently executed SETTLED
+    order in *orders* that was executed in *tax_year* (withholding differs by
+    year: the Social Security wage base resets). Ties on the execution date
+    break on the reference number. Zero-spread orders carry no rate and are
+    skipped; ``None`` when no order qualifies."""
+    settled = sorted(
+        (o for o in orders if not o.taxes_provisional and o.execution_date.year == tax_year),
+        key=lambda o: (o.execution_date, o.reference_number),
+        reverse=True,
+    )
+    for order in settled:
+        rate = observed_withholding_rate(order)
+        if rate is not None:
+            return rate
+    return None
 
 
 def withholding_matches_expected_blend(order: UbsActivityOrder, tolerance: float = 0.005) -> bool:
