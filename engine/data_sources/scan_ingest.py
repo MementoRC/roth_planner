@@ -56,6 +56,7 @@ class ScanIngestResult:
     pdf_cache: dict[int, Form1040Record]
     netbenefits_count: int = 0
     ssa_count: int = 0
+    ubs_worksheet_count: int = 0
 
     @property
     def files_scanned(self) -> int:
@@ -70,6 +71,7 @@ class ScanIngestResult:
             + self.koinly_count
             + self.netbenefits_count
             + self.ssa_count
+            + self.ubs_worksheet_count
             + self.skipped_count
             + self.unrecognized_count
             + len(self.errors)
@@ -143,6 +145,7 @@ def _record_scan_result(
         pdf_cache=pdf_cache,
         netbenefits_count=len(result.netbenefits_statements),
         ssa_count=len(result.ssa_statements),
+        ubs_worksheet_count=len(result.ubs_worksheets),
     )
 
 

@@ -16,9 +16,10 @@ never touch pdfplumber themselves.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -36,6 +37,11 @@ from engine.netbenefits_statement_pdf import (
 from engine.pdf_page_text import LazyPageTexts
 from engine.ssa_statement_pdf import SsaStatement, is_ssa_statement, parse_ssa_statement_text
 from engine.tax_return_pdf import Form1040Record, is_form_1040, parse_form_1040_text
+from engine.ubs_option_worksheet_pdf import (
+    UbsWorksheet,
+    is_ubs_worksheet,
+    parse_ubs_worksheet_text,
+)
 
 # Form 4868 (Application for Automatic Extension). Recognized so it is reported
 # as a deliberate skip ("nothing to import") rather than an unknown file.
@@ -50,6 +56,7 @@ class DocKind(StrEnum):
     EXTENSION = "extension"
     NETBENEFITS = "netbenefits"
     SSA_STATEMENT = "ssa_statement"
+    UBS_WORKSHEET = "ubs_worksheet"
     BROKERAGE = "brokerage"
     UNKNOWN = "unknown"
 
@@ -71,6 +78,8 @@ def classify_pdf_text(pages: Sequence[str]) -> DocKind:
       any brokerage account section in it.
     * SSA statement (Form SSA-7005) next -- needs both its title and its form
       footer, so a 1040 that merely mentions Social Security never matches.
+    * UBS option transaction worksheet next -- its footer carries the full UBS
+      legal name, which the brokerage match below would claim.
     * Brokerage LAST -- broker names (Vanguard/Fidelity/...) also appear as 1099
       payer lines inside a TurboTax 1040 export, so the loose broker match must
       run only after the 1040 check has had its chance.
@@ -86,6 +95,8 @@ def classify_pdf_text(pages: Sequence[str]) -> DocKind:
         return DocKind.NETBENEFITS
     if is_ssa_statement(full_text):
         return DocKind.SSA_STATEMENT
+    if is_ubs_worksheet(full_text):
+        return DocKind.UBS_WORKSHEET
     if detect_broker(full_text) is not None:
         return DocKind.BROKERAGE
     return DocKind.UNKNOWN
@@ -128,6 +139,8 @@ class PdfImportResult:
     netbenefits_statements: list[NetBenefitsStatement] = field(default_factory=list)
     # SSA statements: an SS-at-FRA source (plus per-age estimates for display).
     ssa_statements: list[SsaStatement] = field(default_factory=list)
+    # UBS SDS transaction worksheets: a tax RATE source for pending UBS orders, never YTD.
+    ubs_worksheets: list[UbsWorksheet] = field(default_factory=list)
     # (filename, reason) -- recognized document with no importable data (e.g. 4868).
     skipped: list[tuple[str, str]] = field(default_factory=list)
     # filenames that matched no known format at all.
@@ -142,9 +155,11 @@ def _dispatch_pdf(
     pages: Sequence[str],
     creator: str | None,
     result: PdfImportResult,
+    file_digest: str | None = None,
 ) -> None:
     """Route one already-classified document's pages to its parser, writing
-    the outcome into *result*. Shared by every document in a scan."""
+    the outcome into *result*. Shared by every document in a scan. *file_digest*
+    (SHA-256 of the file) is recorded on a UBS worksheet so it is queued once."""
     if kind is DocKind.BROKERAGE:
         result.brokerage_records.extend(parse_statement_text(pages))
     elif kind is DocKind.KOINLY:
@@ -156,6 +171,10 @@ def _dispatch_pdf(
         result.netbenefits_statements.append(parse_netbenefits_text(pages))
     elif kind is DocKind.SSA_STATEMENT:
         result.ssa_statements.append(parse_ssa_statement_text(pages))
+    elif kind is DocKind.UBS_WORKSHEET:
+        result.ubs_worksheets.append(
+            replace(parse_ubs_worksheet_text(pages), file_digest=file_digest)
+        )
     elif kind is DocKind.EXTENSION:
         result.skipped.append((name, "Form 4868 extension — no importable data"))
     else:
@@ -211,7 +230,9 @@ def scan_pdf_documents(documents: Iterable[tuple[str, bytes]]) -> PdfImportResul
 
                 kind = classify_pdf_text(pages)
                 try:
-                    _dispatch_pdf(kind, name, pages, creator, result)
+                    _dispatch_pdf(
+                        kind, name, pages, creator, result, hashlib.sha256(data).hexdigest()
+                    )
                 except Exception as exc:  # noqa: BLE001 -- one bad file must not kill the scan
                     result.errors.append((name, str(exc)))
         except Exception as exc:  # noqa: BLE001 -- one bad file must not kill the scan
@@ -242,6 +263,7 @@ def scan_pdf_folder(folder: Path) -> PdfImportResult:
     result.form_1040_records.update(scanned.form_1040_records)
     result.netbenefits_statements.extend(scanned.netbenefits_statements)
     result.ssa_statements.extend(scanned.ssa_statements)
+    result.ubs_worksheets.extend(scanned.ubs_worksheets)
     result.skipped.extend(scanned.skipped)
     result.unrecognized.extend(scanned.unrecognized)
     result.errors.extend(scanned.errors)

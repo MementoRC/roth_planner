@@ -106,7 +106,7 @@ import csv
 import io
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -197,11 +197,42 @@ class UbsActivityOrder:
     lots: tuple[UbsExerciseLot, ...]
     warnings: tuple[str, ...] = field(default=(), compare=False)
     taxes_provisional: bool = False
+    # The rate behind a provisional estimate when it came from outside this CSV
+    # (a UBS worksheet), kept so a CSV re-upload of the same order reuses it.
+    provisional_rate: float | None = None
+    provisional_rate_source: str | None = None
 
     @property
     def bargain_element(self) -> float:
         """Total ordinary income across every lot this order drew from."""
         return sum(lot.bargain_element for lot in self.lots)
+
+
+_ESTIMATE_TOLERANCE = 1.0  # dollars
+
+
+def lot_tax_is_estimate(lot: UbsExerciseLot) -> bool:
+    """True when *lot*'s tax is a rate estimate: it is not what the lot's own net
+    proceeds imply (``gross - strike cost - fees - net``). A settled lot, or a
+    lot whose tax UBS already deducted, always equals that figure."""
+    implied = lot.gross_proceeds - lot.strike_cost - lot.total_fees - lot.net_proceeds
+    return abs(lot.total_taxes - implied) > _ESTIMATE_TOLERANCE
+
+
+def reprice_estimated_lots(order: UbsActivityOrder, rate: float, source: str) -> UbsActivityOrder:
+    """*order* with every rate-estimated lot's tax set to ``round(bargain * rate, 2)`` and
+    the rate and its *source* recorded. Lots with reported or already deducted taxes are
+    untouched; with no estimated lot the order is returned as it was, label included
+    (a label must never describe a value it did not produce)."""
+    if not order.taxes_provisional or not any(lot_tax_is_estimate(lot) for lot in order.lots):
+        return order
+    lots = tuple(
+        replace(lot, total_taxes=max(0.0, round(lot.bargain_element * rate, 2)))
+        if lot_tax_is_estimate(lot)
+        else lot
+        for lot in order.lots
+    )
+    return replace(order, lots=lots, provisional_rate=rate, provisional_rate_source=source)
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +379,10 @@ def _data_rows(block: list[list[str]]) -> list[list[str]]:
 
 
 def _build_lot(
-    row: list[str], header: list[str], withholding_rate: float | None = None
+    row: list[str],
+    header: list[str],
+    withholding_rate: float | None = None,
+    rate_source: str | None = None,
 ) -> tuple[UbsExerciseLot, str | None]:
     """Price, execution quantity, fees, taxes, gross and net proceeds are all
     required: the reconciliation invariant reads every one of them, and an
@@ -387,7 +421,7 @@ def _build_lot(
                 "Re-import the settled report to replace it."
             )
         else:
-            rate, source = _resolve_rate(withholding_rate)
+            rate, source = _resolve_rate(withholding_rate, rate_source)
             taxes = max(0.0, round((gross - price * quantity) * rate, 2))
             note = (
                 "UBS has not reported taxes for this order yet; provisional estimate = "
@@ -424,16 +458,23 @@ _SOURCE_OBSERVED = "rate from your last settled order"
 _SOURCE_DEFAULT = "default 22% + 6.2% + 1.45%"
 
 
-def _resolve_rate(observed: float | None) -> tuple[float, str]:
+SOURCE_UBS_WORKSHEET = "UBS worksheet"
+
+
+def _resolve_rate(observed: float | None, source: str | None = None) -> tuple[float, str]:
     """The withholding rate for a provisional lot and where it came from: the
-    observed rate when it is plausible (10%-60%), else the default."""
+    observed rate when it is plausible (10%-60%), else the default. *source*
+    names an observed rate that did not come from a settled order."""
     if observed is not None and _MIN_OBSERVED_RATE <= observed <= _MAX_OBSERVED_RATE:
-        return observed, _SOURCE_OBSERVED
+        return observed, source or _SOURCE_OBSERVED
     return DEFAULT_UBS_WITHHOLDING_RATE, _SOURCE_DEFAULT
 
 
 def _build_lots(
-    lot_rows: list[list[str]], header: list[str], withholding_rate: float | None = None
+    lot_rows: list[list[str]],
+    header: list[str],
+    withholding_rate: float | None = None,
+    rate_source: str | None = None,
 ) -> tuple[tuple[UbsExerciseLot, ...], tuple[str, ...], bool]:
     """Build every lot. Any lot with a missing or invalid required cell drops
     the WHOLE order (a partial order could replace a complete stored one):
@@ -445,7 +486,7 @@ def _build_lots(
     provisional = False
     for number, row in enumerate(lot_rows, start=1):
         try:
-            lot, note = _build_lot(row, header, withholding_rate)
+            lot, note = _build_lot(row, header, withholding_rate, rate_source)
         except (_MissingFieldError, _InvalidFieldError) as exc:
             problems.append(f"Order Summary row {number}: {exc}")
             continue
@@ -489,6 +530,7 @@ def _build_order(
     lot_rows: list[list[str]],
     lot_header: list[str],
     withholding_rate: float | None = None,
+    rate_source: str | None = None,
 ) -> UbsActivityOrder:
     transaction_type = order_row[6].strip()
     if transaction_type not in KNOWN_TRANSACTION_TYPES:
@@ -500,8 +542,17 @@ def _build_order(
             "real export of the new type."
         )
 
-    lots, warnings, provisional = _build_lots(lot_rows, lot_header, withholding_rate)
+    lots, warnings, provisional = _build_lots(lot_rows, lot_header, withholding_rate, rate_source)
     _validate_settled_lots(order_row[0].strip(), lots, lot_rows)
+    _, used_source = _resolve_rate(withholding_rate, rate_source)
+    # The label stays only while some lot's tax really came from that rate: a lot
+    # whose tax UBS already deducted takes the deducted figure, never the estimate.
+    kept_rate = (
+        provisional
+        and rate_source is not None
+        and used_source == rate_source
+        and any(lot_tax_is_estimate(lot) for lot in lots)
+    )
     return UbsActivityOrder(
         reference_number=order_row[0].strip(),
         source=order_row[1].strip(),
@@ -519,6 +570,8 @@ def _build_order(
         lots=lots,
         warnings=warnings,
         taxes_provisional=provisional,
+        provisional_rate=withholding_rate if kept_rate else None,
+        provisional_rate_source=rate_source if kept_rate else None,
     )
 
 
@@ -527,13 +580,17 @@ def _build_order(
 # ---------------------------------------------------------------------------
 
 
-def parse_ubs_activity_text(text: str, withholding_rate: float | None = None) -> UbsActivityOrder:
+def parse_ubs_activity_text(
+    text: str, withholding_rate: float | None = None, rate_source: str | None = None
+) -> UbsActivityOrder:
     """Parse one UBS ACTIVITY CSV export's full text into a single
     :class:`UbsActivityOrder`. Pure -- no I/O.
 
     *withholding_rate* is the rate observed on the caller's last settled
     order; it prices a provisional (Total Taxes "N/A") lot when within
-    10%-60%, else :data:`DEFAULT_UBS_WITHHOLDING_RATE` applies.
+    10%-60%, else :data:`DEFAULT_UBS_WITHHOLDING_RATE` applies. *rate_source*
+    names a rate that did not come from a settled order (e.g.
+    :data:`SOURCE_UBS_WORKSHEET`); the order then keeps the rate and source.
 
     Locates the order-info section by its header's first column
     ("Reference Number") and the grant-lots section by its header's first
@@ -580,7 +637,9 @@ def parse_ubs_activity_text(text: str, withholding_rate: float | None = None) ->
         raise UbsActivityParseError("Order Summary section has no grant-lot data rows.")
 
     try:
-        return _build_order(order_rows[0], order_block[0], lot_rows, lot_block[0], withholding_rate)
+        return _build_order(
+            order_rows[0], order_block[0], lot_rows, lot_block[0], withholding_rate, rate_source
+        )
     except (ValueError, IndexError) as exc:
         raise UbsActivityParseError(f"Malformed data row in UBS ACTIVITY export: {exc}") from exc
 

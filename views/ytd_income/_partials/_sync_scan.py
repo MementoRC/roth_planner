@@ -104,6 +104,7 @@ from views._shared import (
 )
 from views._store_transaction import store_transaction
 from views.ubs_import import render_option_exercise_import
+from views.ubs_worksheet_review import queue_worksheets, render_ubs_worksheet_review
 
 
 def _persist_statement_folder_on_edit() -> None:
@@ -457,6 +458,7 @@ _SCAN_SESSION_KEYS: tuple[str, ...] = (
     "ira_statements",
     "netbenefits_statements",
     "ssa_statements",
+    "ubs_worksheets",
     "holder_name_mismatches",
 )
 
@@ -667,6 +669,11 @@ def _write_scan_result(
             [*(st.session_state.get("ssa_statements") or []), *result.ssa_statements]
         )
 
+    # UBS worksheets only carry a tax RATE for a pending UBS order: queued here,
+    # applied from the review panel -- see render_ubs_worksheet_review.
+    if result.ubs_worksheets:
+        queue_worksheets(st.session_state, result.ubs_worksheets)
+
     if applied_bits:
         _snap.with_snapshot_date()
         st.session_state.ytd_snapshot = _snap
@@ -727,6 +734,10 @@ def _report_scan_summary(
             f"{len(result.ssa_statements)} Social Security statement(s) "
             "— review below to apply the benefit estimate"
         )
+    if result.ubs_worksheets:
+        parsed_bits.append(
+            f"{len(result.ubs_worksheets)} UBS worksheet(s) — review below to apply the tax rate"
+        )
     if parsed_bits:
         st.success("Imported: " + "; ".join(parsed_bits))
     elif not (result.skipped or result.unrecognized or result.errors):
@@ -774,6 +785,7 @@ def _report_scan_summary(
 # on-disk caches) is deliberately NOT listed.
 _QUEUED_SCAN_KEYS: tuple[str, ...] = (
     "ssa_statements",
+    "ubs_worksheets",
     "netbenefits_statements",
     "ira_statements",
     "_pdf_scanned_digests",
@@ -910,6 +922,7 @@ def _render_pdf_uploader(
             combined.form_1040_records.update(single.form_1040_records)
             combined.netbenefits_statements.extend(single.netbenefits_statements)
             combined.ssa_statements.extend(single.ssa_statements)
+            combined.ubs_worksheets.extend(single.ubs_worksheets)
             combined.skipped.extend(single.skipped)
             combined.unrecognized.extend(single.unrecognized)
             combined.errors.extend(single.errors)
@@ -1387,6 +1400,9 @@ def render_sync_scan_results(ctx: ScanRenderContext) -> None:
             instance_owner=ctx.instance_owner,
             identity_set=ctx.identity_set,
         )
+
+    if st.session_state.get("ubs_worksheets"):
+        render_ubs_worksheet_review()
 
     if not is_pyodide():
         _render_koinly_summary(ledger)

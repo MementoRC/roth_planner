@@ -23,7 +23,12 @@ from typing import Any
 
 from engine.store import SINGLE_KEY, CorruptDocumentError, CorruptStoreError, get_store
 from engine.store.namespaces import UBS_ACTIVITY
-from engine.ubs_activity_csv import KNOWN_TRANSACTION_TYPES, UbsActivityOrder, UbsExerciseLot
+from engine.ubs_activity_csv import (
+    KNOWN_TRANSACTION_TYPES,
+    UbsActivityOrder,
+    UbsExerciseLot,
+    reprice_estimated_lots,
+)
 
 
 class UbsActivityStoreError(CorruptDocumentError):
@@ -34,6 +39,17 @@ class UbsActivityStoreError(CorruptDocumentError):
     reintroduce the exact phantom-STCG failure this store exists to prevent,
     with no signal that anything went wrong.
     """
+
+
+def same_exercise_shape(a: UbsActivityOrder, b: UbsActivityOrder) -> bool:
+    """Same strikes (to the cent) and total share count: a kept worksheet rate only
+    applies to an order that still has the shape the worksheet was matched on."""
+    strikes = {round(lot.grant_price * 100) for lot in a.lots}
+    if strikes != {round(lot.grant_price * 100) for lot in b.lots}:
+        return False
+    shares_a = sum(lot.execution_quantity for lot in a.lots)
+    shares_b = sum(lot.execution_quantity for lot in b.lots)
+    return abs(shares_a - shares_b) <= 0.01
 
 
 def merge_ubs_orders(
@@ -49,6 +65,12 @@ def merge_ubs_orders(
     are resolved first (:func:`_resolve_batch`): a settled order beats a
     provisional one whatever the upload order, and between two of the same
     kind the later one wins.
+
+    A provisional *new* order that replaces a still-provisional stored order
+    holding a UBS worksheet rate keeps the stored rate, whatever rate the upload
+    carries (its estimated lots are re-priced with it): the upload may have been
+    parsed before the worksheet was applied, and must not erase it. Run inside the
+    caller's load-merge-save transaction, this reads the stored rate atomically.
     """
     merged = {o.reference_number: o for o in existing}
     settled = {o.reference_number for o in existing if not o.taxes_provisional}
@@ -56,7 +78,23 @@ def merge_ubs_orders(
         # A provisional-tax order never displaces a settled one.
         if order.taxes_provisional and order.reference_number in settled:
             continue
-        merged[order.reference_number] = order
+        prior = merged.get(order.reference_number)
+        # A worksheet-derived rate is replaced only by a newer worksheet apply or
+        # by settled taxes, never by a CSV re-upload, whatever rate that CSV carries.
+        if (
+            prior is not None
+            and order.taxes_provisional
+            and prior.taxes_provisional
+            and prior.provisional_rate is not None
+            and prior.provisional_rate_source
+            and same_exercise_shape(prior, order)
+        ):
+            keep = reprice_estimated_lots(
+                order, prior.provisional_rate, prior.provisional_rate_source
+            )
+        else:
+            keep = order
+        merged[order.reference_number] = keep
     return list(merged.values())
 
 
@@ -116,6 +154,15 @@ def order_to_dict(order: UbsActivityOrder) -> dict[str, Any]:
     """Serialize *order* to a JSON-safe dict. Dates become ISO strings via
     ``.isoformat()``; ``None`` (e.g. no limit price, no funds-available date)
     stays ``None``."""
+    data = _order_core_dict(order)
+    # Written only when set, so an order without a worksheet rate serialises as before.
+    if order.provisional_rate is not None:
+        data["provisional_rate"] = order.provisional_rate
+        data["provisional_rate_source"] = order.provisional_rate_source
+    return data
+
+
+def _order_core_dict(order: UbsActivityOrder) -> dict[str, Any]:
     return {
         "reference_number": order.reference_number,
         "source": order.source,
@@ -161,6 +208,8 @@ def order_from_dict(data: dict[str, Any]) -> UbsActivityOrder:
         total_shares_delivered=data["total_shares_delivered"],
         lots=tuple(_lot_from_dict(lot) for lot in data["lots"]),
         taxes_provisional=bool(data.get("taxes_provisional", False)),
+        provisional_rate=data.get("provisional_rate"),
+        provisional_rate_source=data.get("provisional_rate_source"),
     )
 
 
@@ -188,6 +237,10 @@ def validate_order(order: UbsActivityOrder) -> None:
     signed: list[Any] = []
     if order.limit_price is not None:
         unsigned.append(order.limit_price)
+    if order.provisional_rate is not None:
+        unsigned.append(order.provisional_rate)
+    if order.provisional_rate_source is not None:
+        texts.append(order.provisional_rate_source)
     dates = [order.entry_date, order.execution_date]
     if order.funds_available_date is not None:
         dates.append(order.funds_available_date)
@@ -221,6 +274,8 @@ def validate_order(order: UbsActivityOrder) -> None:
         abs(n) <= _MAX_MAGNITUDE for n in signed
     ):
         raise ValueError("UBS order has a non-finite, negative or oversized number")
+    if order.provisional_rate is not None and not 0 <= order.provisional_rate <= 1:
+        raise ValueError("UBS order has a provisional rate outside 0-1")
 
 
 def save_ubs_orders(orders: Sequence[UbsActivityOrder]) -> None:

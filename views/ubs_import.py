@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from engine.store import CorruptDocumentError, StoreError
+from engine.store import CorruptDocumentError, StoreError, get_store
 from engine.ubs_activity_csv import (
     KIND_HISTORY,
     KIND_HOLDINGS,
@@ -33,6 +33,7 @@ from engine.ubs_activity_store import (
     ignored_provisional_orders,
     load_ubs_orders,
     merge_ubs_orders,
+    same_exercise_shape,
     save_ubs_orders,
 )
 from engine.ubs_grants import EXPIRY_LABEL, STRIKE_LOTS, VESTED_CAPTION, UbsGrantBuild
@@ -130,13 +131,34 @@ def _notice_failed(notices: Iterable[Notice]) -> bool:
 
 def _parse_order(text: str, name: str, notices: list[Notice]) -> UbsActivityOrder:
     """Parse one activity file. Only a provisional (taxes N/A) order looks up the
-    stored rate (rate learned per file, from settled orders of that order's own
-    execution year); a store failure falls back to the default rate with a warning."""
+    stored rate, in this order: the worksheet rate kept on the same stored
+    still-provisional order, else the rate of the latest settled order of that
+    order's own execution year, else the default. A store failure falls back to
+    the default rate with a warning."""
     order = parse_ubs_activity_text(text)
     if not order.taxes_provisional:
         return order
     try:
-        rate = latest_settled_withholding_rate(load_ubs_orders(), order.execution_date.year)
+        stored = load_ubs_orders()
+        kept = next(
+            (
+                o
+                for o in stored
+                if o.reference_number == order.reference_number
+                and o.taxes_provisional
+                and o.provisional_rate is not None
+                and o.provisional_rate_source
+                and same_exercise_shape(o, order)
+            ),
+            None,
+        )
+        if kept is not None:
+            return parse_ubs_activity_text(
+                text,
+                withholding_rate=kept.provisional_rate,
+                rate_source=kept.provisional_rate_source,
+            )
+        rate = latest_settled_withholding_rate(stored, order.execution_date.year)
     except StoreError:
         notices.append(
             (
@@ -193,9 +215,12 @@ def import_option_exercise_files(
 def save_orders_only(orders: list[UbsActivityOrder]) -> list[Notice]:
     """Merge *orders* into the stored ones without touching the YTD snapshot."""
     try:
-        existing = load_ubs_orders()
-        merged = merge_ubs_orders(existing, orders)
-        save_ubs_orders(merged)
+        # Load, merge and save in ONE transaction so a concurrent worksheet apply
+        # cannot commit in between and be overwritten.
+        with get_store().transaction():
+            existing = load_ubs_orders()
+            merged = merge_ubs_orders(existing, orders)
+            save_ubs_orders(merged)
     except UbsActivityStoreError as exc:
         return [("error", f"Exercise orders not imported: the stored data is unreadable ({exc}).")]
     notices: list[Notice] = [

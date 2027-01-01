@@ -135,6 +135,12 @@ def apply_ubs_exercise_income(
                 f"Order {order.reference_number}: UBS has not reported taxes yet; the "
                 "federal withholding credited is provisional (an estimate "
                 "until UBS settles it). Re-import the settled report to confirm."
+                + (
+                    f" Tax estimate rate: {order.provisional_rate:.1%} "
+                    f"({order.provisional_rate_source})."
+                    if order.provisional_rate is not None
+                    else ""
+                )
             )
         elif not withholding_matches_expected_blend(order):
             warnings.append(

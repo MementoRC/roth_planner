@@ -437,6 +437,7 @@ class ScanSyncSummary:
 def _sync_scan_source() -> ScanSyncSummary:
     """Scan the canonical statement folder via ``run_folder_scan``, if configured."""
     from engine.brokerage_statement_pdf import load_statement_folder_path
+    from views.ubs_worksheet_review import queue_worksheets
 
     folder = load_statement_folder_path()
     if not folder:
@@ -445,6 +446,9 @@ def _sync_scan_source() -> ScanSyncSummary:
         result = run_folder_scan(Path(folder))
     except Exception as exc:  # noqa: BLE001 -- one source failing must not abort the others
         return ScanSyncSummary(result=None, error=str(exc))
+    # UBS worksheets carry a tax RATE for a pending order: queue them for the same
+    # review panel the PDF scan uses (a repeat scan of the same file queues it once).
+    queue_worksheets(st.session_state, result.raw.ubs_worksheets)
     return ScanSyncSummary(result=result, error=None)
 
 
