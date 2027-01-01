@@ -1053,13 +1053,11 @@ class TestTaxBracketAndSafeHarborSections:
 
     def test_safe_harbor_call_threads_filing_status_and_prior_agi(self):
         """Caller passes hh.filing_status and prior-year AGI (from hh.prior_year_magi) into safe_harbor_payment."""
-        from datetime import date
-
         from engine.tax import SafeHarborGuidance
 
-        prior_year = date.today().year - 1
-        hh = _stub_hh(filing_status="Single", prior_year_magi={prior_year: 120_000.0})
         ytd = YTDSnapshot(wages_ytd=180_000.0)
+        prior_year = ytd.tax_year - 1
+        hh = _stub_hh(filing_status="Single", prior_year_magi={prior_year: 120_000.0})
         mock_st = _make_mock_st(ytd)
 
         captured: dict = {}
