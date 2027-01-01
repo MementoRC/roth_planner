@@ -416,6 +416,19 @@ def test_unreadable_second_jurisdiction_row_without_overall_rows_fails() -> None
         parse_ubs_worksheet_text([page, _PAGE2])
 
 
+@pytest.mark.parametrize("placeholder", ["N/A", "-", "--"])
+def test_placeholder_only_second_jurisdiction_row_without_overall_rows_fails(
+    placeholder: str,
+) -> None:
+    page = _page1(
+        jurisdictions=[("$968.00", "$968.00"), (placeholder, placeholder)],
+        overall=False,
+        overall_total=968.0,
+    )
+    with pytest.raises(UbsWorksheetParseError):
+        parse_ubs_worksheet_text([page, _PAGE2])
+
+
 def test_unreadable_jurisdiction_row_fails_even_with_overall_rows() -> None:
     page = _page1(jurisdictions=[("$968.00", "$968.00"), ("$", "$")], overall_total=1656.60)
     with pytest.raises(UbsWorksheetParseError):
@@ -713,6 +726,17 @@ def test_a_csv_carrying_another_rate_never_overwrites_the_worksheet_rate() -> No
     assert stored.lots[0].total_taxes == _rounded(stored, _RATE)
 
 
+def test_save_orders_only_with_a_changed_strike_does_not_reuse_the_worksheet_rate() -> None:
+    save_ubs_orders([_provisional()])
+    apply_worksheet(_sheet())
+    changed = _provisional(grant_price="999.00")
+    ubs_import_mod.save_orders_only([changed])
+    [stored] = load_ubs_orders()
+    assert stored.lots[0].grant_price == 999.0
+    assert stored.provisional_rate is None
+    assert stored.provisional_rate_source != WORKSHEET_SOURCE
+
+
 def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_apply() -> None:
     import threading
 
@@ -720,7 +744,9 @@ def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_appl
 
     stale = _provisional()
     save_ubs_orders([stale])
+    before = ubs_orders_fingerprint()
     attempting = threading.Event()
+    finished = threading.Event()
     real_get_store = worksheet_apply_mod.get_store
 
     class _Announcing:
@@ -730,7 +756,13 @@ def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_appl
             attempting.set()
             return real_get_store().transaction()
 
-    worker = threading.Thread(target=apply_worksheet, args=(_sheet(),))
+    def _apply_then_signal() -> None:
+        try:
+            apply_worksheet(_sheet())
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=_apply_then_signal)
     blocked_inside_merge: list[bool] = []
 
     def merge_with_a_concurrent_apply(existing, new):
@@ -738,10 +770,9 @@ def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_appl
         # Barrier: the worker is confirmed to be at its transaction attempt (the
         # transaction held by this merge keeps it from loading or saving).
         assert attempting.wait(timeout=10)
-        # With the outer transaction the worker stays blocked; without it the
-        # worker completes its write here, so it would not be alive.
-        worker.join(timeout=1.0)
-        blocked_inside_merge.append(worker.is_alive())
+        # With the outer transaction the worker stays blocked and has written nothing;
+        # without it the worker would finish and write here.
+        blocked_inside_merge.append(not finished.is_set() and ubs_orders_fingerprint() == before)
         return merge_ubs_orders(existing, new)
 
     with (
@@ -749,7 +780,8 @@ def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_appl
         patch.object(ubs_import_mod, "merge_ubs_orders", merge_with_a_concurrent_apply),
     ):
         ubs_import_mod.save_orders_only([stale])
-        worker.join()
+        assert finished.wait(timeout=5)
+        worker.join(timeout=5)
     assert blocked_inside_merge == [True]  # the outer transaction held the worker back
     [stored] = load_ubs_orders()
     assert stored.provisional_rate == pytest.approx(_RATE)

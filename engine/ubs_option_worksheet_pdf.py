@@ -67,6 +67,7 @@ _DATE_HEADER_RE = re.compile(
 # Any candidate figure; _is_money() then keeps only money-formatted ones.
 _CANDIDATE_RE = re.compile(r"[-(]*\$?[-(]*\d[\d,]*(?:\.\d{2}(?!\d))?\)?%?")
 _INTEGER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_PLACEHOLDER_TAIL_RE = re.compile(r"(?:\s+(?:N/A|-{1,2}))+\s*$", re.IGNORECASE)
 _DATE_RE = re.compile(r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)")
 
 
@@ -138,6 +139,8 @@ def _row_values(text: str, label: str, *, integers: bool = False) -> list[list[f
     rows: list[list[float]] = []
     for line in text.splitlines():
         head, rest = _split_row(line)
+        # Placeholder cells (N/A, -, --) carry no figure but still mark the row recognized.
+        head = _PLACEHOLDER_TAIL_RE.sub("", head)
         if _squash(head) == wanted:
             rows.append([_to_number(t) for t in _money_tokens(rest, integers=integers)])
     return rows

@@ -41,6 +41,17 @@ class UbsActivityStoreError(CorruptDocumentError):
     """
 
 
+def same_exercise_shape(a: UbsActivityOrder, b: UbsActivityOrder) -> bool:
+    """Same strikes (to the cent) and total share count: a kept worksheet rate only
+    applies to an order that still has the shape the worksheet was matched on."""
+    strikes = {round(lot.grant_price * 100) for lot in a.lots}
+    if strikes != {round(lot.grant_price * 100) for lot in b.lots}:
+        return False
+    shares_a = sum(lot.execution_quantity for lot in a.lots)
+    shares_b = sum(lot.execution_quantity for lot in b.lots)
+    return abs(shares_a - shares_b) <= 0.01
+
+
 def merge_ubs_orders(
     existing: Sequence[UbsActivityOrder], new: Sequence[UbsActivityOrder]
 ) -> list[UbsActivityOrder]:
@@ -76,6 +87,7 @@ def merge_ubs_orders(
             and prior.taxes_provisional
             and prior.provisional_rate is not None
             and prior.provisional_rate_source
+            and same_exercise_shape(prior, order)
         ):
             keep = reprice_estimated_lots(
                 order, prior.provisional_rate, prior.provisional_rate_source
