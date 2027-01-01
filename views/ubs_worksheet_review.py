@@ -9,6 +9,8 @@ shows a notice, several matches let the user choose the order.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable, MutableMapping
+from typing import Any
 
 import streamlit as st
 
@@ -23,10 +25,50 @@ from engine.ubs_worksheet_apply import (
 )
 
 QUEUE_KEY = "ubs_worksheets"
+SCANNED_DIGESTS_KEY = "_pdf_scanned_digests"
+
+NO_MATCH_NOTICE = (
+    "No pending UBS order has this strike, share count and date (it must have executed "
+    "on or after the worksheet date, within 10 days) with taxes still estimated. Import "
+    "the order CSV first, then scan the worksheet again. A worksheet prices one strike, so "
+    "an order that sold shares at more than one strike can never be matched, and "
+    "importing its CSV again will not change that."
+)
 
 
 def _digest(sheet: UbsWorksheet) -> str:
-    return hashlib.sha256(repr(sheet).encode()).hexdigest()[:12]
+    return sheet.file_digest or hashlib.sha256(repr(sheet).encode()).hexdigest()[:12]
+
+
+def entry_ids(sheets: Iterable[UbsWorksheet]) -> list[str]:
+    """One widget-key id per queue entry; unique even when two sheets are equal."""
+    return [f"{i}_{_digest(sheet)[:12]}" for i, sheet in enumerate(sheets)]
+
+
+def queue_worksheets(state: MutableMapping[str, Any], sheets: Iterable[UbsWorksheet]) -> int:
+    """Append *sheets* to the review queue in *state*, skipping any whose file (by
+    digest; else by content) is already queued. Returns how many were added."""
+    queue: list[UbsWorksheet] = list(state.get(QUEUE_KEY) or [])
+    seen = {_digest(s) for s in queue}
+    added = 0
+    for sheet in sheets:
+        if _digest(sheet) in seen:
+            continue
+        seen.add(_digest(sheet))
+        queue.append(sheet)
+        added += 1
+    if added or QUEUE_KEY in state:
+        state[QUEUE_KEY] = queue
+    return added
+
+
+def dismiss_worksheet(state: MutableMapping[str, Any], sheet: UbsWorksheet) -> None:
+    """Drop *sheet* from the queue and forget its file digest, so the same file can
+    be scanned again."""
+    state[QUEUE_KEY] = [s for s in state.get(QUEUE_KEY, []) if s is not sheet]
+    digests = state.get(SCANNED_DIGESTS_KEY)
+    if sheet.file_digest and isinstance(digests, set):
+        digests.discard(sheet.file_digest)
 
 
 def _show(outcome: ApplyOutcome) -> None:
@@ -50,8 +92,7 @@ def render_ubs_worksheet_review() -> None:
         "Only the tax rate is used, for a pending UBS order; the worksheet is a "
         "pre-execution quote, so its dollar amounts are ignored."
     )
-    for sheet in pending:
-        qid = _digest(sheet)
+    for sheet, qid in zip(pending, entry_ids(pending), strict=True):
         st.write(
             f"**UBS worksheet** ({sheet.worksheet_date or 'undated'}): {sheet.shares_exercised:g} "
             f"shares at a {sheet.option_price:,.2f} strike, tax rate {sheet.rate:.1%}"
@@ -63,10 +104,7 @@ def render_ubs_worksheet_review() -> None:
             continue
         chosen: str | None = None
         if not candidates:
-            st.info(
-                "No pending UBS order has this strike and share count. Import the order "
-                "CSV first, then scan the worksheet again."
-            )
+            st.info(NO_MATCH_NOTICE)
         elif len(candidates) > 1:
             ordered = sorted(candidates, key=lambda o: (o.execution_date, o.reference_number))
             labels = {o.reference_number: describe_candidate(o) for o in ordered}
@@ -83,5 +121,5 @@ def render_ubs_worksheet_review() -> None:
             if outcome.status == "applied":
                 _drop(sheet)
         if st.button("Dismiss", key=f"ubs_worksheet_dismiss_{qid}"):
-            _drop(sheet)
+            dismiss_worksheet(st.session_state, sheet)
             st.rerun()

@@ -1,14 +1,18 @@
 """Use a UBS worksheet's tax RATE to re-price a pending (provisional) UBS order.
 
 A worksheet has no reference number, so it is matched to a stored order by its
-strike (to the cent) and share count (to 0.01 share). Only a still-provisional
-order is ever touched; exactly one match is applied, none or several write
+strike (to the cent), share count (to 0.01 share) and date: the order must have
+executed on or after the worksheet date and within 10 days of it (an undated
+worksheet skips the date test). Only a still-provisional order is ever touched
+and only its rate-estimated lots: a lot with a reported tax, or one UBS already
+deducted (inferable from its net proceeds), keeps it. All lots must share the
+worksheet's single strike. Exactly one match is applied, none or several write
 nothing (several can be resolved by passing the chosen ``reference_number``).
 
-The new tax is ``round(bargain * rate, 2)`` per lot with the bargain taken from
-the ORDER (gross - strike * shares), never from the worksheet's quote. The
-order stays provisional and keeps the rate and its source, so a CSV re-upload
-of the same order reuses it (views/ubs_import.py).
+The new tax is ``round(bargain * rate, 2)`` per estimated lot with the bargain
+taken from the ORDER (gross - strike * shares), never from the worksheet's
+quote. The order stays provisional and keeps the rate and its source, so a CSV
+re-upload of the same order reuses it (views/ubs_import.py).
 
 Pure I/O module -- no Streamlit. The read-update-write is one store transaction.
 """
@@ -16,17 +20,24 @@ Pure I/O module -- no Streamlit. The read-update-write is one store transaction.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from datetime import date
 from typing import Literal
 
 from engine.demo_mode import demo_for_run
 from engine.store import StoreError, get_store
-from engine.ubs_activity_csv import SOURCE_UBS_WORKSHEET, UbsActivityOrder
+from engine.ubs_activity_csv import (
+    SOURCE_UBS_WORKSHEET,
+    UbsActivityOrder,
+    lot_tax_is_estimate,
+    reprice_estimated_lots,
+)
 from engine.ubs_activity_store import load_ubs_orders, save_ubs_orders
 from engine.ubs_option_worksheet_pdf import UbsWorksheet
 
 WORKSHEET_SOURCE = SOURCE_UBS_WORKSHEET
 _QUANTITY_TOLERANCE = 0.01
+MAX_DAYS_AFTER_WORKSHEET = 10
 
 Status = Literal["applied", "no_match", "ambiguous", "demo", "error"]
 
@@ -44,8 +55,22 @@ def _cents(value: float) -> int:
     return round(value * 100)
 
 
+def _in_date_window(order: UbsActivityOrder, sheet: UbsWorksheet) -> bool:
+    """The order executed on or after the worksheet date, within 10 days of it. A
+    worksheet whose date could not be read cannot be checked and passes."""
+    if sheet.worksheet_date is None:
+        return True
+    lag = (order.execution_date - date.fromisoformat(sheet.worksheet_date)).days
+    return 0 <= lag <= MAX_DAYS_AFTER_WORKSHEET
+
+
 def _order_matches(order: UbsActivityOrder, sheet: UbsWorksheet) -> bool:
     if not order.taxes_provisional or not order.lots:
+        return False
+    # Only rate-estimated lots are ever repriced; reported or deducted taxes are facts.
+    if not any(lot_tax_is_estimate(lot) for lot in order.lots):
+        return False
+    if not _in_date_window(order, sheet):
         return False
     strike = _cents(sheet.option_price)
     if any(_cents(lot.grant_price) != strike for lot in order.lots):
@@ -62,19 +87,9 @@ def matching_orders(
 
 
 def reprice_order(order: UbsActivityOrder, sheet: UbsWorksheet) -> UbsActivityOrder:
-    """*order* with each lot's tax set to ``round(bargain * rate, 2)``; it stays provisional."""
-    rate = sheet.rate
-    lots = tuple(
-        replace(lot, total_taxes=max(0.0, round(lot.bargain_element * rate, 2)))
-        for lot in order.lots
-    )
-    return replace(
-        order,
-        lots=lots,
-        taxes_provisional=True,
-        provisional_rate=rate,
-        provisional_rate_source=WORKSHEET_SOURCE,
-    )
+    """*order* with each rate-estimated lot's tax set to ``round(bargain * rate, 2)``;
+    it stays provisional and lots with reported or deducted taxes are untouched."""
+    return reprice_estimated_lots(order, sheet.rate, WORKSHEET_SOURCE)
 
 
 def describe_candidate(order: UbsActivityOrder) -> str:
@@ -93,8 +108,10 @@ def _plan(
     if not found:
         return None, ApplyOutcome(
             "no_match",
-            f"No pending UBS order has a {sheet.option_price:,.2f} strike and "
-            f"{sheet.shares_exercised:g} shares. Nothing was changed; import the order CSV first.",
+            f"No pending UBS order has a {sheet.option_price:,.2f} strike, "
+            f"{sheet.shares_exercised:g} shares and an execution date within "
+            f"{MAX_DAYS_AFTER_WORKSHEET} days after the worksheet date. Nothing was changed; "
+            "import the order CSV first.",
         )
     if len(found) > 1:
         return None, ApplyOutcome(
@@ -128,5 +145,6 @@ def apply_worksheet(sheet: UbsWorksheet, reference_number: str | None = None) ->
     return ApplyOutcome(
         "applied",
         f"Order {updated.reference_number}: provisional tax is now {tax:,.2f} "
-        f"({sheet.rate:.1%}, {WORKSHEET_SOURCE}). Re-scan to refresh this year's income.",
+        f"({sheet.rate:.1%}, {WORKSHEET_SOURCE}) on its estimated lots. YTD federal "
+        "withholding still uses the supplemental rate on the bargain element.",
     )

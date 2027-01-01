@@ -16,9 +16,10 @@ never touch pdfplumber themselves.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -154,9 +155,11 @@ def _dispatch_pdf(
     pages: Sequence[str],
     creator: str | None,
     result: PdfImportResult,
+    file_digest: str | None = None,
 ) -> None:
     """Route one already-classified document's pages to its parser, writing
-    the outcome into *result*. Shared by every document in a scan."""
+    the outcome into *result*. Shared by every document in a scan. *file_digest*
+    (SHA-256 of the file) is recorded on a UBS worksheet so it is queued once."""
     if kind is DocKind.BROKERAGE:
         result.brokerage_records.extend(parse_statement_text(pages))
     elif kind is DocKind.KOINLY:
@@ -169,7 +172,9 @@ def _dispatch_pdf(
     elif kind is DocKind.SSA_STATEMENT:
         result.ssa_statements.append(parse_ssa_statement_text(pages))
     elif kind is DocKind.UBS_WORKSHEET:
-        result.ubs_worksheets.append(parse_ubs_worksheet_text(pages))
+        result.ubs_worksheets.append(
+            replace(parse_ubs_worksheet_text(pages), file_digest=file_digest)
+        )
     elif kind is DocKind.EXTENSION:
         result.skipped.append((name, "Form 4868 extension — no importable data"))
     else:
@@ -225,7 +230,9 @@ def scan_pdf_documents(documents: Iterable[tuple[str, bytes]]) -> PdfImportResul
 
                 kind = classify_pdf_text(pages)
                 try:
-                    _dispatch_pdf(kind, name, pages, creator, result)
+                    _dispatch_pdf(
+                        kind, name, pages, creator, result, hashlib.sha256(data).hexdigest()
+                    )
                 except Exception as exc:  # noqa: BLE001 -- one bad file must not kill the scan
                     result.errors.append((name, str(exc)))
         except Exception as exc:  # noqa: BLE001 -- one bad file must not kill the scan

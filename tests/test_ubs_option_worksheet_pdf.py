@@ -5,9 +5,10 @@ All fixtures are SYNTHETIC (invented numbers, structure only).
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -37,6 +38,7 @@ from models.ytd_income import YTDSnapshot
 from tests.test_ubs_activity_csv_na import (
     _BASIC_LOT_ROW,
     _BASIC_ORDER_ROW,
+    _PENDING_LOT,
     _PENDING_UNDEDUCTED,
     _fixture,
 )
@@ -55,7 +57,7 @@ def _page1(
     price: str = "$90.00",
     taxable: str = "$4,400.00",
     total: str | None = _TOTAL,
-    date_col: str = "12/30/2026",
+    date_col: str = "3/15/2026",
 ) -> str:
     lines = [
         "Transaction Worksheet - SDS Method",
@@ -93,8 +95,19 @@ def _page1(
 _PAGE2 = "Check Status\nPrint"
 
 
-def _sheet(**kw):
-    return parse_ubs_worksheet_text([_page1(**kw), _PAGE2])
+def _collapse(text: str) -> str:
+    """Drop the spaces inside each line's label (up to its first figure), the way
+    pdfplumber collapses some broker PDFs; the gaps between columns stay."""
+    out = []
+    for line in text.splitlines():
+        cut = next((i for i, ch in enumerate(line) if ch in "$0123456789"), len(line))
+        out.append(re.sub(r"[ \t]+", "", line[:cut]) + line[cut:])
+    return "\n".join(out)
+
+
+def _sheet(*, collapsed: bool = False, **kw):
+    page = _page1(**kw)
+    return parse_ubs_worksheet_text([_collapse(page) if collapsed else page, _PAGE2])
 
 
 # --------------------------------------------------------------- parsing
@@ -112,7 +125,7 @@ def test_parse_values_and_rate() -> None:
     assert sheet.taxable_compensation == 4400.0
     assert (sheet.federal_tax, sheet.fica, sheet.medicare) == (1320.0, 272.8, 63.8)
     assert sheet.total_tax == pytest.approx(1656.60)
-    assert sheet.worksheet_date == "2026-12-30"
+    assert sheet.worksheet_date == "2026-03-15"
     assert sheet.rate == pytest.approx(_RATE)
 
 
@@ -350,3 +363,288 @@ def test_unreadable_stored_orders_are_reported() -> None:
     with patch("engine.ubs_worksheet_apply.load_ubs_orders", side_effect=err):
         outcome = apply_worksheet(_sheet())
     assert outcome.status == "error"
+
+
+# ======================================================= Codex r1 on PR #183
+
+
+def _drop_rows(text: str, *prefixes: str) -> str:
+    return "\n".join(ln for ln in text.splitlines() if not ln.startswith(prefixes))
+
+
+_JURISDICTION = f"Jurisdiction Total Tax {_TOTAL} {_TOTAL}"
+
+# ---- 2. whitespace-insensitive detection and parsing
+
+
+def test_collapsed_title_is_detected_and_not_a_brokerage_statement() -> None:
+    page = _collapse(_page1())
+    assert "TransactionWorksheet-SDSMethod" in page
+    assert is_ubs_worksheet(page)
+    assert classify_pdf_text([page, _PAGE2]) is DocKind.UBS_WORKSHEET
+
+
+def test_collapsed_labels_parse_to_the_same_sheet() -> None:
+    page = _collapse(_page1())
+    assert "SharesExercised40.00" in page
+    assert _sheet(collapsed=True) == _sheet()
+
+
+def test_collapsed_page_dispatches_as_a_worksheet() -> None:
+    result = PdfImportResult()
+    pages = [_collapse(_page1()), _PAGE2]
+    _dispatch_pdf(classify_pdf_text(pages), "w.pdf", pages, None, result)
+    assert len(result.ubs_worksheets) == 1
+    assert result.brokerage_records == []
+
+
+def test_collapsed_date_column_is_read() -> None:
+    assert _sheet(collapsed=True).worksheet_date == "2026-03-15"
+
+
+# ---- 3. the overall total, money tokens only, jurisdiction sums, cross-check
+
+
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_overall_total_tax_beats_the_first_jurisdiction_subtotal(collapsed: bool) -> None:
+    page = _page1().replace(
+        _JURISDICTION,
+        "Jurisdiction Total Tax $1,000.00 $1,000.00\nJurisdiction Total Tax $656.60 $656.60",
+    )
+    page = _collapse(page) if collapsed else page
+    assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
+
+
+def test_total_tax_fee_and_commission_minus_fee_is_used_when_it_is_the_only_overall() -> None:
+    page = _drop_rows(_page1(), "Total Tax ", "Jurisdiction Total Tax")
+    page += "\nTotal Tax, Fee and Commission $1,664.60"
+    assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
+
+
+def test_jurisdiction_totals_are_summed_when_no_overall_row_exists() -> None:
+    page = _drop_rows(_page1(), "Total Tax ", "Jurisdiction Total Tax")
+    page += "\nJurisdiction Total Tax $1,000.00 $1,656.60\nJurisdiction Total Tax $656.60 $1,656.60"
+    assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
+
+
+def test_footnote_digits_and_percentages_are_not_values() -> None:
+    page = _page1().replace(_JURISDICTION, f"{_JURISDICTION} 2")
+    page = re.sub(r"(?m)^Total Tax .*$", f"Total Tax {_TOTAL} 37.65%", page)
+    page = page.replace(
+        f"Federal Tax {_FEDERAL} {_FEDERAL}", f"Federal Tax {_FEDERAL} {_FEDERAL} 1"
+    )
+    sheet = parse_ubs_worksheet_text([page])
+    assert sheet.total_tax == pytest.approx(1656.60)
+    assert sheet.federal_tax == 1320.0
+
+
+def test_total_disagreeing_with_the_components_is_rejected() -> None:
+    page = _page1().replace(_TOTAL, "$1,700.00")  # 38.6% passes the range check
+    with pytest.raises(UbsWorksheetParseError):
+        parse_ubs_worksheet_text([page])
+
+
+# ---- 5. the worksheet date bounds the match
+
+
+@pytest.mark.parametrize(
+    ("date_col", "expected"),
+    [
+        ("3/15/2026", "applied"),  # same day as the execution
+        ("3/5/2026", "applied"),  # executed 10 days after: the boundary
+        ("3/4/2026", "no_match"),  # 11 days
+        ("3/16/2026", "no_match"),  # executed BEFORE the worksheet was made
+        ("3/15/2025", "no_match"),  # a year-old worksheet
+    ],
+)
+def test_match_is_bounded_by_the_worksheet_date(date_col: str, expected: str) -> None:
+    save_ubs_orders([_provisional()])  # executed 2026-03-15
+    before = ubs_orders_fingerprint()
+    outcome = apply_worksheet(_sheet(date_col=date_col))
+    assert outcome.status == expected
+    if expected == "no_match":
+        assert ubs_orders_fingerprint() == before
+
+
+def test_an_older_sole_match_is_not_silently_repriced() -> None:
+    older = replace(_provisional(), execution_date=date(2025, 3, 15))
+    assert matching_orders([older], _sheet()) == []
+
+
+def test_an_undated_worksheet_can_still_match_by_strike_and_shares() -> None:
+    assert len(matching_orders([_provisional()], _sheet(date_col="Dec 30"))) == 1
+
+
+# ---- 6. apply touches only estimated lots; label and value never disagree
+
+_SETTLED_LOT = (
+    '"S1234567891","2/1/2020","90.00","10","10","0","0","2.00","150.00","1,800.00",'
+    '"748.00","3/19/2026"'
+)
+
+
+def _mixed_csv() -> str:
+    row = _BASIC_ORDER_ROW.replace('"40","MKT"', '"50","MKT"')
+    return _fixture(row, _PENDING_UNDEDUCTED, _SETTLED_LOT)
+
+
+def test_apply_leaves_lots_with_reported_taxes_alone() -> None:
+    order = parse_ubs_activity_text(_mixed_csv())
+    assert order.taxes_provisional
+    save_ubs_orders([order])
+    assert apply_worksheet(_sheet(shares="50.00")).status == "applied"
+    [stored] = load_ubs_orders()
+    estimated, reported = stored.lots
+    assert estimated.total_taxes == round(estimated.bargain_element * _RATE, 2)
+    assert reported.total_taxes == 150.0
+
+
+def test_apply_leaves_tax_already_deducted_from_net_proceeds_alone() -> None:
+    deducted = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _PENDING_LOT))
+    assert deducted.taxes_provisional
+    assert deducted.lots[0].total_taxes == 1067.44
+    save_ubs_orders([deducted])
+    before = ubs_orders_fingerprint()
+    assert apply_worksheet(_sheet()).status == "no_match"
+    assert ubs_orders_fingerprint() == before
+
+
+def test_reupload_with_tax_now_deducted_drops_the_worksheet_label() -> None:
+    save_ubs_orders([_provisional()])
+    apply_worksheet(_sheet())
+    again = _reupload(_fixture(_BASIC_ORDER_ROW, _PENDING_LOT))
+    assert again.lots[0].total_taxes == 1067.44
+    assert again.provisional_rate is None
+    assert again.provisional_rate_source is None
+
+
+def test_reupload_of_the_mixed_order_reuses_the_rate_for_the_estimated_lot_only() -> None:
+    order = parse_ubs_activity_text(_mixed_csv())
+    save_ubs_orders([order])
+    apply_worksheet(_sheet(shares="50.00"))
+    again = _reupload(_mixed_csv())
+    estimated, reported = again.lots
+    assert again.provisional_rate == pytest.approx(_RATE)
+    assert estimated.total_taxes == round(estimated.bargain_element * _RATE, 2)
+    assert reported.total_taxes == 150.0
+
+
+# ---- 7. a stale CSV parse cannot erase a committed worksheet rate
+
+
+def test_a_csv_parsed_before_the_worksheet_was_applied_keeps_the_worksheet_rate() -> None:
+    stale = parse_ubs_activity_text(_fixture(_BASIC_ORDER_ROW, _PENDING_UNDEDUCTED))
+    assert stale.provisional_rate is None
+    save_ubs_orders([stale])
+    apply_worksheet(_sheet())  # the other session commits first
+    ubs_import_mod.save_orders_only([stale])  # then this session saves its earlier parse
+    [stored] = load_ubs_orders()
+    assert stored.provisional_rate == pytest.approx(_RATE)
+    assert stored.provisional_rate_source == WORKSHEET_SOURCE
+    assert stored.lots[0].total_taxes == _rounded(stored, _RATE)
+
+
+def test_a_settled_csv_still_replaces_the_worksheet_estimate_in_the_merge() -> None:
+    save_ubs_orders([_provisional()])
+    apply_worksheet(_sheet())
+    ubs_import_mod.save_orders_only([_settled("FA209912315000")])
+    [stored] = load_ubs_orders()
+    assert not stored.taxes_provisional
+    assert stored.provisional_rate is None
+
+
+# ---- 4. queue: dedupe by file digest, unique keys, dismiss drops the digest
+
+
+def test_queue_drops_a_second_copy_of_the_same_file() -> None:
+    from views.ubs_worksheet_review import queue_worksheets
+
+    sheet = replace(_sheet(), file_digest="d1")
+    state: dict = {}
+    assert queue_worksheets(state, [sheet]) == 1
+    assert queue_worksheets(state, [replace(sheet)]) == 0
+    assert state["ubs_worksheets"] == [sheet]
+
+
+def test_queue_drops_an_identical_worksheet_without_a_digest() -> None:
+    from views.ubs_worksheet_review import queue_worksheets
+
+    state: dict = {}
+    queue_worksheets(state, [_sheet(), _sheet()])
+    assert len(state["ubs_worksheets"]) == 1
+
+
+def test_queue_entry_ids_are_unique_even_for_equal_sheets() -> None:
+    from views.ubs_worksheet_review import entry_ids
+
+    sheet = _sheet()
+    ids = entry_ids([sheet, sheet, replace(sheet, option_price=91.0)])
+    assert len(set(ids)) == 3
+
+
+def test_dismiss_also_forgets_the_file_digest() -> None:
+    from views.ubs_worksheet_review import dismiss_worksheet
+
+    sheet = replace(_sheet(), file_digest="d1")
+    state = {"ubs_worksheets": [sheet], "_pdf_scanned_digests": {"d1", "d2"}}
+    dismiss_worksheet(state, sheet)
+    assert state["ubs_worksheets"] == []
+    assert state["_pdf_scanned_digests"] == {"d2"}
+
+
+def test_dispatch_records_the_file_digest_on_the_worksheet() -> None:
+    result = PdfImportResult()
+    _dispatch_pdf(
+        DocKind.UBS_WORKSHEET, "w.pdf", [_page1(), _PAGE2], None, result, file_digest="abc"
+    )
+    assert result.ubs_worksheets[0].file_digest == "abc"
+
+
+# ---- 1. "Sync everything" queues worksheets and counts them
+
+
+def test_sync_everything_queues_worksheets_and_counts_them() -> None:
+    from engine.data_sources.scan_ingest import _record_scan_result
+    from views import _shared as shared
+
+    sheet = _sheet()
+    scanned = _record_scan_result(PdfImportResult(ubs_worksheets=[sheet]), recorded_at=None)
+    assert scanned.files_scanned == 1
+    state: dict = {}
+    fake_st = MagicMock()
+    fake_st.session_state = state
+    with (
+        patch.object(shared, "st", fake_st),
+        patch("engine.brokerage_statement_pdf.load_statement_folder_path", return_value="/x"),
+        patch.object(shared, "run_folder_scan", return_value=scanned),
+    ):
+        first = shared._sync_scan_source()
+        shared._sync_scan_source()  # the same folder scanned twice
+    assert first.error is None
+    assert state["ubs_worksheets"] == [sheet]
+
+
+# ---- LOW items
+
+
+def test_bundle_validation_rejects_a_rate_outside_zero_to_one() -> None:
+    from engine.ubs_activity_store import validate_order
+
+    good = replace(_provisional(), provisional_rate=0.3765, provisional_rate_source="UBS worksheet")
+    validate_order(good)
+    for bad in (1.5, -0.1, float("nan")):
+        with pytest.raises(ValueError, match="UBS order"):
+            validate_order(replace(good, provisional_rate=bad))
+
+
+def test_applied_message_does_not_tell_the_user_to_rescan() -> None:
+    save_ubs_orders([_provisional()])
+    message = apply_worksheet(_sheet()).message
+    assert "Re-scan" not in message
+    assert "supplemental" in message
+
+
+def test_no_match_notice_explains_the_single_strike_limit() -> None:
+    from views.ubs_worksheet_review import NO_MATCH_NOTICE
+
+    assert "more than one strike" in NO_MATCH_NOTICE

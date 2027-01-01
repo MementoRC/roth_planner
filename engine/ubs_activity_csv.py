@@ -106,7 +106,7 @@ import csv
 import io
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -206,6 +206,33 @@ class UbsActivityOrder:
     def bargain_element(self) -> float:
         """Total ordinary income across every lot this order drew from."""
         return sum(lot.bargain_element for lot in self.lots)
+
+
+_ESTIMATE_TOLERANCE = 1.0  # dollars
+
+
+def lot_tax_is_estimate(lot: UbsExerciseLot) -> bool:
+    """True when *lot*'s tax is a rate estimate: it is not what the lot's own net
+    proceeds imply (``gross - strike cost - fees - net``). A settled lot, or a
+    lot whose tax UBS already deducted, always equals that figure."""
+    implied = lot.gross_proceeds - lot.strike_cost - lot.total_fees - lot.net_proceeds
+    return abs(lot.total_taxes - implied) > _ESTIMATE_TOLERANCE
+
+
+def reprice_estimated_lots(order: UbsActivityOrder, rate: float, source: str) -> UbsActivityOrder:
+    """*order* with every rate-estimated lot's tax set to ``round(bargain * rate, 2)`` and
+    the rate and its *source* recorded. Lots with reported or already deducted taxes are
+    untouched; with no estimated lot the order is returned as it was, label included
+    (a label must never describe a value it did not produce)."""
+    if not order.taxes_provisional or not any(lot_tax_is_estimate(lot) for lot in order.lots):
+        return order
+    lots = tuple(
+        replace(lot, total_taxes=max(0.0, round(lot.bargain_element * rate, 2)))
+        if lot_tax_is_estimate(lot)
+        else lot
+        for lot in order.lots
+    )
+    return replace(order, lots=lots, provisional_rate=rate, provisional_rate_source=source)
 
 
 # ---------------------------------------------------------------------------
@@ -518,7 +545,14 @@ def _build_order(
     lots, warnings, provisional = _build_lots(lot_rows, lot_header, withholding_rate, rate_source)
     _validate_settled_lots(order_row[0].strip(), lots, lot_rows)
     _, used_source = _resolve_rate(withholding_rate, rate_source)
-    kept_rate = provisional and rate_source is not None and used_source == rate_source
+    # The label stays only while some lot's tax really came from that rate: a lot
+    # whose tax UBS already deducted takes the deducted figure, never the estimate.
+    kept_rate = (
+        provisional
+        and rate_source is not None
+        and used_source == rate_source
+        and any(lot_tax_is_estimate(lot) for lot in lots)
+    )
     return UbsActivityOrder(
         reference_number=order_row[0].strip(),
         source=order_row[1].strip(),

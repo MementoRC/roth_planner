@@ -23,7 +23,12 @@ from typing import Any
 
 from engine.store import SINGLE_KEY, CorruptDocumentError, CorruptStoreError, get_store
 from engine.store.namespaces import UBS_ACTIVITY
-from engine.ubs_activity_csv import KNOWN_TRANSACTION_TYPES, UbsActivityOrder, UbsExerciseLot
+from engine.ubs_activity_csv import (
+    KNOWN_TRANSACTION_TYPES,
+    UbsActivityOrder,
+    UbsExerciseLot,
+    reprice_estimated_lots,
+)
 
 
 class UbsActivityStoreError(CorruptDocumentError):
@@ -49,6 +54,12 @@ def merge_ubs_orders(
     are resolved first (:func:`_resolve_batch`): a settled order beats a
     provisional one whatever the upload order, and between two of the same
     kind the later one wins.
+
+    A provisional *new* order that carries no rate of its own and replaces a
+    still-provisional stored order holding a UBS worksheet rate keeps that rate
+    (its estimated lots are re-priced with it): the upload may have been parsed
+    before the worksheet was applied, and must not erase it. Run inside the
+    caller's load-merge-save transaction, this reads the stored rate atomically.
     """
     merged = {o.reference_number: o for o in existing}
     settled = {o.reference_number for o in existing if not o.taxes_provisional}
@@ -56,7 +67,21 @@ def merge_ubs_orders(
         # A provisional-tax order never displaces a settled one.
         if order.taxes_provisional and order.reference_number in settled:
             continue
-        merged[order.reference_number] = order
+        prior = merged.get(order.reference_number)
+        if (
+            prior is not None
+            and order.taxes_provisional
+            and order.provisional_rate is None
+            and prior.taxes_provisional
+            and prior.provisional_rate is not None
+            and prior.provisional_rate_source
+        ):
+            keep = reprice_estimated_lots(
+                order, prior.provisional_rate, prior.provisional_rate_source
+            )
+        else:
+            keep = order
+        merged[order.reference_number] = keep
     return list(merged.values())
 
 
@@ -236,6 +261,8 @@ def validate_order(order: UbsActivityOrder) -> None:
         abs(n) <= _MAX_MAGNITUDE for n in signed
     ):
         raise ValueError("UBS order has a non-finite, negative or oversized number")
+    if order.provisional_rate is not None and not 0 <= order.provisional_rate <= 1:
+        raise ValueError("UBS order has a provisional rate outside 0-1")
 
 
 def save_ubs_orders(orders: Sequence[UbsActivityOrder]) -> None:

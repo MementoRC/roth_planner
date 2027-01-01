@@ -104,7 +104,7 @@ from views._shared import (
 )
 from views._store_transaction import store_transaction
 from views.ubs_import import render_option_exercise_import
-from views.ubs_worksheet_review import render_ubs_worksheet_review
+from views.ubs_worksheet_review import queue_worksheets, render_ubs_worksheet_review
 
 
 def _persist_statement_folder_on_edit() -> None:
@@ -672,10 +672,7 @@ def _write_scan_result(
     # UBS worksheets only carry a tax RATE for a pending UBS order: queued here,
     # applied from the review panel -- see render_ubs_worksheet_review.
     if result.ubs_worksheets:
-        st.session_state["ubs_worksheets"] = [
-            *(st.session_state.get("ubs_worksheets") or []),
-            *result.ubs_worksheets,
-        ]
+        queue_worksheets(st.session_state, result.ubs_worksheets)
 
     if applied_bits:
         _snap.with_snapshot_date()
