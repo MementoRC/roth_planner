@@ -23,8 +23,13 @@ reading could not be checked against a real PDF from this repository.
 pdfplumber strips the spaces inside labels in some broker PDFs (e.g.
 "TransactionWorksheet-SDSMethod", "SharesExercised40.00"), so every label is
 matched by EXACT equality with its whitespace removed and case ignored (no prefix
-matching), and a figure may follow its label directly. The total tax is the sum of
-the Total column of every "Jurisdiction Total Tax" row.
+matching), and a figure may follow its label directly. The total tax is the overall
+"Total Tax, Fee and Commission" minus "Total Fee and Commission", reconciled with
+the sum of the ALLOCATED column of the "Jurisdiction Total Tax" rows (the Total
+column repeats the overall figure on every jurisdiction row, so it is never summed).
+
+Known limitation: label variants with a colon or a footnote marker (e.g.
+"Total Tax:" or "Total Tax 1") are not recognised and fail the parse.
 
 Pure: works on already-extracted page strings, no pdfplumber, no Streamlit.
 """
@@ -44,6 +49,7 @@ class UbsWorksheetParseError(ValueError):
 
 MIN_RATE = 0.10
 MAX_RATE = 0.60
+ALLOCATION_TOLERANCE = 1.00  # dollars between the allocated sum and the overall total
 
 
 def _loose(label: str) -> str:
@@ -146,10 +152,30 @@ def _row_total(text: str, label: str, *, integers: bool = False) -> float | None
 
 
 def _overall_tax(text: str) -> float | None:
-    """The sum of the Total column of every "Jurisdiction Total Tax" row (one row per
-    jurisdiction, so state and other taxes are included); None when there is none."""
+    """The overall tax: "Total Tax, Fee and Commission" minus "Total Fee and Commission"
+    (both overall rows), cross-checked against the sum of the ALLOCATED column of every
+    "Jurisdiction Total Tax" row. Without the overall rows it falls back to the allocated
+    sum only for a single jurisdiction. None when there is no jurisdiction row."""
     rows = [v for v in _row_values(text, "Jurisdiction Total Tax") if v]
-    return sum(v[-1] for v in rows) if rows else None
+    if not rows:
+        return None
+    allocated = sum(v[0] for v in rows)
+    with_fees = _row_total(text, "Total Tax, Fee and Commission")
+    fees = _row_total(text, "Total Fee and Commission")
+    if with_fees is None or fees is None:
+        if len(rows) != 1:
+            raise UbsWorksheetParseError(
+                "worksheet has several jurisdictions but no overall Total Tax, Fee and "
+                "Commission / Total Fee and Commission rows"
+            )
+        return allocated
+    overall = with_fees - fees
+    if abs(allocated - overall) > ALLOCATION_TOLERANCE:
+        raise UbsWorksheetParseError(
+            f"worksheet Allocated jurisdiction taxes ({allocated:,.2f}) differ from the "
+            f"overall total tax ({overall:,.2f})"
+        )
+    return overall
 
 
 def _worksheet_date(text: str) -> str | None:

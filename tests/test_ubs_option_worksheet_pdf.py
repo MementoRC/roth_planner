@@ -6,6 +6,7 @@ All fixtures are SYNTHETIC (invented numbers, structure only).
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date
 from unittest.mock import MagicMock, patch
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import engine.demo_mode as demo_mode
+import engine.ubs_worksheet_apply as worksheet_apply_mod
 from engine.pdf_import import DocKind, PdfImportResult, _dispatch_pdf, classify_pdf_text
 from engine.store import StoreUnavailableError
 from engine.ubs_activity_csv import parse_ubs_activity_text, reprice_estimated_lots
@@ -44,6 +46,7 @@ from tests.test_ubs_activity_csv_na import (
     _fixture,
 )
 from views import ubs_import as ubs_import_mod
+from views import ubs_worksheet_review as review_mod
 
 _FEDERAL = "$1,320.00"  # 30% of 4,400
 _FICA = "$272.80"
@@ -59,7 +62,19 @@ def _page1(
     taxable: str = "$4,400.00",
     total: str | None = _TOTAL,
     date_col: str = "3/15/2026",
+    jurisdictions: Sequence[tuple[str, str]] | None = None,
+    overall: bool = True,
+    overall_total: float | None = None,
 ) -> str:
+    """*overall_total* is the true overall tax (default: the Total column's sum)."""
+    rows = jurisdictions if jurisdictions is not None else [(total, total)] if total else []
+    if overall_total is None:
+        overall_total = (
+            sum(float(t.replace("$", "").replace(",", "")) for _, t in rows)
+            if rows
+            else float(_TOTAL.replace("$", "").replace(",", ""))
+        )
+    overall_tax = overall_total + 8.0
     lines = [
         "Transaction Worksheet - SDS Method",
         "Current Market Price $200.00",
@@ -77,15 +92,19 @@ def _page1(
         f"FICA {_FICA} {_FICA}",
         f"Medicare {_MEDICARE} {_MEDICARE}",
     ]
-    if total is not None:
-        lines.append(f"Jurisdiction Total Tax {total} {total}")
+    lines += [f"Jurisdiction Total Tax {alloc} {tot}" for alloc, tot in rows]
     lines += [
         "Commission $0.00",
         "Transaction Fee $0.00",
         "Processing & Handling $0.00",
         "Trading Exercise Fee $8.00",
-        "Total Fee and Commission $8.00",
-        f"Total Tax {total or _TOTAL}",
+    ]
+    if overall:
+        lines += [
+            "Total Fee and Commission $8.00",
+            f"Total Tax, Fee and Commission ${overall_tax:,.2f}",
+        ]
+    lines += [
         "Total Amount Due $0.00",
         "These figures are approximate and for illustration only.",
         "UBS Financial Services Inc. Member FINRA/SIPC",
@@ -408,24 +427,59 @@ def test_collapsed_date_column_is_read() -> None:
 
 @pytest.mark.parametrize("collapsed", [False, True])
 def test_every_jurisdiction_row_is_summed(collapsed: bool) -> None:
-    page = _page1().replace(
-        _JURISDICTION,
-        "Jurisdiction Total Tax $1,000.00 $1,000.00\nJurisdiction Total Tax $656.60 $656.60",
-    )
+    page = _page1(jurisdictions=[("$1,000.00", "$1,000.00"), ("$656.60", "$656.60")])
     page = _collapse(page) if collapsed else page
     assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
 
 
 def test_a_state_jurisdiction_row_is_included_in_the_total() -> None:
-    page = _page1().replace(
-        _JURISDICTION, f"{_JURISDICTION}\nJurisdiction Total Tax $100.00 $100.00"
-    )
+    page = _page1(jurisdictions=[(_TOTAL, _TOTAL), ("$100.00", "$100.00")])
     assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1756.60)
 
 
-def test_the_total_tax_row_is_not_used_only_jurisdiction_rows() -> None:
-    page = _page1().replace("Total Tax $1,656.60", "Total Tax $9.99")
+# ---- Codex r3: overall total tax, allocated-column reconciliation
+
+_SPLIT = [("$660.00", "$1,100.00"), ("$440.00", "$1,100.00")]  # 60/40 of $1,100 total
+
+
+def _split_page(**kw) -> str:
+    return _page1(taxable="$5,000.00", jurisdictions=_SPLIT, overall_total=1100.0, **kw)
+
+
+@pytest.mark.parametrize("collapsed", [False, True])
+def test_a_60_40_split_uses_the_overall_total_not_the_total_column_sum(collapsed: bool) -> None:
+    page = _split_page()
+    sheet = parse_ubs_worksheet_text([_collapse(page) if collapsed else page])
+    assert sheet.total_tax == pytest.approx(1100.0)
+    assert sheet.rate == pytest.approx(0.22)
+
+
+def test_allocated_sum_differing_from_the_overall_total_by_over_a_dollar_fails() -> None:
+    page = _split_page().replace("$660.00 $1,100.00", "$662.00 $1,100.00")  # sum 1,102.00
+    with pytest.raises(UbsWorksheetParseError, match="Allocated"):
+        parse_ubs_worksheet_text([page])
+
+
+def test_allocated_sum_within_a_dollar_of_the_overall_total_is_accepted() -> None:
+    page = _split_page().replace("$660.00 $1,100.00", "$660.50 $1,100.00")
+    assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1100.0)
+
+
+def test_single_jurisdiction_without_the_overall_rows_falls_back_to_its_allocated_value() -> None:
+    page = _page1(jurisdictions=[(_TOTAL, _TOTAL)], overall=False)
+    assert "Total Fee and Commission" not in page
     assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
+
+
+def test_multiple_jurisdictions_without_the_overall_rows_fail() -> None:
+    with pytest.raises(UbsWorksheetParseError):
+        parse_ubs_worksheet_text([_split_page(overall=False)])
+
+
+def test_only_one_of_the_two_overall_rows_is_not_enough_for_several_jurisdictions() -> None:
+    page = _split_page().replace("Total Fee and Commission $8.00\n", "")
+    with pytest.raises(UbsWorksheetParseError):
+        parse_ubs_worksheet_text([page])
 
 
 def test_spaced_longer_labels_do_not_claim_a_component_row() -> None:
@@ -454,7 +508,11 @@ def test_a_spaced_percent_sign_is_never_a_value() -> None:
 
 def test_footnote_digits_and_percentages_are_not_values() -> None:
     page = _page1().replace(_JURISDICTION, f"{_JURISDICTION} 2")
-    page = re.sub(r"(?m)^Total Tax .*$", f"Total Tax {_TOTAL} 37.65%", page)
+    page = re.sub(
+        r"(?m)^Total Tax, Fee and Commission .*$",
+        "Total Tax, Fee and Commission $1,664.60 37.65%",
+        page,
+    )
     page = page.replace(
         f"Federal Tax {_FEDERAL} {_FEDERAL}", f"Federal Tax {_FEDERAL} {_FEDERAL} 1"
     )
@@ -505,6 +563,28 @@ def test_an_undated_worksheet_lists_recent_orders_to_pick_from() -> None:
     assert undated_candidates([order], undated, today=date(2026, 5, 1)) == [order]  # 47 days
     assert undated_candidates([order], undated, today=date(2026, 5, 20)) == []  # 66 days
     assert undated_candidates([order], undated, today=date(2026, 3, 1)) == []  # not yet executed
+
+
+def test_an_undated_refusal_cites_the_60_day_rule_not_the_10_day_one() -> None:
+    undated = _sheet(date_col="Dec 30")
+    save_ubs_orders([_provisional()])
+    outcome = apply_worksheet(undated, reference_number="FA209912315000", today=date(2026, 9, 1))
+    assert outcome.status == "no_match"
+    assert "60 days" in outcome.message
+    assert "10 days" not in outcome.message
+
+
+def test_a_dated_refusal_still_cites_the_10_day_rule() -> None:
+    save_ubs_orders([])
+    outcome = apply_worksheet(_sheet())
+    assert "10 days" in outcome.message
+
+
+def test_the_undated_no_match_notice_cites_the_60_day_rule() -> None:
+    undated = review_mod.no_match_notice(undated=True)
+    assert "60 days" in undated
+    assert "10 days" not in undated
+    assert "10 days" in review_mod.no_match_notice(undated=False)
 
 
 def test_an_undated_worksheet_applies_only_to_the_chosen_recent_order() -> None:
@@ -606,16 +686,31 @@ def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_appl
 
     stale = _provisional()
     save_ubs_orders([stale])
+    attempting = threading.Event()
+    real_get_store = worksheet_apply_mod.get_store
+
+    class _Announcing:
+        """The real store, but it announces the worker's transaction attempt."""
+
+        def transaction(self):
+            attempting.set()
+            return real_get_store().transaction()
+
     worker = threading.Thread(target=apply_worksheet, args=(_sheet(),))
 
     def merge_with_a_concurrent_apply(existing, new):
         worker.start()
-        worker.join(timeout=0.3)  # a transaction holds the apply back; without one it lands here
+        # Barrier: the worker is confirmed to be at its transaction attempt (the
+        # transaction held by this merge keeps it from loading or saving).
+        assert attempting.wait(timeout=10)
         return merge_ubs_orders(existing, new)
 
-    with patch.object(ubs_import_mod, "merge_ubs_orders", merge_with_a_concurrent_apply):
+    with (
+        patch.object(worksheet_apply_mod, "get_store", _Announcing),
+        patch.object(ubs_import_mod, "merge_ubs_orders", merge_with_a_concurrent_apply),
+    ):
         ubs_import_mod.save_orders_only([stale])
-    worker.join(timeout=5)
+        worker.join()
     [stored] = load_ubs_orders()
     assert stored.provisional_rate == pytest.approx(_RATE)
     assert stored.provisional_rate_source == WORKSHEET_SOURCE

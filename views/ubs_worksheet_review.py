@@ -36,6 +36,19 @@ NO_MATCH_NOTICE = (
     "importing its CSV again will not change that."
 )
 
+UNDATED_NO_MATCH_NOTICE = (
+    "No pending UBS order has this strike and share count and executed in the last 60 days "
+    "with taxes still estimated. Import the order CSV first, then scan the worksheet again. "
+    "A worksheet prices one strike, so an order that sold shares at more than one strike can "
+    "never be matched, and importing its CSV again will not change that."
+)
+
+
+def no_match_notice(*, undated: bool) -> str:
+    """The no-candidate guidance: the 60-day rule for an undated worksheet, else the 10-day one."""
+    return UNDATED_NO_MATCH_NOTICE if undated else NO_MATCH_NOTICE
+
+
 UNDATED_NOTICE = (
     "This worksheet has no readable date, so no order is matched automatically. The pending "
     "orders below (last 60 days, same strike and share count) are listed for you to choose; "
@@ -117,7 +130,7 @@ def render_ubs_worksheet_review() -> None:
         if undated:
             st.info(UNDATED_NOTICE)
         if not candidates:
-            st.info(NO_MATCH_NOTICE)
+            st.info(no_match_notice(undated=undated))
         elif len(candidates) == 1 and not undated:
             chosen = candidates[0].reference_number
             st.write(f"Matching order: {describe_candidate(candidates[0])}")

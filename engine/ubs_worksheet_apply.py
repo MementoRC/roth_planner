@@ -132,11 +132,16 @@ def _plan(
     if reference_number is not None:
         found = [o for o in found if o.reference_number == reference_number]
     if not found:
+        window = (
+            f"an execution date in the last {RECENT_ORDER_DAYS} days"
+            if sheet.worksheet_date is None
+            else f"an execution date within {MAX_DAYS_AFTER_WORKSHEET} days after the "
+            "worksheet date"
+        )
         return None, ApplyOutcome(
             "no_match",
             f"No pending UBS order has a {sheet.option_price:,.2f} strike, "
-            f"{sheet.shares_exercised:g} shares and an execution date within "
-            f"{MAX_DAYS_AFTER_WORKSHEET} days after the worksheet date. Nothing was changed; "
+            f"{sheet.shares_exercised:g} shares and {window}. Nothing was changed; "
             "import the order CSV first.",
         )
     if len(found) > 1:
