@@ -156,9 +156,14 @@ def _overall_tax(text: str) -> float | None:
     (both overall rows), cross-checked against the sum of the ALLOCATED column of every
     "Jurisdiction Total Tax" row. Without the overall rows it falls back to the allocated
     sum only for a single jurisdiction. None when there is no jurisdiction row."""
-    rows = [v for v in _row_values(text, "Jurisdiction Total Tax") if v]
-    if not rows:
+    recognized = _row_values(text, "Jurisdiction Total Tax")
+    if not recognized:
         return None
+    if any(not v for v in recognized):
+        # A recognized jurisdiction row whose figures did not parse: the allocated
+        # sum would be short, so no rate can be trusted from it.
+        raise UbsWorksheetParseError("a Jurisdiction Total Tax row has no readable figure")
+    rows = recognized
     allocated = sum(v[0] for v in rows)
     with_fees = _row_total(text, "Total Tax, Fee and Commission")
     fees = _row_total(text, "Total Fee and Commission")
@@ -169,7 +174,7 @@ def _overall_tax(text: str) -> float | None:
                 "Commission / Total Fee and Commission rows"
             )
         return allocated
-    overall = with_fees - fees
+    overall = round(with_fees - fees, 2)
     if abs(allocated - overall) > ALLOCATION_TOLERANCE:
         raise UbsWorksheetParseError(
             f"worksheet Allocated jurisdiction taxes ({allocated:,.2f}) differ from the "
@@ -242,7 +247,7 @@ def _validate(sheet: UbsWorksheet) -> None:
         raise UbsWorksheetParseError("worksheet shares or option price are not usable")
     if sheet.taxable_compensation <= 0:
         raise UbsWorksheetParseError("worksheet taxable compensation is not positive")
-    if not MIN_RATE <= sheet.rate <= MAX_RATE:
+    if not MIN_RATE <= round(sheet.rate, 4) <= MAX_RATE:
         raise UbsWorksheetParseError(
             f"worksheet tax rate {sheet.rate:.1%} is outside {MIN_RATE:.0%}-{MAX_RATE:.0%}"
         )

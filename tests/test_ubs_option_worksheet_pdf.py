@@ -316,6 +316,17 @@ def test_worksheet_rate_beats_the_same_year_settled_rate() -> None:
     assert again.lots[0].total_taxes == _rounded(again, _RATE)
 
 
+def test_kept_worksheet_rate_is_not_reused_when_the_strike_changed() -> None:
+    save_ubs_orders([_provisional()])
+    apply_worksheet(_sheet())
+    changed = _fixture(_BASIC_ORDER_ROW, _PENDING_UNDEDUCTED)
+    # strike 90 -> 91 on 40 shares, net lowered by the same 40 so the figures reconcile
+    changed = changed.replace('"90.00"', '"91.00"', 1).replace("3,592.15", "3,552.15")
+    assert '"91.00"' in changed
+    again = _reupload(changed)
+    assert again.provisional_rate_source != WORKSHEET_SOURCE
+
+
 def test_reupload_without_a_worksheet_keeps_the_existing_precedence() -> None:
     save_ubs_orders([_provisional()])  # provisional, no worksheet applied
     again = _reupload(_fixture(_BASIC_ORDER_ROW, _PENDING_UNDEDUCTED))
@@ -393,6 +404,29 @@ def _drop_rows(text: str, *prefixes: str) -> str:
 
 
 _JURISDICTION = f"Jurisdiction Total Tax {_TOTAL} {_TOTAL}"
+
+
+def test_unreadable_second_jurisdiction_row_without_overall_rows_fails() -> None:
+    page = _page1(
+        jurisdictions=[("$968.00", "$968.00"), ("$", "$")],  # second row: label, no figure
+        overall=False,
+        overall_total=968.0,
+    )
+    with pytest.raises(UbsWorksheetParseError):
+        parse_ubs_worksheet_text([page, _PAGE2])
+
+
+def test_unreadable_jurisdiction_row_fails_even_with_overall_rows() -> None:
+    page = _page1(jurisdictions=[("$968.00", "$968.00"), ("$", "$")], overall_total=1656.60)
+    with pytest.raises(UbsWorksheetParseError):
+        parse_ubs_worksheet_text([page, _PAGE2])
+
+
+def test_an_exact_ten_percent_rate_passes() -> None:
+    sheet = parse_ubs_worksheet_text([_page1(taxable="$10,001.00", total="$1,000.10"), _PAGE2])
+    assert sheet.total_tax == pytest.approx(1000.10)
+    assert round(sheet.rate, 4) == 0.10
+
 
 # ---- 2. whitespace-insensitive detection and parsing
 
@@ -697,12 +731,17 @@ def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_appl
             return real_get_store().transaction()
 
     worker = threading.Thread(target=apply_worksheet, args=(_sheet(),))
+    blocked_inside_merge: list[bool] = []
 
     def merge_with_a_concurrent_apply(existing, new):
         worker.start()
         # Barrier: the worker is confirmed to be at its transaction attempt (the
         # transaction held by this merge keeps it from loading or saving).
         assert attempting.wait(timeout=10)
+        # With the outer transaction the worker stays blocked; without it the
+        # worker completes its write here, so it would not be alive.
+        worker.join(timeout=1.0)
+        blocked_inside_merge.append(worker.is_alive())
         return merge_ubs_orders(existing, new)
 
     with (
@@ -711,6 +750,7 @@ def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_appl
     ):
         ubs_import_mod.save_orders_only([stale])
         worker.join()
+    assert blocked_inside_merge == [True]  # the outer transaction held the worker back
     [stored] = load_ubs_orders()
     assert stored.provisional_rate == pytest.approx(_RATE)
     assert stored.provisional_rate_source == WORKSHEET_SOURCE

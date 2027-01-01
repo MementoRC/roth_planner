@@ -128,6 +128,17 @@ def _notice_failed(notices: Iterable[Notice]) -> bool:
     return any(kind == "error" for kind, _ in notices)
 
 
+def _same_exercise_shape(a: UbsActivityOrder, b: UbsActivityOrder) -> bool:
+    """Same strikes (to the cent) and total share count: a kept worksheet rate only
+    applies to an order that still has the shape the worksheet was matched on."""
+    strikes = {round(lot.grant_price * 100) for lot in a.lots}
+    if strikes != {round(lot.grant_price * 100) for lot in b.lots}:
+        return False
+    shares_a = sum(lot.execution_quantity for lot in a.lots)
+    shares_b = sum(lot.execution_quantity for lot in b.lots)
+    return abs(shares_a - shares_b) <= 0.01
+
+
 def _parse_order(text: str, name: str, notices: list[Notice]) -> UbsActivityOrder:
     """Parse one activity file. Only a provisional (taxes N/A) order looks up the
     stored rate, in this order: the worksheet rate kept on the same stored
@@ -147,6 +158,7 @@ def _parse_order(text: str, name: str, notices: list[Notice]) -> UbsActivityOrde
                 and o.taxes_provisional
                 and o.provisional_rate is not None
                 and o.provisional_rate_source
+                and _same_exercise_shape(o, order)
             ),
             None,
         )
