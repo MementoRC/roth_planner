@@ -228,12 +228,19 @@ ANCHORS: dict[int, dict[str, dict[str, Any]]] = {
 # "This is your adjusted gross income".
 # The exact token "24c" is REQUIRED (no letter wildcard, so a neighbouring 24a/
 # 24b subtotal is never captured); text between the label and that token is
-# skipped lazily (bounded), and the amount may follow on the same line or on
-# the next line (PDF extraction can wrap it). Unlike the other anchors this one
-# may cross a single newline, but only directly after the 24c token.
+# skipped lazily but NEVER across a newline (label, skip and token share one
+# line). The amount is either on that same line after the token, or wrapped onto
+# the very next line where it must stand ALONE (only an optional trailing
+# period/whitespace). A wrapped amount must look like money, so that a blank
+# 24c followed by "25 Federal income tax withheld..." or a stray bare number
+# is never captured: comma-grouped (35,000), with decimals (350.00), or a plain
+# integer of 3+ digits (350); a bare 1-2 digit integer is rejected.
+_WRAPPED_MONEY_ALONE = (
+    r"(?=\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{3,})\.?[^\S\n]*(?:\n|\Z))"
+)
 _TOTAL_TAX_2026_REGEX = (
-    r"Add lines 24a and 24b[\s\S]{0,120}?(?<!\w)24c"
-    r"(?:[^\S\n]|\.)*(?:\n[^\S\n]*)?" + _AMOUNT
+    r"Add lines 24a and 24b[^\n]{0,120}?(?<!\w)24c"
+    r"(?:(?:[^\S\n]|\.)*|[^\S\n]*\n[^\S\n]*" + _WRAPPED_MONEY_ALONE + r")" + _AMOUNT
 )
 ANCHORS[2026] = {
     **ANCHORS[2025],
