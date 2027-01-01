@@ -1,0 +1,132 @@
+"""Use a UBS worksheet's tax RATE to re-price a pending (provisional) UBS order.
+
+A worksheet has no reference number, so it is matched to a stored order by its
+strike (to the cent) and share count (to 0.01 share). Only a still-provisional
+order is ever touched; exactly one match is applied, none or several write
+nothing (several can be resolved by passing the chosen ``reference_number``).
+
+The new tax is ``round(bargain * rate, 2)`` per lot with the bargain taken from
+the ORDER (gross - strike * shares), never from the worksheet's quote. The
+order stays provisional and keeps the rate and its source, so a CSV re-upload
+of the same order reuses it (views/ubs_import.py).
+
+Pure I/O module -- no Streamlit. The read-update-write is one store transaction.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from engine.demo_mode import demo_for_run
+from engine.store import StoreError, get_store
+from engine.ubs_activity_csv import SOURCE_UBS_WORKSHEET, UbsActivityOrder
+from engine.ubs_activity_store import load_ubs_orders, save_ubs_orders
+from engine.ubs_option_worksheet_pdf import UbsWorksheet
+
+WORKSHEET_SOURCE = SOURCE_UBS_WORKSHEET
+_QUANTITY_TOLERANCE = 0.01
+
+Status = Literal["applied", "no_match", "ambiguous", "demo", "error"]
+
+
+@dataclass(frozen=True)
+class ApplyOutcome:
+    """What :func:`apply_worksheet` did; ``candidates`` lists an ambiguous match."""
+
+    status: Status
+    message: str
+    candidates: tuple[UbsActivityOrder, ...] = ()
+
+
+def _cents(value: float) -> int:
+    return round(value * 100)
+
+
+def _order_matches(order: UbsActivityOrder, sheet: UbsWorksheet) -> bool:
+    if not order.taxes_provisional or not order.lots:
+        return False
+    strike = _cents(sheet.option_price)
+    if any(_cents(lot.grant_price) != strike for lot in order.lots):
+        return False
+    shares = sum(lot.execution_quantity for lot in order.lots)
+    return abs(shares - sheet.shares_exercised) <= _QUANTITY_TOLERANCE
+
+
+def matching_orders(
+    orders: Sequence[UbsActivityOrder], sheet: UbsWorksheet
+) -> list[UbsActivityOrder]:
+    """The provisional *orders* with the worksheet's strike and share count."""
+    return [o for o in orders if _order_matches(o, sheet)]
+
+
+def reprice_order(order: UbsActivityOrder, sheet: UbsWorksheet) -> UbsActivityOrder:
+    """*order* with each lot's tax set to ``round(bargain * rate, 2)``; it stays provisional."""
+    rate = sheet.rate
+    lots = tuple(
+        replace(lot, total_taxes=max(0.0, round(lot.bargain_element * rate, 2)))
+        for lot in order.lots
+    )
+    return replace(
+        order,
+        lots=lots,
+        taxes_provisional=True,
+        provisional_rate=rate,
+        provisional_rate_source=WORKSHEET_SOURCE,
+    )
+
+
+def describe_candidate(order: UbsActivityOrder) -> str:
+    """One line naming a candidate order by execution date and quantity."""
+    shares = sum(lot.execution_quantity for lot in order.lots)
+    return f"{order.execution_date.isoformat()} - {shares:g} shares ({order.reference_number})"
+
+
+def _plan(
+    orders: Sequence[UbsActivityOrder], sheet: UbsWorksheet, reference_number: str | None
+) -> tuple[UbsActivityOrder | None, ApplyOutcome | None]:
+    """The order to update, or the outcome that explains why none is."""
+    found = matching_orders(orders, sheet)
+    if reference_number is not None:
+        found = [o for o in found if o.reference_number == reference_number]
+    if not found:
+        return None, ApplyOutcome(
+            "no_match",
+            f"No pending UBS order has a {sheet.option_price:,.2f} strike and "
+            f"{sheet.shares_exercised:g} shares. Nothing was changed; import the order CSV first.",
+        )
+    if len(found) > 1:
+        return None, ApplyOutcome(
+            "ambiguous",
+            f"{len(found)} pending UBS orders match this worksheet. Nothing was changed; "
+            "choose the order it belongs to.",
+            tuple(sorted(found, key=lambda o: (o.execution_date, o.reference_number))),
+        )
+    return found[0], None
+
+
+def apply_worksheet(sheet: UbsWorksheet, reference_number: str | None = None) -> ApplyOutcome:
+    """Apply *sheet*'s rate to the one matching provisional order.
+
+    Demo mode and any store error leave the stored orders untouched (the
+    load-update-save runs inside one transaction), and are reported in the outcome.
+    """
+    if demo_for_run():
+        return ApplyOutcome("demo", "Demo mode: the worksheet rate was not applied or saved.")
+    try:
+        with get_store().transaction():
+            orders = load_ubs_orders()
+            target, refusal = _plan(orders, sheet, reference_number)
+            if target is None:
+                return refusal or ApplyOutcome("no_match", "No matching order.")
+            updated = reprice_order(target, sheet)
+            save_ubs_orders([updated if o is target else o for o in orders])
+    except StoreError as exc:
+        return ApplyOutcome("error", f"The worksheet rate was not applied: {exc}")
+    tax = sum(lot.total_taxes for lot in updated.lots)
+    return ApplyOutcome(
+        "applied",
+        f"Order {updated.reference_number}: provisional tax is now {tax:,.2f} "
+        f"({sheet.rate:.1%}, {WORKSHEET_SOURCE}). Re-scan to refresh this year's income.",
+    )

@@ -116,6 +116,15 @@ def order_to_dict(order: UbsActivityOrder) -> dict[str, Any]:
     """Serialize *order* to a JSON-safe dict. Dates become ISO strings via
     ``.isoformat()``; ``None`` (e.g. no limit price, no funds-available date)
     stays ``None``."""
+    data = _order_core_dict(order)
+    # Written only when set, so an order without a worksheet rate serialises as before.
+    if order.provisional_rate is not None:
+        data["provisional_rate"] = order.provisional_rate
+        data["provisional_rate_source"] = order.provisional_rate_source
+    return data
+
+
+def _order_core_dict(order: UbsActivityOrder) -> dict[str, Any]:
     return {
         "reference_number": order.reference_number,
         "source": order.source,
@@ -161,6 +170,8 @@ def order_from_dict(data: dict[str, Any]) -> UbsActivityOrder:
         total_shares_delivered=data["total_shares_delivered"],
         lots=tuple(_lot_from_dict(lot) for lot in data["lots"]),
         taxes_provisional=bool(data.get("taxes_provisional", False)),
+        provisional_rate=data.get("provisional_rate"),
+        provisional_rate_source=data.get("provisional_rate_source"),
     )
 
 
@@ -188,6 +199,10 @@ def validate_order(order: UbsActivityOrder) -> None:
     signed: list[Any] = []
     if order.limit_price is not None:
         unsigned.append(order.limit_price)
+    if order.provisional_rate is not None:
+        unsigned.append(order.provisional_rate)
+    if order.provisional_rate_source is not None:
+        texts.append(order.provisional_rate_source)
     dates = [order.entry_date, order.execution_date]
     if order.funds_available_date is not None:
         dates.append(order.funds_available_date)

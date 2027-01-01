@@ -130,13 +130,33 @@ def _notice_failed(notices: Iterable[Notice]) -> bool:
 
 def _parse_order(text: str, name: str, notices: list[Notice]) -> UbsActivityOrder:
     """Parse one activity file. Only a provisional (taxes N/A) order looks up the
-    stored rate (rate learned per file, from settled orders of that order's own
-    execution year); a store failure falls back to the default rate with a warning."""
+    stored rate, in this order: the worksheet rate kept on the same stored
+    still-provisional order, else the rate of the latest settled order of that
+    order's own execution year, else the default. A store failure falls back to
+    the default rate with a warning."""
     order = parse_ubs_activity_text(text)
     if not order.taxes_provisional:
         return order
     try:
-        rate = latest_settled_withholding_rate(load_ubs_orders(), order.execution_date.year)
+        stored = load_ubs_orders()
+        kept = next(
+            (
+                o
+                for o in stored
+                if o.reference_number == order.reference_number
+                and o.taxes_provisional
+                and o.provisional_rate is not None
+                and o.provisional_rate_source
+            ),
+            None,
+        )
+        if kept is not None:
+            return parse_ubs_activity_text(
+                text,
+                withholding_rate=kept.provisional_rate,
+                rate_source=kept.provisional_rate_source,
+            )
+        rate = latest_settled_withholding_rate(stored, order.execution_date.year)
     except StoreError:
         notices.append(
             (
