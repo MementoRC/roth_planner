@@ -15,7 +15,7 @@ import pytest
 import engine.demo_mode as demo_mode
 from engine.pdf_import import DocKind, PdfImportResult, _dispatch_pdf, classify_pdf_text
 from engine.store import StoreUnavailableError
-from engine.ubs_activity_csv import parse_ubs_activity_text
+from engine.ubs_activity_csv import parse_ubs_activity_text, reprice_estimated_lots
 from engine.ubs_activity_store import (
     load_ubs_orders,
     order_from_dict,
@@ -33,6 +33,7 @@ from engine.ubs_worksheet_apply import (
     WORKSHEET_SOURCE,
     apply_worksheet,
     matching_orders,
+    undated_candidates,
 )
 from models.ytd_income import YTDSnapshot
 from tests.test_ubs_activity_csv_na import (
@@ -133,9 +134,9 @@ def test_unreadable_date_column_gives_no_date() -> None:
     assert _sheet(date_col="Dec 30").worksheet_date is None
 
 
-def test_missing_jurisdiction_total_falls_back_to_summing_components() -> None:
-    sheet = _sheet(total=None)
-    assert sheet.total_tax == pytest.approx(1320.0 + 272.8 + 63.8)
+def test_missing_jurisdiction_total_fails_the_parse_without_summing_components() -> None:
+    with pytest.raises(UbsWorksheetParseError):
+        _sheet(total=None)
 
 
 @pytest.mark.parametrize(
@@ -406,7 +407,7 @@ def test_collapsed_date_column_is_read() -> None:
 
 
 @pytest.mark.parametrize("collapsed", [False, True])
-def test_overall_total_tax_beats_the_first_jurisdiction_subtotal(collapsed: bool) -> None:
+def test_every_jurisdiction_row_is_summed(collapsed: bool) -> None:
     page = _page1().replace(
         _JURISDICTION,
         "Jurisdiction Total Tax $1,000.00 $1,000.00\nJurisdiction Total Tax $656.60 $656.60",
@@ -415,16 +416,40 @@ def test_overall_total_tax_beats_the_first_jurisdiction_subtotal(collapsed: bool
     assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
 
 
-def test_total_tax_fee_and_commission_minus_fee_is_used_when_it_is_the_only_overall() -> None:
-    page = _drop_rows(_page1(), "Total Tax ", "Jurisdiction Total Tax")
-    page += "\nTotal Tax, Fee and Commission $1,664.60"
+def test_a_state_jurisdiction_row_is_included_in_the_total() -> None:
+    page = _page1().replace(
+        _JURISDICTION, f"{_JURISDICTION}\nJurisdiction Total Tax $100.00 $100.00"
+    )
+    assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1756.60)
+
+
+def test_the_total_tax_row_is_not_used_only_jurisdiction_rows() -> None:
+    page = _page1().replace("Total Tax $1,656.60", "Total Tax $9.99")
     assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
 
 
-def test_jurisdiction_totals_are_summed_when_no_overall_row_exists() -> None:
-    page = _drop_rows(_page1(), "Total Tax ", "Jurisdiction Total Tax")
-    page += "\nJurisdiction Total Tax $1,000.00 $1,656.60\nJurisdiction Total Tax $656.60 $1,656.60"
-    assert parse_ubs_worksheet_text([page]).total_tax == pytest.approx(1656.60)
+def test_spaced_longer_labels_do_not_claim_a_component_row() -> None:
+    page = _page1().replace(
+        f"Federal Tax {_FEDERAL} {_FEDERAL}",
+        f"Federal Tax Withheld $999.00 $999.00\nFederal Tax {_FEDERAL} {_FEDERAL}",
+    )
+    page = page.replace(
+        f"FICA {_FICA} {_FICA}", f"FICA Allocated $1.00 $1.00\nFICA {_FICA} {_FICA}"
+    )
+    page = page.replace(
+        f"Medicare {_MEDICARE} {_MEDICARE}",
+        f"Medicare Surtax $2.00 $2.00\nMedicare {_MEDICARE} {_MEDICARE}",
+    )
+    sheet = parse_ubs_worksheet_text([page])
+    assert (sheet.federal_tax, sheet.fica, sheet.medicare) == (1320.0, 272.8, 63.8)
+
+
+def test_a_spaced_percent_sign_is_never_a_value() -> None:
+    page = _page1().replace(_JURISDICTION, f"{_JURISDICTION} 30.00 %")
+    page = page.replace(f"Federal Tax {_FEDERAL} {_FEDERAL}", f"Federal Tax {_FEDERAL} 30.00 %")
+    sheet = parse_ubs_worksheet_text([page])
+    assert sheet.total_tax == pytest.approx(1656.60)
+    assert sheet.federal_tax == 1320.0
 
 
 def test_footnote_digits_and_percentages_are_not_values() -> None:
@@ -436,12 +461,6 @@ def test_footnote_digits_and_percentages_are_not_values() -> None:
     sheet = parse_ubs_worksheet_text([page])
     assert sheet.total_tax == pytest.approx(1656.60)
     assert sheet.federal_tax == 1320.0
-
-
-def test_total_disagreeing_with_the_components_is_rejected() -> None:
-    page = _page1().replace(_TOTAL, "$1,700.00")  # 38.6% passes the range check
-    with pytest.raises(UbsWorksheetParseError):
-        parse_ubs_worksheet_text([page])
 
 
 # ---- 5. the worksheet date bounds the match
@@ -471,8 +490,32 @@ def test_an_older_sole_match_is_not_silently_repriced() -> None:
     assert matching_orders([older], _sheet()) == []
 
 
-def test_an_undated_worksheet_can_still_match_by_strike_and_shares() -> None:
-    assert len(matching_orders([_provisional()], _sheet(date_col="Dec 30"))) == 1
+def test_an_undated_worksheet_produces_no_automatic_candidates() -> None:
+    undated = _sheet(date_col="Dec 30")
+    assert matching_orders([_provisional()], undated) == []
+    save_ubs_orders([_provisional()])
+    before = ubs_orders_fingerprint()
+    assert apply_worksheet(undated, today=date(2026, 3, 20)).status == "no_match"
+    assert ubs_orders_fingerprint() == before
+
+
+def test_an_undated_worksheet_lists_recent_orders_to_pick_from() -> None:
+    undated = _sheet(date_col="Dec 30")
+    order = _provisional()  # executed 2026-03-15
+    assert undated_candidates([order], undated, today=date(2026, 5, 1)) == [order]  # 47 days
+    assert undated_candidates([order], undated, today=date(2026, 5, 20)) == []  # 66 days
+    assert undated_candidates([order], undated, today=date(2026, 3, 1)) == []  # not yet executed
+
+
+def test_an_undated_worksheet_applies_only_to_the_chosen_recent_order() -> None:
+    undated = _sheet(date_col="Dec 30")
+    save_ubs_orders([_provisional()])
+    old = apply_worksheet(undated, reference_number="FA209912315000", today=date(2026, 9, 1))
+    assert old.status == "no_match"
+    chosen = apply_worksheet(undated, reference_number="FA209912315000", today=date(2026, 4, 1))
+    assert chosen.status == "applied"
+    [stored] = load_ubs_orders()
+    assert stored.provisional_rate_source == WORKSHEET_SOURCE
 
 
 # ---- 6. apply touches only estimated lots; label and value never disagree
@@ -542,6 +585,40 @@ def test_a_csv_parsed_before_the_worksheet_was_applied_keeps_the_worksheet_rate(
     assert stored.provisional_rate == pytest.approx(_RATE)
     assert stored.provisional_rate_source == WORKSHEET_SOURCE
     assert stored.lots[0].total_taxes == _rounded(stored, _RATE)
+
+
+def test_a_csv_carrying_another_rate_never_overwrites_the_worksheet_rate() -> None:
+    save_ubs_orders([_provisional()])
+    apply_worksheet(_sheet())
+    other = reprice_estimated_lots(_provisional(), 0.2965, "same-year settled order")
+    assert other.provisional_rate == pytest.approx(0.2965)
+    ubs_import_mod.save_orders_only([other])
+    [stored] = load_ubs_orders()
+    assert stored.provisional_rate == pytest.approx(_RATE)
+    assert stored.provisional_rate_source == WORKSHEET_SOURCE
+    assert stored.lots[0].total_taxes == _rounded(stored, _RATE)
+
+
+def test_save_orders_only_is_one_transaction_against_a_concurrent_worksheet_apply() -> None:
+    import threading
+
+    from engine.ubs_activity_store import merge_ubs_orders
+
+    stale = _provisional()
+    save_ubs_orders([stale])
+    worker = threading.Thread(target=apply_worksheet, args=(_sheet(),))
+
+    def merge_with_a_concurrent_apply(existing, new):
+        worker.start()
+        worker.join(timeout=0.3)  # a transaction holds the apply back; without one it lands here
+        return merge_ubs_orders(existing, new)
+
+    with patch.object(ubs_import_mod, "merge_ubs_orders", merge_with_a_concurrent_apply):
+        ubs_import_mod.save_orders_only([stale])
+    worker.join(timeout=5)
+    [stored] = load_ubs_orders()
+    assert stored.provisional_rate == pytest.approx(_RATE)
+    assert stored.provisional_rate_source == WORKSHEET_SOURCE
 
 
 def test_a_settled_csv_still_replaces_the_worksheet_estimate_in_the_merge() -> None:

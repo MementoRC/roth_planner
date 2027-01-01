@@ -22,6 +22,7 @@ from engine.ubs_worksheet_apply import (
     apply_worksheet,
     describe_candidate,
     matching_orders,
+    undated_candidates,
 )
 
 QUEUE_KEY = "ubs_worksheets"
@@ -33,6 +34,12 @@ NO_MATCH_NOTICE = (
     "the order CSV first, then scan the worksheet again. A worksheet prices one strike, so "
     "an order that sold shares at more than one strike can never be matched, and "
     "importing its CSV again will not change that."
+)
+
+UNDATED_NOTICE = (
+    "This worksheet has no readable date, so no order is matched automatically. The pending "
+    "orders below (last 60 days, same strike and share count) are listed for you to choose; "
+    "check the execution date and quantity before applying."
 )
 
 
@@ -97,18 +104,28 @@ def render_ubs_worksheet_review() -> None:
             f"**UBS worksheet** ({sheet.worksheet_date or 'undated'}): {sheet.shares_exercised:g} "
             f"shares at a {sheet.option_price:,.2f} strike, tax rate {sheet.rate:.1%}"
         )
+        undated = sheet.worksheet_date is None
         try:
-            candidates = matching_orders(load_ubs_orders(), sheet)
+            stored = load_ubs_orders()
         except StoreError as exc:
             st.error(f"The stored UBS orders could not be read: {exc}")
             continue
+        candidates = (
+            undated_candidates(stored, sheet) if undated else matching_orders(stored, sheet)
+        )
         chosen: str | None = None
+        if undated:
+            st.info(UNDATED_NOTICE)
         if not candidates:
             st.info(NO_MATCH_NOTICE)
-        elif len(candidates) > 1:
+        elif len(candidates) == 1 and not undated:
+            chosen = candidates[0].reference_number
+            st.write(f"Matching order: {describe_candidate(candidates[0])}")
+        else:
             ordered = sorted(candidates, key=lambda o: (o.execution_date, o.reference_number))
             labels = {o.reference_number: describe_candidate(o) for o in ordered}
-            st.info(f"{len(candidates)} pending orders match. Choose the one this belongs to.")
+            if not undated:
+                st.info(f"{len(candidates)} pending orders match. Choose the one this belongs to.")
             chosen = st.selectbox(
                 "Order",
                 list(labels),

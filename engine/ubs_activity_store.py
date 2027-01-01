@@ -55,10 +55,10 @@ def merge_ubs_orders(
     provisional one whatever the upload order, and between two of the same
     kind the later one wins.
 
-    A provisional *new* order that carries no rate of its own and replaces a
-    still-provisional stored order holding a UBS worksheet rate keeps that rate
-    (its estimated lots are re-priced with it): the upload may have been parsed
-    before the worksheet was applied, and must not erase it. Run inside the
+    A provisional *new* order that replaces a still-provisional stored order
+    holding a UBS worksheet rate keeps the stored rate, whatever rate the upload
+    carries (its estimated lots are re-priced with it): the upload may have been
+    parsed before the worksheet was applied, and must not erase it. Run inside the
     caller's load-merge-save transaction, this reads the stored rate atomically.
     """
     merged = {o.reference_number: o for o in existing}
@@ -68,10 +68,11 @@ def merge_ubs_orders(
         if order.taxes_provisional and order.reference_number in settled:
             continue
         prior = merged.get(order.reference_number)
+        # A worksheet-derived rate is replaced only by a newer worksheet apply or
+        # by settled taxes, never by a CSV re-upload, whatever rate that CSV carries.
         if (
             prior is not None
             and order.taxes_provisional
-            and order.provisional_rate is None
             and prior.taxes_provisional
             and prior.provisional_rate is not None
             and prior.provisional_rate_source

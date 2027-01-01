@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from engine.store import CorruptDocumentError, StoreError
+from engine.store import CorruptDocumentError, StoreError, get_store
 from engine.ubs_activity_csv import (
     KIND_HISTORY,
     KIND_HOLDINGS,
@@ -213,9 +213,12 @@ def import_option_exercise_files(
 def save_orders_only(orders: list[UbsActivityOrder]) -> list[Notice]:
     """Merge *orders* into the stored ones without touching the YTD snapshot."""
     try:
-        existing = load_ubs_orders()
-        merged = merge_ubs_orders(existing, orders)
-        save_ubs_orders(merged)
+        # Load, merge and save in ONE transaction so a concurrent worksheet apply
+        # cannot commit in between and be overwritten.
+        with get_store().transaction():
+            existing = load_ubs_orders()
+            merged = merge_ubs_orders(existing, orders)
+            save_ubs_orders(merged)
     except UbsActivityStoreError as exc:
         return [("error", f"Exercise orders not imported: the stored data is unreadable ({exc}).")]
     notices: list[Notice] = [

@@ -22,7 +22,9 @@ reading could not be checked against a real PDF from this repository.
 
 pdfplumber strips the spaces inside labels in some broker PDFs (e.g.
 "TransactionWorksheet-SDSMethod", "SharesExercised40.00"), so every label is
-matched with its whitespace ignored and a figure may follow its label directly.
+matched by EXACT equality with its whitespace removed and case ignored (no prefix
+matching), and a figure may follow its label directly. The total tax is the sum of
+the Total column of every "Jurisdiction Total Tax" row.
 
 Pure: works on already-extracted page strings, no pdfplumber, no Streamlit.
 """
@@ -42,7 +44,6 @@ class UbsWorksheetParseError(ValueError):
 
 MIN_RATE = 0.10
 MAX_RATE = 0.60
-_COMPONENT_TOLERANCE = 1.0  # dollars: the overall tax vs federal + FICA + Medicare
 
 
 def _loose(label: str) -> str:
@@ -97,61 +98,58 @@ def _to_number(token: str) -> float:
 
 
 def _is_money(token: str) -> bool:
-    """A dollar figure: carries a ``$`` and/or exactly two decimals, and is not a percentage."""
-    return not token.endswith("%") and ("$" in token or bool(re.search(r"\.\d{2}\)?$", token)))
+    """A dollar figure: carries a ``$`` or exactly two decimals."""
+    return "$" in token or bool(re.search(r"\.\d{2}\)?$", token))
 
 
-def _row_re(label: str, *, strict: bool = False) -> re.Pattern[str]:
-    """A line that starts with *label* (whitespace-insensitive). The label must not run
-    into more letters; *strict* also refuses a following word or ", word"
-    ("Total Tax" must not claim "Total Tax, Fee and Commission")."""
-    after = r"(?![A-Za-z])"
-    if strict:
-        after = r"(?![A-Za-z]|[ \t]*[A-Za-z]|[ \t]*,)"
-    return re.compile(rf"^[ \t]*{_loose(label)}{after}(.*)$", re.IGNORECASE | re.MULTILINE)
+def _squash(label: str) -> str:
+    """A label with all whitespace removed, lowercased."""
+    return re.sub(r"\s+", "", label).lower()
 
 
-def _row_values(
-    text: str, label: str, *, strict: bool = False, integers: bool = False
-) -> list[list[float]]:
-    """The money figures of every line starting with *label*, in column order."""
+def _split_row(line: str) -> tuple[str, str]:
+    """A line as (label text up to its first figure, the rest)."""
+    cut = next((i for i, ch in enumerate(line) if ch in "$0123456789("), len(line))
+    return line[:cut], line[cut:]
+
+
+def _money_tokens(rest: str, *, integers: bool) -> list[str]:
+    """The figures of *rest*: money-formatted ones, never one followed by ``%``."""
+    tokens: list[str] = []
+    for match in _CANDIDATE_RE.finditer(rest):
+        if rest[match.end() :].lstrip().startswith("%") or match.group().endswith("%"):
+            continue
+        tokens.append(match.group())
+    money = [t for t in tokens if _is_money(t)]
+    if not money and integers:
+        return [t for t in tokens if _INTEGER_RE.fullmatch(t)]
+    return money
+
+
+def _row_values(text: str, label: str, *, integers: bool = False) -> list[list[float]]:
+    """The figures of every line whose label EQUALS *label* (whitespace and case aside)."""
+    wanted = _squash(label)
     rows: list[list[float]] = []
-    for match in _row_re(label, strict=strict).finditer(text):
-        rest = match.group(1)
-        tokens = [t for t in _CANDIDATE_RE.findall(rest) if _is_money(t)]
-        if not tokens and integers:
-            tokens = _INTEGER_RE.findall(rest)
-        rows.append([_to_number(t) for t in tokens])
+    for line in text.splitlines():
+        head, rest = _split_row(line)
+        if _squash(head) == wanted:
+            rows.append([_to_number(t) for t in _money_tokens(rest, integers=integers)])
     return rows
 
 
-def _row_total(
-    text: str, label: str, *, strict: bool = False, integers: bool = False
-) -> float | None:
-    """The last figure (the Total column) of the first line starting with *label*."""
-    for values in _row_values(text, label, strict=strict, integers=integers):
+def _row_total(text: str, label: str, *, integers: bool = False) -> float | None:
+    """The last figure (the Total column) of the first line labelled *label*."""
+    for values in _row_values(text, label, integers=integers):
         if values:
             return values[-1]
     return None
 
 
 def _overall_tax(text: str) -> float | None:
-    """The worksheet's overall tax: the "Total Tax" row; else "Total Tax, Fee and
-    Commission" less "Total Fee and Commission"; else the Jurisdiction Total Tax
-    rows summed (one row: its Total column; several: each one's Allocated column)."""
-    direct = _row_total(text, "Total Tax", strict=True)
-    if direct is not None:
-        return direct
-    combined = _row_total(text, "Total Tax, Fee and Commission")
-    fees = _row_total(text, "Total Fee and Commission")
-    if combined is not None and fees is not None:
-        return combined - fees
+    """The sum of the Total column of every "Jurisdiction Total Tax" row (one row per
+    jurisdiction, so state and other taxes are included); None when there is none."""
     rows = [v for v in _row_values(text, "Jurisdiction Total Tax") if v]
-    if len(rows) == 1:
-        return rows[0][-1]
-    if rows:
-        return sum(v[0] for v in rows)
-    return None
+    return sum(v[-1] for v in rows) if rows else None
 
 
 def _worksheet_date(text: str) -> str | None:
@@ -186,23 +184,15 @@ def parse_ubs_worksheet_text(pages: Sequence[str]) -> UbsWorksheet:
         raise UbsWorksheetParseError(
             "worksheet is missing Shares Exercised, Option Price or Taxable Compensation"
         )
-    parts = (federal or 0.0, fica or 0.0, medicare or 0.0)
     if total is None:
-        if federal is None and fica is None and medicare is None:
-            raise UbsWorksheetParseError("worksheet has no total tax or tax components")
-        total = sum(parts)
-    elif None not in (federal, fica, medicare) and abs(total - sum(parts)) > _COMPONENT_TOLERANCE:
-        raise UbsWorksheetParseError(
-            f"worksheet total tax {total:,.2f} does not match federal + FICA + Medicare "
-            f"{sum(parts):,.2f}"
-        )
+        raise UbsWorksheetParseError("worksheet has no Jurisdiction Total Tax row")
     sheet = UbsWorksheet(
         shares_exercised=shares,
         option_price=price,
         taxable_compensation=taxable,
-        federal_tax=parts[0],
-        fica=parts[1],
-        medicare=parts[2],
+        federal_tax=federal or 0.0,
+        fica=fica or 0.0,
+        medicare=medicare or 0.0,
         total_tax=total,
         worksheet_date=_worksheet_date(text),
     )

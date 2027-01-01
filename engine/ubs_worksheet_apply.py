@@ -2,8 +2,9 @@
 
 A worksheet has no reference number, so it is matched to a stored order by its
 strike (to the cent), share count (to 0.01 share) and date: the order must have
-executed on or after the worksheet date and within 10 days of it (an undated
-worksheet skips the date test). Only a still-provisional order is ever touched
+executed on or after the worksheet date and within 10 days of it. An undated
+worksheet matches nothing automatically: the user picks among the provisional
+orders of the last 60 days. Only a still-provisional order is ever touched
 and only its rate-estimated lots: a lot with a reported tax, or one UBS already
 deducted (inferable from its net proceeds), keeps it. All lots must share the
 worksheet's single strike. Exactly one match is applied, none or several write
@@ -38,6 +39,7 @@ from engine.ubs_option_worksheet_pdf import UbsWorksheet
 WORKSHEET_SOURCE = SOURCE_UBS_WORKSHEET
 _QUANTITY_TOLERANCE = 0.01
 MAX_DAYS_AFTER_WORKSHEET = 10
+RECENT_ORDER_DAYS = 60
 
 Status = Literal["applied", "no_match", "ambiguous", "demo", "error"]
 
@@ -57,20 +59,19 @@ def _cents(value: float) -> int:
 
 def _in_date_window(order: UbsActivityOrder, sheet: UbsWorksheet) -> bool:
     """The order executed on or after the worksheet date, within 10 days of it. A
-    worksheet whose date could not be read cannot be checked and passes."""
+    worksheet whose date could not be read never matches automatically."""
     if sheet.worksheet_date is None:
-        return True
+        return False
     lag = (order.execution_date - date.fromisoformat(sheet.worksheet_date)).days
     return 0 <= lag <= MAX_DAYS_AFTER_WORKSHEET
 
 
-def _order_matches(order: UbsActivityOrder, sheet: UbsWorksheet) -> bool:
+def _shape_matches(order: UbsActivityOrder, sheet: UbsWorksheet) -> bool:
+    """Provisional, with an estimated lot, the worksheet's single strike and share count."""
     if not order.taxes_provisional or not order.lots:
         return False
     # Only rate-estimated lots are ever repriced; reported or deducted taxes are facts.
     if not any(lot_tax_is_estimate(lot) for lot in order.lots):
-        return False
-    if not _in_date_window(order, sheet):
         return False
     strike = _cents(sheet.option_price)
     if any(_cents(lot.grant_price) != strike for lot in order.lots):
@@ -82,8 +83,21 @@ def _order_matches(order: UbsActivityOrder, sheet: UbsWorksheet) -> bool:
 def matching_orders(
     orders: Sequence[UbsActivityOrder], sheet: UbsWorksheet
 ) -> list[UbsActivityOrder]:
-    """The provisional *orders* with the worksheet's strike and share count."""
-    return [o for o in orders if _order_matches(o, sheet)]
+    """The provisional *orders* with the worksheet's strike, share count and date."""
+    return [o for o in orders if _shape_matches(o, sheet) and _in_date_window(o, sheet)]
+
+
+def undated_candidates(
+    orders: Sequence[UbsActivityOrder], sheet: UbsWorksheet, today: date | None = None
+) -> list[UbsActivityOrder]:
+    """For a worksheet with no date: the provisional orders of the last
+    ``RECENT_ORDER_DAYS`` days with its strike and share count, for the user to pick."""
+    now = today or date.today()
+    return [
+        o
+        for o in orders
+        if _shape_matches(o, sheet) and 0 <= (now - o.execution_date).days <= RECENT_ORDER_DAYS
+    ]
 
 
 def reprice_order(order: UbsActivityOrder, sheet: UbsWorksheet) -> UbsActivityOrder:
@@ -99,10 +113,22 @@ def describe_candidate(order: UbsActivityOrder) -> str:
 
 
 def _plan(
-    orders: Sequence[UbsActivityOrder], sheet: UbsWorksheet, reference_number: str | None
+    orders: Sequence[UbsActivityOrder],
+    sheet: UbsWorksheet,
+    reference_number: str | None,
+    today: date | None = None,
 ) -> tuple[UbsActivityOrder | None, ApplyOutcome | None]:
     """The order to update, or the outcome that explains why none is."""
-    found = matching_orders(orders, sheet)
+    if sheet.worksheet_date is None:
+        if reference_number is None:
+            return None, ApplyOutcome(
+                "no_match",
+                "This worksheet has no readable date, so no order is matched "
+                "automatically. Nothing was changed; choose the order it belongs to.",
+            )
+        found = undated_candidates(orders, sheet, today)
+    else:
+        found = matching_orders(orders, sheet)
     if reference_number is not None:
         found = [o for o in found if o.reference_number == reference_number]
     if not found:
@@ -123,8 +149,11 @@ def _plan(
     return found[0], None
 
 
-def apply_worksheet(sheet: UbsWorksheet, reference_number: str | None = None) -> ApplyOutcome:
-    """Apply *sheet*'s rate to the one matching provisional order.
+def apply_worksheet(
+    sheet: UbsWorksheet, reference_number: str | None = None, today: date | None = None
+) -> ApplyOutcome:
+    """Apply *sheet*'s rate to the one matching provisional order (an undated
+    worksheet needs the chosen *reference_number*).
 
     Demo mode and any store error leave the stored orders untouched (the
     load-update-save runs inside one transaction), and are reported in the outcome.
@@ -134,7 +163,7 @@ def apply_worksheet(sheet: UbsWorksheet, reference_number: str | None = None) ->
     try:
         with get_store().transaction():
             orders = load_ubs_orders()
-            target, refusal = _plan(orders, sheet, reference_number)
+            target, refusal = _plan(orders, sheet, reference_number, today)
             if target is None:
                 return refusal or ApplyOutcome("no_match", "No matching order.")
             updated = reprice_order(target, sheet)
