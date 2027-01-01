@@ -226,7 +226,15 @@ ANCHORS: dict[int, dict[str, dict[str, Any]]] = {
 # fallback to 24a, which would understate tax when 24b is nonzero). New line
 # 11b ("Amount from line 11a") cannot match the AGI anchor, which is keyed on
 # "This is your adjusted gross income".
-_TOTAL_TAX_2026_REGEX = r"Add lines 24a and 24b" + _LEADER + _line_skip("24") + _AMOUNT
+# The exact token "24c" is REQUIRED (no letter wildcard, so a neighbouring 24a/
+# 24b subtotal is never captured); text between the label and that token is
+# skipped lazily (bounded), and the amount may follow on the same line or on
+# the next line (PDF extraction can wrap it). Unlike the other anchors this one
+# may cross a single newline, but only directly after the 24c token.
+_TOTAL_TAX_2026_REGEX = (
+    r"Add lines 24a and 24b[\s\S]{0,120}?(?<!\w)24c"
+    r"(?:[^\S\n]|\.)*(?:\n[^\S\n]*)?" + _AMOUNT
+)
 ANCHORS[2026] = {
     **ANCHORS[2025],
     "total_federal_tax": {

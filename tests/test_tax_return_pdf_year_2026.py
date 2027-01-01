@@ -65,6 +65,26 @@ def test_tax_return_pdf_2026_total_tax_not_24a_when_24c_missing() -> None:
     assert rec.total_federal_tax == 0.0
 
 
+def test_tax_return_pdf_2026_total_tax_amount_wrapped_to_next_line() -> None:
+    page2 = "Form 1040 (2026) Page 2\n24c Add lines 24a and 24b . . . . . . . . 24c\n35,000.\n"
+    rec = parse_form_1040_text([_F1040_2026, page2, _SCH1])
+    assert rec.total_federal_tax == pytest.approx(35_000.0)
+
+
+def test_tax_return_pdf_2026_neighbour_tokens_after_label_not_taken() -> None:
+    page2 = (
+        "Form 1040 (2026) Page 2\nAdd lines 24a and 24b . . 24a 30,000. 24b 5,000. 24c 35,000.\n"
+    )
+    rec = parse_form_1040_text([_F1040_2026, page2, _SCH1])
+    assert rec.total_federal_tax == pytest.approx(35_000.0)
+
+
+def test_tax_return_pdf_2026_only_24a_24b_after_label_is_not_total() -> None:
+    page2 = "Form 1040 (2026) Page 2\nAdd lines 24a and 24b . . 24a 30,000. 24b 5,000.\n"
+    rec = parse_form_1040_text([_F1040_2026, page2, _SCH1])
+    assert rec.total_federal_tax == 0.0
+
+
 def test_tax_return_pdf_2025_total_tax_anchor_unchanged() -> None:
     assert ANCHORS[2025]["total_federal_tax"]["line"] == "24"
     assert ANCHORS[2026]["total_federal_tax"]["line"] == "24c"
