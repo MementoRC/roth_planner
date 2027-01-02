@@ -81,6 +81,16 @@ def trad_deduction_is_estimated(tax_year: int) -> bool:
     return tax_year > 2026 and tax_year not in TRAD_DEDUCTION_PHASEOUT_BY_YEAR
 
 
+def trad_deduction_estimate_note(tax_year: int, threshold_used: bool) -> str | None:
+    """Caption warning that the Traditional deduction thresholds are estimates, else None."""
+    if not (threshold_used and trad_deduction_is_estimated(tax_year)):
+        return None
+    return (
+        f"{tax_year} deduction thresholds are estimated by inflation-indexing the 2026 "
+        "figures; they are not the published IRS values."
+    )
+
+
 def trad_deduction_phaseout_for_year(
     tax_year: int, key: str, cpi: float = DEFAULT_CPI
 ) -> tuple[float, float]:
@@ -145,6 +155,9 @@ conversion, so the pro-rata rule does NOT apply.
 2. **Tax filing**
 """)
 
+        estimate_note = trad_deduction_estimate_note(tax_year, has_workplace_plan)
+        if estimate_note:
+            st.caption(estimate_note)
         if (
             has_workplace_plan
             and magi
@@ -528,13 +541,11 @@ def render(hh: Household):
 
         # Traditional IRA deduction
         st.markdown("#### Traditional IRA Deduction")
-        if (workplace or (filing == "MFJ" and other_workplace)) and trad_deduction_is_estimated(
-            tax_year
-        ):
-            st.caption(
-                f"{tax_year} deduction thresholds are estimated by inflation-indexing the 2026 "
-                "figures; they are not the published IRS values."
-            )
+        estimate_note = trad_deduction_estimate_note(
+            tax_year, workplace or (filing == "MFJ" and other_workplace)
+        )
+        if estimate_note:
+            st.caption(estimate_note)
         if workplace:
             key = f"{filing}_active" if filing == "MFJ" else filing
             ded_lower, ded_upper = trad_deduction_phaseout_for_year(tax_year, key)

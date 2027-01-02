@@ -4,14 +4,35 @@ import pytest
 
 from engine.roth_contribution import CONTRIB_LIMIT_BY_YEAR, ROTH_PHASEOUT_BY_YEAR
 from views.roth_eligibility import (
+    _render_recharacterization,
     catchup_50_for_year,
     contrib_limit_for_year,
     default_year_index,
     roth_phaseout_for_year,
     tax_year_options,
+    trad_deduction_estimate_note,
     trad_deduction_is_estimated,
     trad_deduction_phaseout_for_year,
 )
+
+
+def test_estimate_note_only_for_estimated_year_with_threshold():
+    assert "2027" in trad_deduction_estimate_note(2027, True)
+    assert trad_deduction_estimate_note(2027, False) is None
+    assert trad_deduction_estimate_note(2026, True) is None
+
+
+@pytest.mark.parametrize(("year", "expect_caption"), [(2027, True), (2026, False)])
+def test_recharacterization_shows_estimate_caption(monkeypatch, year, expect_caption):
+    from unittest.mock import MagicMock
+
+    fake_st = MagicMock()
+    monkeypatch.setattr("views.roth_eligibility.st", fake_st)
+    _render_recharacterization(
+        "Tester", year, 1_000, 1_000.0, 300_000.0, "MFJ", 250_000.0, 260_000.0, True
+    )
+    captions = [c.args[0] for c in fake_st.caption.call_args_list]
+    assert any("estimated" in c for c in captions) is expect_caption
 
 
 @pytest.mark.parametrize(("year", "expected"), [(2025, False), (2026, False), (2027, True)])
