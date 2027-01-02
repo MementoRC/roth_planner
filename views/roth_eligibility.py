@@ -66,6 +66,16 @@ TRAD_DEDUCTION_PHASEOUT_BY_YEAR: dict[int, dict[str, tuple[int, int]]] = {
 TRAD_DEDUCTION_PHASEOUT = TRAD_DEDUCTION_PHASEOUT_BY_YEAR[2026]
 
 
+def tax_year_options() -> list[int]:
+    """Selectable tax years: those with both a contribution limit and a Roth phase-out."""
+    return sorted(set(CONTRIB_LIMIT_BY_YEAR) & set(ROTH_PHASEOUT_BY_YEAR))
+
+
+def default_year_index(options: list[int], base_year: int) -> int:
+    """Index of *base_year* in *options*, else the latest year."""
+    return options.index(base_year) if base_year in options else len(options) - 1
+
+
 def trad_deduction_phaseout_for_year(
     tax_year: int, key: str, cpi: float = DEFAULT_CPI
 ) -> tuple[float, float]:
@@ -244,10 +254,11 @@ def render(hh: Household):
     from_record = bool(scanned_1040s)
 
     with col1:
+        year_options = tax_year_options()
         tax_year = st.selectbox(
             "Tax Year",
-            [2025, 2026],
-            index=[2025, 2026].index(hh.base_year) if hh.base_year in [2025, 2026] else 1,
+            year_options,
+            index=default_year_index(year_options, hh.base_year),
             key="elig_tax_year",
         )
         render_canonical_field("Filing status", hh.filing_status, key="filing")
