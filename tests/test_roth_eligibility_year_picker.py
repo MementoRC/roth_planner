@@ -35,6 +35,27 @@ def test_recharacterization_shows_estimate_caption(monkeypatch, year, expect_cap
     assert any("estimated" in c for c in captions) is expect_caption
 
 
+def test_recharacterization_threshold_uses_household_cpi(monkeypatch):
+    from unittest.mock import MagicMock
+
+    cpi = 0.09
+    _, upper = trad_deduction_phaseout_for_year(2027, "MFJ_active", cpi=cpi)
+    _, default_upper = trad_deduction_phaseout_for_year(2027, "MFJ_active")
+    assert upper != default_upper
+    fake_st = MagicMock()
+    monkeypatch.setattr("views.roth_eligibility.st", fake_st)
+
+    def markdowns(magi):
+        fake_st.reset_mock()
+        _render_recharacterization(
+            "Tester", 2027, 1_000, 1_000.0, magi, "MFJ", 250_000.0, 260_000.0, True, cpi=cpi
+        )
+        return " ".join(str(c.args[0]) for c in fake_st.markdown.call_args_list)
+
+    assert "not deductible" in markdowns(upper + 1)
+    assert "not deductible" not in markdowns(upper - 1)
+
+
 @pytest.mark.parametrize(("year", "expected"), [(2025, False), (2026, False), (2027, True)])
 def test_trad_deduction_is_estimated(year, expected):
     assert trad_deduction_is_estimated(year) is expected

@@ -123,6 +123,7 @@ def _render_recharacterization(
     phase_out_lower: float,
     phase_out_upper: float,
     has_workplace_plan: bool,
+    cpi: float = DEFAULT_CPI,
 ):
     """Show recharacterization opportunity when Trad was contributed but Roth was available."""
     rechar_amount = min(trad_contrib, int(roth_allowed))
@@ -162,7 +163,7 @@ conversion, so the pro-rata rule does NOT apply.
             has_workplace_plan
             and magi
             > trad_deduction_phaseout_for_year(
-                tax_year, f"{filing}_active" if filing == "MFJ" else filing
+                tax_year, f"{filing}_active" if filing == "MFJ" else filing, cpi=cpi
             )[1]
         ):
             st.markdown(
@@ -469,6 +470,7 @@ def render(hh: Household):
                     lower,
                     upper,
                     workplace,
+                    cpi=hh.cpi_assumption,
                 )
             else:
                 st.error(
