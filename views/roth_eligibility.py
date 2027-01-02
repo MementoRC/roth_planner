@@ -548,7 +548,9 @@ def render(hh: Household):
             st.caption(estimate_note)
         if workplace:
             key = f"{filing}_active" if filing == "MFJ" else filing
-            ded_lower, ded_upper = trad_deduction_phaseout_for_year(tax_year, key)
+            ded_lower, ded_upper = trad_deduction_phaseout_for_year(
+                tax_year, key, cpi=hh.cpi_assumption
+            )
             deductible = _phase_out(magi, ded_lower, ded_upper, float(limit))
             if deductible >= limit:
                 st.write(
@@ -563,7 +565,9 @@ def render(hh: Household):
                     f"**Not deductible** — MAGI {fmt_dollars(magi)} exceeds {filing} limit with workplace plan ({fmt_dollars(ded_upper)})"
                 )
         elif filing == "MFJ" and other_workplace:
-            ded_lower, ded_upper = trad_deduction_phaseout_for_year(tax_year, "MFJ_spouse_only")
+            ded_lower, ded_upper = trad_deduction_phaseout_for_year(
+                tax_year, "MFJ_spouse_only", cpi=hh.cpi_assumption
+            )
             deductible = _phase_out(magi, ded_lower, ded_upper, float(limit))
             if deductible >= limit:
                 st.write(

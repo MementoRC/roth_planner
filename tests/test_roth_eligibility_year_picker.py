@@ -44,13 +44,18 @@ def test_options_include_2027_and_come_from_tables():
     opts = tax_year_options()
     assert 2027 in opts
     assert opts == sorted(opts)
-    assert set(opts) <= set(CONTRIB_LIMIT_BY_YEAR)
-    assert set(opts) <= set(ROTH_PHASEOUT_BY_YEAR)
+    assert opts == sorted(set(CONTRIB_LIMIT_BY_YEAR) & set(ROTH_PHASEOUT_BY_YEAR))
 
 
 def test_options_restricted_to_years_with_both_tables(monkeypatch):
     monkeypatch.setitem(CONTRIB_LIMIT_BY_YEAR, 2099, 1)
     assert 2099 not in tax_year_options()
+
+
+def test_year_added_to_both_tables_appears(monkeypatch):
+    monkeypatch.setitem(CONTRIB_LIMIT_BY_YEAR, 2099, 1)
+    monkeypatch.setitem(ROTH_PHASEOUT_BY_YEAR, 2099, {})
+    assert tax_year_options()[-1] == 2099
 
 
 def test_default_index_uses_base_year_when_listed():
