@@ -76,6 +76,11 @@ def default_year_index(options: list[int], base_year: int) -> int:
     return options.index(base_year) if base_year in options else len(options) - 1
 
 
+def trad_deduction_is_estimated(tax_year: int) -> bool:
+    """True when the Traditional deduction thresholds are CPI-indexed, not published."""
+    return tax_year > 2026 and tax_year not in TRAD_DEDUCTION_PHASEOUT_BY_YEAR
+
+
 def trad_deduction_phaseout_for_year(
     tax_year: int, key: str, cpi: float = DEFAULT_CPI
 ) -> tuple[float, float]:
@@ -523,6 +528,13 @@ def render(hh: Household):
 
         # Traditional IRA deduction
         st.markdown("#### Traditional IRA Deduction")
+        if (workplace or (filing == "MFJ" and other_workplace)) and trad_deduction_is_estimated(
+            tax_year
+        ):
+            st.caption(
+                f"{tax_year} deduction thresholds are estimated by inflation-indexing the 2026 "
+                "figures; they are not the published IRS values."
+            )
         if workplace:
             key = f"{filing}_active" if filing == "MFJ" else filing
             ded_lower, ded_upper = trad_deduction_phaseout_for_year(tax_year, key)

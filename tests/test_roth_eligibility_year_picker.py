@@ -9,8 +9,14 @@ from views.roth_eligibility import (
     default_year_index,
     roth_phaseout_for_year,
     tax_year_options,
+    trad_deduction_is_estimated,
     trad_deduction_phaseout_for_year,
 )
+
+
+@pytest.mark.parametrize(("year", "expected"), [(2025, False), (2026, False), (2027, True)])
+def test_trad_deduction_is_estimated(year, expected):
+    assert trad_deduction_is_estimated(year) is expected
 
 
 def test_options_include_2027_and_come_from_tables():
