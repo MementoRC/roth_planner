@@ -2,7 +2,11 @@
 
 import pytest
 
-from engine.roth_contribution import CONTRIB_LIMIT_BY_YEAR, ROTH_PHASEOUT_BY_YEAR
+from engine.roth_contribution import (
+    CATCHUP_50_BY_YEAR,
+    CONTRIB_LIMIT_BY_YEAR,
+    ROTH_PHASEOUT_BY_YEAR,
+)
 from views.roth_eligibility import (
     _render_recharacterization,
     catchup_50_for_year,
@@ -17,7 +21,10 @@ from views.roth_eligibility import (
 
 
 def test_estimate_note_only_for_estimated_year_with_threshold():
-    assert "2027" in trad_deduction_estimate_note(2027, True)
+    note = trad_deduction_estimate_note(2027, True)
+    assert "2027" in note
+    assert "estimated" in note
+    assert "not the published IRS values" in note
     assert trad_deduction_estimate_note(2027, False) is None
     assert trad_deduction_estimate_note(2026, True) is None
 
@@ -33,6 +40,7 @@ def test_recharacterization_shows_estimate_caption(monkeypatch, year, expect_cap
     )
     captions = [c.args[0] for c in fake_st.caption.call_args_list]
     assert any("estimated" in c for c in captions) is expect_caption
+    assert any("not the published IRS values" in c for c in captions) is expect_caption
 
 
 def test_recharacterization_threshold_uses_household_cpi(monkeypatch):
@@ -92,8 +100,15 @@ def test_default_index_falls_back_to_latest(base_year):
 def test_2027_lookups_do_not_raise(filing):
     lower, upper = roth_phaseout_for_year(2027, filing)
     assert upper > lower
-    assert contrib_limit_for_year(2027) > 0
-    assert catchup_50_for_year(2027) > 0
+    assert contrib_limit_for_year(2027) == CONTRIB_LIMIT_BY_YEAR[2027]
+    assert catchup_50_for_year(2027) == CATCHUP_50_BY_YEAR[2027]
+
+
+@pytest.mark.parametrize(
+    ("filing", "expected"), [("MFJ", (250_000, 260_000)), ("Single", (158_000, 173_000))]
+)
+def test_2027_roth_phaseout_matches_table(filing, expected):
+    assert roth_phaseout_for_year(2027, filing) == expected
 
 
 @pytest.mark.parametrize("key", ["MFJ_active", "MFJ_spouse_only", "Single"])
