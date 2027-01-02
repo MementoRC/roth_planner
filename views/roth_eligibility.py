@@ -66,6 +66,31 @@ TRAD_DEDUCTION_PHASEOUT_BY_YEAR: dict[int, dict[str, tuple[int, int]]] = {
 TRAD_DEDUCTION_PHASEOUT = TRAD_DEDUCTION_PHASEOUT_BY_YEAR[2026]
 
 
+def tax_year_options() -> list[int]:
+    """Selectable tax years: those with both a contribution limit and a Roth phase-out."""
+    return sorted(set(CONTRIB_LIMIT_BY_YEAR) & set(ROTH_PHASEOUT_BY_YEAR))
+
+
+def default_year_index(options: list[int], base_year: int) -> int:
+    """Index of *base_year* in *options*, else the latest year."""
+    return options.index(base_year) if base_year in options else len(options) - 1
+
+
+def trad_deduction_is_estimated(tax_year: int) -> bool:
+    """True when the Traditional deduction thresholds are CPI-indexed, not published."""
+    return tax_year > 2026 and tax_year not in TRAD_DEDUCTION_PHASEOUT_BY_YEAR
+
+
+def trad_deduction_estimate_note(tax_year: int, threshold_used: bool) -> str | None:
+    """Caption warning that the Traditional deduction thresholds are estimates, else None."""
+    if not (threshold_used and trad_deduction_is_estimated(tax_year)):
+        return None
+    return (
+        f"{tax_year} deduction thresholds are estimated by inflation-indexing the 2026 "
+        "figures; they are not the published IRS values."
+    )
+
+
 def trad_deduction_phaseout_for_year(
     tax_year: int, key: str, cpi: float = DEFAULT_CPI
 ) -> tuple[float, float]:
@@ -98,6 +123,7 @@ def _render_recharacterization(
     phase_out_lower: float,
     phase_out_upper: float,
     has_workplace_plan: bool,
+    cpi: float = DEFAULT_CPI,
 ):
     """Show recharacterization opportunity when Trad was contributed but Roth was available."""
     rechar_amount = min(trad_contrib, int(roth_allowed))
@@ -130,11 +156,14 @@ conversion, so the pro-rata rule does NOT apply.
 2. **Tax filing**
 """)
 
+        estimate_note = trad_deduction_estimate_note(tax_year, has_workplace_plan)
+        if estimate_note:
+            st.caption(estimate_note)
         if (
             has_workplace_plan
             and magi
             > trad_deduction_phaseout_for_year(
-                tax_year, f"{filing}_active" if filing == "MFJ" else filing
+                tax_year, f"{filing}_active" if filing == "MFJ" else filing, cpi=cpi
             )[1]
         ):
             st.markdown(
@@ -244,10 +273,11 @@ def render(hh: Household):
     from_record = bool(scanned_1040s)
 
     with col1:
+        year_options = tax_year_options()
         tax_year = st.selectbox(
             "Tax Year",
-            [2025, 2026],
-            index=[2025, 2026].index(hh.base_year) if hh.base_year in [2025, 2026] else 1,
+            year_options,
+            index=default_year_index(year_options, hh.base_year),
             key="elig_tax_year",
         )
         render_canonical_field("Filing status", hh.filing_status, key="filing")
@@ -440,6 +470,7 @@ def render(hh: Household):
                     lower,
                     upper,
                     workplace,
+                    cpi=hh.cpi_assumption,
                 )
             else:
                 st.error(
@@ -512,9 +543,16 @@ def render(hh: Household):
 
         # Traditional IRA deduction
         st.markdown("#### Traditional IRA Deduction")
+        estimate_note = trad_deduction_estimate_note(
+            tax_year, workplace or (filing == "MFJ" and other_workplace)
+        )
+        if estimate_note:
+            st.caption(estimate_note)
         if workplace:
             key = f"{filing}_active" if filing == "MFJ" else filing
-            ded_lower, ded_upper = trad_deduction_phaseout_for_year(tax_year, key)
+            ded_lower, ded_upper = trad_deduction_phaseout_for_year(
+                tax_year, key, cpi=hh.cpi_assumption
+            )
             deductible = _phase_out(magi, ded_lower, ded_upper, float(limit))
             if deductible >= limit:
                 st.write(
@@ -529,7 +567,9 @@ def render(hh: Household):
                     f"**Not deductible** — MAGI {fmt_dollars(magi)} exceeds {filing} limit with workplace plan ({fmt_dollars(ded_upper)})"
                 )
         elif filing == "MFJ" and other_workplace:
-            ded_lower, ded_upper = trad_deduction_phaseout_for_year(tax_year, "MFJ_spouse_only")
+            ded_lower, ded_upper = trad_deduction_phaseout_for_year(
+                tax_year, "MFJ_spouse_only", cpi=hh.cpi_assumption
+            )
             deductible = _phase_out(magi, ded_lower, ded_upper, float(limit))
             if deductible >= limit:
                 st.write(
